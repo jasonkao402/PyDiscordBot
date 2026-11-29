@@ -41,6 +41,15 @@ The layout follows Anthropic's [The components of agent memory](https://www.anth
 - **Jev:** analyzes each turn in the background. Its scores are hints for dreaming, never a filter.
 - **User commands:** `/mymemory`, `/forgetme`. Admin: `/memorypage`, `/chathistory`.
 
+### Backfilling old history into pages
+History from before the memory hierarchy is marked consolidated by the migration, but no pages are built from it. To build them:
+```sh
+uv run python backfill_memory_pages.py                 # plan + estimate (no LLM calls)
+uv run python backfill_memory_pages.py --persona 21    # replay one persona's history, oldest first
+uv run python backfill_memory_pages.py --all --yes --max-batches 20
+```
+The tool can be resumed, stops at `[usage.daily_limits]`, and can run next to the bot (page writes are version-checked). Back up the DB first.
+
 ## OBS screen peek (`/peek`, admin only)
 ```sh
 uv run python peek_screen/obs_debug.py   # find the camera index of the OBS virtual camera
