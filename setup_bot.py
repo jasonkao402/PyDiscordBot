@@ -37,9 +37,17 @@ def ext_name(name: str) -> str:
 class MyBot(commands.Bot):
     def __init__(self):
         super().__init__(command_prefix="%", intents=discord.Intents.all())
-        self.chat_state: ChatContextManager | None = None
+        self._chat_state: ChatContextManager | None = None
         self.debug_guild_cache: discord.Guild | None = None
         self.debug_channel_cache: discord.PartialMessageable | None = None
+
+    @property
+    def chat_state(self) -> ChatContextManager:
+        """Shared state for the LLM cogs. setup_hook creates it before loading any cog."""
+        if self._chat_state is None:
+            msg = "bot.chat_state is not ready yet: it is created in setup_hook, load cogs there or later"
+            raise RuntimeError(msg)
+        return self._chat_state
 
     @property
     def bot_config(self) -> dict:
@@ -71,7 +79,7 @@ class MyBot(commands.Bot):
 
     async def setup_hook(self):
         # 1. Attach shared state singleton
-        self.chat_state = ChatContextManager()
+        self._chat_state = ChatContextManager()
 
         # 2. Load preload cogs from config.toml
         for cog in self.bot_config.get("preload", []):
@@ -99,8 +107,8 @@ class MyBot(commands.Bot):
         traceback.print_exception(type(error), error, error.__traceback__)
 
     async def close(self):
-        if self.chat_state is not None:
-            await self.chat_state.cleanup()
+        if self._chat_state is not None:  # close() can run before setup_hook did (e.g. a failed login)
+            await self._chat_state.cleanup()
         await super().close()
 
 
