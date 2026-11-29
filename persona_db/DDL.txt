@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS personas (
     updated_at TEXT NOT NULL,
     last_interaction_recv_at TEXT NOT NULL,
     interaction_count INTEGER DEFAULT 0,
+    session_reset_msg_uid INTEGER DEFAULT 0,    -- /bonk watermark, added via _ensure_column
     FOREIGN KEY (owner_uid) REFERENCES discord_users (user_uid)
 )
 
@@ -20,6 +21,7 @@ CREATE TABLE IF NOT EXISTS discord_users (
     last_payout_at TEXT DEFAULT NULL,
     balance INTEGER DEFAULT 0,
     preferred_name TEXT DEFAULT NULL,
+    descr TEXT DEFAULT NULL,                    -- added via _ensure_column
     FOREIGN KEY (selected_persona_uid) REFERENCES personas (uid)
 )
 
@@ -32,6 +34,13 @@ CREATE TABLE IF NOT EXISTS chat_interactions (
     main_content TEXT NOT NULL DEFAULT '',
     summary TEXT DEFAULT NULL,
     user_prompt TEXT DEFAULT NULL,
+    -- added via _ensure_column:
+    user_internal_name TEXT DEFAULT NULL,
+    user_display_name TEXT DEFAULT NULL,
+    jev_intent TEXT DEFAULT NULL,
+    jev_topic TEXT DEFAULT NULL,
+    jev_memorable REAL DEFAULT NULL,
+    jev_impact REAL DEFAULT NULL,
     FOREIGN KEY (user_uid) REFERENCES discord_users (user_uid),
     FOREIGN KEY (persona_uid) REFERENCES personas (uid)
 )
@@ -54,4 +63,53 @@ CREATE TABLE IF NOT EXISTS persona_memories (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     FOREIGN KEY (persona_uid) REFERENCES personas (uid)
+)
+
+-- legacy table above (persona_memories) is migrated into memory_notes once (PRAGMA user_version 1)
+
+CREATE TABLE IF NOT EXISTS memory_pages (
+    page_uid INTEGER PRIMARY KEY AUTOINCREMENT,
+    persona_uid INTEGER NOT NULL,
+    subject_key TEXT NOT NULL,                  -- 'shared' | 'user:<uid>'
+    content TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    source_msg_uids TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (persona_uid, subject_key),
+    FOREIGN KEY (persona_uid) REFERENCES personas (uid)
+)
+
+CREATE TABLE IF NOT EXISTS memory_page_history (
+    page_uid INTEGER NOT NULL,
+    version INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    source_msg_uids TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (page_uid, version)
+)
+
+CREATE TABLE IF NOT EXISTS memory_notes (
+    note_uid INTEGER PRIMARY KEY AUTOINCREMENT,
+    persona_uid INTEGER NOT NULL,
+    user_uid INTEGER DEFAULT NULL,
+    content TEXT NOT NULL,
+    source_msg_uid INTEGER DEFAULT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'integrated', 'rejected')),
+    verdict_reason TEXT DEFAULT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (persona_uid) REFERENCES personas (uid)
+)
+
+CREATE TABLE IF NOT EXISTS llm_usage (
+    day TEXT NOT NULL,                          -- YYYY-MM-DD in [usage] tz_offset_hours
+    model TEXT NOT NULL,
+    kind TEXT NOT NULL,                         -- chat | tool | dream | jev
+    requests INTEGER NOT NULL DEFAULT 0,
+    errors INTEGER NOT NULL DEFAULT 0,
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_tokens INTEGER NOT NULL DEFAULT 0,
+    cost REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (day, model, kind)
 )

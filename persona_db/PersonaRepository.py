@@ -157,6 +157,16 @@ class PersonaRepository(SQLiteRepository):
             cursor = conn.execute(query, [*list(normalized_updates.values()), persona_uid])
             return cursor.rowcount > 0
 
+    def get_session_reset(self, persona_uid: int) -> int:
+        """msg_uid watermark set by /bonk; session rehydration only loads turns newer than this."""
+        with self.connection() as conn:
+            row = conn.execute("SELECT session_reset_msg_uid FROM personas WHERE uid = ?", (persona_uid,)).fetchone()
+            return int(row[0] or 0) if row else 0
+
+    def set_session_reset(self, persona_uid: int, msg_uid: int) -> None:
+        with self.connection() as conn:
+            conn.execute("UPDATE personas SET session_reset_msg_uid = ? WHERE uid = ?", (msg_uid, persona_uid))
+
     def delete(self, persona_uid: int, owner_uid: int) -> bool:
         with self.connection() as conn:
             cursor = conn.execute(

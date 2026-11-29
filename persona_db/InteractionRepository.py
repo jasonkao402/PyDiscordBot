@@ -114,3 +114,17 @@ class InteractionRepository(SQLiteRepository):
                 (limit,),
             )
             return cursor.fetchall()
+
+    def list_users_for_persona(self, persona_uid: int, limit: int = 30) -> list[int]:
+        """Users who talked to a persona, most active first."""
+        with self.connection() as conn:
+            cursor = conn.execute(
+                """
+                SELECT user_uid FROM user_persona_interactions
+                WHERE persona_uid = ?
+                ORDER BY interaction_count DESC
+                LIMIT ?
+                """,
+                (persona_uid, limit),
+            )
+            return [row[0] for row in cursor.fetchall()]

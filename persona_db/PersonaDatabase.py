@@ -4,16 +4,50 @@ import sqlite3
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
+from persona_db.ChatInteractionRepository import MIGRATION_COLUMNS as CHAT_MIGRATION_COLUMNS
 from persona_db.ChatInteractionRepository import ChatInteractionRepository
+from persona_db.DatabaseModels import (
+    NOTE_INTEGRATED,
+    NOTE_REJECTED,
+    ChatInteraction,
+    DiscordUser,
+    MemoryNote,
+    MemoryPage,
+    Persona,
+    PersonaMemories,
+    user_subject,
+)
 from persona_db.DiscordUserRepository import DiscordUserRepository
 from persona_db.InteractionRepository import InteractionRepository
+from persona_db.MemoryNoteRepository import MemoryNoteRepository
+from persona_db.MemoryPageRepository import MemoryPageRepository
 from persona_db.PersonaMemoriesRepository import PersonaMemoriesRepository
 from persona_db.PersonaRepository import PersonaRepository
+from persona_db.UsageRepository import UsageRepository, UsageRow
 
 if TYPE_CHECKING:
-    from persona_db.DatabaseModels import ChatInteraction, DiscordUser, Persona, PersonaMemories
+    from collections.abc import Iterable
+
+# Re-exported so callers (headless_runner, tests) can import models from here at runtime.
+__all__ = [
+    "ChatInteraction",
+    "DiscordUser",
+    "MemoryNote",
+    "MemoryPage",
+    "Persona",
+    "PersonaDatabase",
+    "PageConflictError",
+    "PersonaMemories",
+    "UsageRow",
+]
 
 DB_DEFAULT_PATH = "llm_character_cards.db"
+
+
+class PageConflictError(RuntimeError):
+    """A memory page changed (another process/pass wrote it) between reading it and committing a dream."""
+SCHEMA_VERSION = 1  # bump when adding a one-time data migration to _run_migrations
+
 
 class PersonaDatabase:
     # class variables to define allowed update fields for different permission levels
@@ -34,6 +68,9 @@ class PersonaDatabase:
         self.interactions = InteractionRepository(self._conn)
         self.chat_interactions = ChatInteractionRepository(self._conn)
         self.persona_memories = PersonaMemoriesRepository(self._conn)
+        self.memory_pages = MemoryPageRepository(self._conn)
+        self.memory_notes = MemoryNoteRepository(self._conn)
+        self.usage = UsageRepository(self._conn)
 
         self.init_db()
 
@@ -48,6 +85,14 @@ class PersonaDatabase:
             self._conn.rollback()
             raise
 
+    def _ensure_column(self, table: str, column: str, decl: str) -> bool:
+        """Idempotently add a column. Returns True when the column was added."""
+        existing = {row[1] for row in self._conn.execute(f"PRAGMA table_info({table})")}
+        if column in existing:
+            return False
+        self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+        return True
+
     def init_db(self):
         self._conn.execute("PRAGMA journal_mode = WAL")
         self._conn.execute("PRAGMA synchronous = FULL")
@@ -56,12 +101,47 @@ class PersonaDatabase:
 
         with self.transaction():
             self.personas.create_tables(self._conn)
-            # self.personas.rename_legacy_persona_column(self._conn)
             self.users.create_tables(self._conn)
-            # self.users.migrate(self._conn)  # run migrations for users table
             self.interactions.create_tables(self._conn)
             self.chat_interactions.create_tables(self._conn)
             self.persona_memories.create_tables(self._conn)
+            self.memory_pages.create_tables(self._conn)
+            self.memory_notes.create_tables(self._conn)
+            self.usage.create_tables(self._conn)
+
+            # Column migrations (safe on both fresh and existing databases)
+            self._ensure_column("discord_users", "descr", "TEXT DEFAULT NULL")
+            self._ensure_column("personas", "session_reset_msg_uid", "INTEGER DEFAULT 0")
+            for column, decl in CHAT_MIGRATION_COLUMNS.items():
+                self._ensure_column("chat_interactions", column, decl)
+
+            self._run_migrations()
+
+    def _run_migrations(self) -> None:
+        """One-time data migrations, tracked with PRAGMA user_version."""
+        version = self._conn.execute("PRAGMA user_version").fetchone()[0]
+        if version < 1:
+            # v1: memory hierarchy.
+            # - Legacy /memo summaries become pending notes, so the first dreaming pass folds them into pages.
+            # - Existing transcripts are marked consolidated: the legacy memos already summarize them, and
+            #   dreaming the whole history at once would be slow and expensive. They stay searchable.
+            for memory in self._all_legacy_memories():
+                self.memory_notes.create(
+                    persona_uid=memory.persona_uid,
+                    user_uid=None,
+                    content=f"[舊版 /memo 摘要]\n{memory.memory_content}",
+                    created_at=memory.created_at,
+                )
+            self._conn.execute("UPDATE chat_interactions SET is_memorized = 1")
+        if version < SCHEMA_VERSION:
+            self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    def _all_legacy_memories(self) -> list[PersonaMemories]:
+        persona_uids = [row[0] for row in self._conn.execute("SELECT DISTINCT persona_uid FROM persona_memories")]
+        result: list[PersonaMemories] = []
+        for uid in persona_uids:
+            result.extend(reversed(self.persona_memories.list_by_persona_uid(uid)))  # oldest first
+        return result
 
     def write_to_disk(self):
         """
@@ -80,6 +160,8 @@ class PersonaDatabase:
             raise
         else:
             cursor.close()
+
+    # ------------------------------------------------------------------ personas
 
     def count_personas_by_owner(self, owner_uid: int) -> int:
         """Count the number of personas owned by a specific user."""
@@ -156,10 +238,7 @@ class PersonaDatabase:
         persona_uid = self.users.get_selected_persona_uid(user_uid)
         if persona_uid is None:
             return None
-
-        # if persona and persona.check_perm_basic(user_uid, role_ids):
         return self.personas.fetch_by_uid(persona_uid)
-        # return None
 
     def get_selected_persona_uid(self, user_uid: int) -> int | None:
         """Get user's currently selected persona uid"""
@@ -169,6 +248,15 @@ class PersonaDatabase:
         """Clear user's selected persona"""
         with self.transaction():
             self.users.deselect_persona(user_uid)
+
+    def get_session_reset(self, persona_uid: int) -> int:
+        return self.personas.get_session_reset(persona_uid)
+
+    def set_session_reset(self, persona_uid: int, msg_uid: int) -> None:
+        with self.transaction():
+            self.personas.set_session_reset(persona_uid, msg_uid)
+
+    # ------------------------------------------------------------------ interaction stats
 
     def increment_interaction_count(self, persona_uid: int, user_uid: int):
         """Increment the interaction count for a user and persona."""
@@ -182,6 +270,11 @@ class PersonaDatabase:
     def get_top_users(self, limit: int = 5) -> list[tuple]:
         """Get top users by total interaction count."""
         return self.interactions.get_top_users(limit)
+
+    def list_users_for_persona(self, persona_uid: int, limit: int = 30) -> list[int]:
+        return self.interactions.list_users_for_persona(persona_uid, limit)
+
+    # ------------------------------------------------------------------ transcripts
 
     def create_chat_interaction(
         self,
@@ -203,6 +296,11 @@ class PersonaDatabase:
                 user_prompt=user_prompt,
             )
 
+    def save_chat_interaction(self, ci: ChatInteraction) -> bool:
+        """Persist the same ChatInteraction object that lives in session memory (single msg_uid)."""
+        with self.transaction():
+            return self.chat_interactions.insert(ci)
+
     def get_chat_interaction(self, msg_uid: int) -> ChatInteraction | None:
         """Get a chat interaction by message uid."""
         return self.chat_interactions.fetch_by_msg_uid(msg_uid)
@@ -210,6 +308,25 @@ class PersonaDatabase:
     def list_chat_interactions_for_persona(self, persona_uid: int, limit: int | None = None) -> list[ChatInteraction]:
         """List chat interactions for a persona."""
         return self.chat_interactions.list_by_persona_uid(persona_uid, limit=limit)
+
+    def list_recent_chat_interactions(self, persona_uid: int, limit: int, after_msg_uid: int = 0) -> list[ChatInteraction]:
+        """Newest turns (oldest -> newest), used to rehydrate session memory after a restart."""
+        return self.chat_interactions.list_recent_by_persona_uid(persona_uid, limit, after_msg_uid)
+
+    def list_unconsolidated_interactions(self, persona_uid: int, limit: int | None = None) -> list[ChatInteraction]:
+        return self.chat_interactions.list_unconsolidated(persona_uid, limit)
+
+    def list_legacy_interactions(self, persona_uid: int, limit: int | None = None) -> list[ChatInteraction]:
+        return self.chat_interactions.list_legacy(persona_uid, limit)
+
+    def legacy_interaction_stats(self) -> list[tuple[int, int, int, str, str]]:
+        return self.chat_interactions.legacy_stats()
+
+    def count_unconsolidated_interactions(self, persona_uid: int) -> int:
+        return self.chat_interactions.count_unconsolidated(persona_uid)
+
+    def unconsolidated_activity(self) -> list[tuple[int, int, int]]:
+        return self.chat_interactions.unconsolidated_activity()
 
     def list_chat_interactions_for_user(self, user_uid: int, limit: int | None = None) -> list[ChatInteraction]:
         """List chat interactions for a user."""
@@ -229,6 +346,8 @@ class PersonaDatabase:
         """Delete a chat interaction record."""
         with self.transaction():
             return self.chat_interactions.delete(msg_uid)
+
+    # ------------------------------------------------------------------ legacy persona memories
 
     def create_persona_memory(
         self,
@@ -262,6 +381,83 @@ class PersonaDatabase:
         with self.transaction():
             return self.persona_memories.delete(memory_uid)
 
+    # ------------------------------------------------------------------ memory hierarchy: notes + pages
+
+    def create_memory_note(
+        self, persona_uid: int, user_uid: int | None, content: str, source_msg_uid: int | None = None
+    ) -> int:
+        with self.transaction():
+            return self.memory_notes.create(persona_uid, user_uid, content, source_msg_uid)
+
+    def list_memory_notes(self, persona_uid: int, status: str | None = None, limit: int | None = None) -> list[MemoryNote]:
+        return self.memory_notes.list_by_persona(persona_uid, status=status, limit=limit)
+
+    def personas_with_pending_notes(self) -> list[int]:
+        return self.memory_notes.pending_personas()
+
+    def get_memory_page(self, persona_uid: int, subject_key: str) -> MemoryPage | None:
+        return self.memory_pages.fetch(persona_uid, subject_key)
+
+    def list_memory_pages(self, persona_uid: int) -> list[MemoryPage]:
+        return self.memory_pages.list_by_persona(persona_uid)
+
+    def list_memory_page_history(self, page_uid: int) -> list[tuple[int, str, str]]:
+        return self.memory_pages.list_history(page_uid)
+
+    def commit_dream(
+        self,
+        persona_uid: int,
+        pages: Iterable[tuple[str, str]],
+        note_verdicts: Iterable[tuple[int, bool, str]],
+        consolidated_msg_uids: Iterable[int],
+        expected_versions: dict[str, int] | None = None,
+    ) -> None:
+        """Atomically apply one dreaming pass.
+
+        pages: (subject_key, content); empty content deletes the page.
+        note_verdicts: (note_uid, integrated?, reason).
+        consolidated_msg_uids: transcript turns this pass read; they become is_memorized=1 (+ consolidated_at).
+        expected_versions: subject_key -> page version the pass read (0 = did not exist). If any page changed
+            meanwhile (e.g. the bot and backfill_memory_pages.py dreaming at once) nothing is written and
+            PageConflictError is raised (optimistic locking across processes).
+        """
+        consolidated = list(consolidated_msg_uids)
+        with self.transaction():
+            for subject_key, expected in (expected_versions or {}).items():
+                current = self.memory_pages.fetch(persona_uid, subject_key)
+                if (current.version if current else 0) != expected:
+                    msg = f"{subject_key} is now v{current.version if current else 0}, expected v{expected}"
+                    raise PageConflictError(msg)
+            for subject_key, content in pages:
+                if content.strip():
+                    self.memory_pages.upsert(persona_uid, subject_key, content.strip(), consolidated)
+                else:
+                    self.memory_pages.delete(persona_uid, subject_key)
+            for note_uid, integrated, reason in note_verdicts:
+                self.memory_notes.set_status(note_uid, NOTE_INTEGRATED if integrated else NOTE_REJECTED, reason)
+            self.chat_interactions.mark_memorized_many(consolidated)
+
+    def forget_user(self, persona_uid: int, user_uid: int) -> tuple[bool, int]:
+        """Delete a user's page and notes for one persona. Raw transcripts are kept."""
+        with self.transaction():
+            page_deleted = self.memory_pages.delete(persona_uid, user_subject(user_uid))
+            notes_deleted = self.memory_notes.delete_for_user(persona_uid, user_uid)
+        return page_deleted, notes_deleted
+
+    # ------------------------------------------------------------------ LLM usage counters
+
+    def record_llm_usage(self, day: str, model: str, kind: str, **numbers) -> None:
+        with self.transaction():
+            self.usage.record(day, model, kind, **numbers)
+
+    def list_llm_usage(self, day: str) -> list[UsageRow]:
+        return self.usage.list_day(day)
+
+    def llm_requests_for(self, day: str, model: str) -> int:
+        return self.usage.requests_for(day, model)
+
+    # ------------------------------------------------------------------ discord users
+
     def create_discord_user(self, user_uid: int) -> None:
         """Create a new Discord user if they don't already exist."""
         with self.transaction():
@@ -280,77 +476,3 @@ class PersonaDatabase:
         """Get a Discord user's preferred name."""
         user = self.get_discord_user(user_uid)
         return user.preferred_name if user else None
-
-def main_test():
-    manager = PersonaDatabase(":memory:")
-    user1_uid = 1000
-    user2_uid = 2000
-    user3_uid = 3000
-    manager.create_discord_user(user1_uid)
-    manager.create_discord_user(user2_uid)
-    manager.create_discord_user(user3_uid)
-    p1_uid = manager.create_persona("Test 1", "Content 1", user1_uid, True)
-    # p2_uid = manager.create_persona("Test 2", "Content 2", user1_uid, False)
-    # p3_uid = manager.create_persona("Test 3", "Content 3", user1_uid, False, allowed_role_ids={123})
-    # p4_uid = manager.create_persona("Test 4", "Content 4", user2_uid, True)
-    result = manager.set_selected_persona(user1_uid, p1_uid)
-    print(f"Select persona result: {result}")
-    selected = manager.get_selected_persona(user1_uid)
-    if selected:
-        print(f"Selected persona: {selected.persona_name}\n---\n{selected.content[:20]}...")
-    else:
-        print("No persona selected.")
-
-    personas = manager.list_personas(user1_uid)
-    print("User1 can see: ")
-    for persona in personas:
-        print(persona)
-
-    user2_personas = manager.list_personas(user2_uid, role_ids={123})
-    print("User2 can see: ")
-    for persona in user2_personas:
-        print(persona)
-
-    user = manager.get_discord_user(user1_uid)
-    if user:
-        print(f"Retrieved user: {user}")
-
-    manager.update_discord_user(user1_uid, balance=100)
-    updated_user = manager.get_discord_user(user1_uid)
-    if updated_user:
-        print(f"Updated user balance: {updated_user.balance}")
-
-def message_test():
-    db = PersonaDatabase(":memory:")
-    user_uid = 1000
-    persona_uid = db.create_persona("Test Persona", "Test Content", user_uid, True)
-    db.create_discord_user(user_uid)
-
-    log_msg = []
-    for i in range(3):
-        msg_uid = 1000 + i
-        content = f"Message content {i}"
-        db.create_chat_interaction(
-            msg_uid=msg_uid,
-            user_uid=user_uid,
-            persona_uid=persona_uid,
-            main_content=content,
-        )
-        log_msg.append(str(msg_uid))
-    mem_id = db.create_persona_memory(
-        memory_content="This is a memory.",
-        persona_uid=persona_uid,
-        source_msg_uids=log_msg
-    )
-    memory = db.get_persona_memory(mem_id)
-    print(f"Created memory: {memory}")
-    # print(f"Created persona memory with uid: {mem_id}")
-    interactions = db.list_chat_interactions_for_persona(persona_uid)
-    print(f"Chat interactions for persona {persona_uid}:")
-    for interaction in interactions:
-        print(interaction)
-
-
-if __name__ == "__main__":
-    main_test()
-    message_test()
