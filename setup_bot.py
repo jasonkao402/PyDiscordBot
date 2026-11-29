@@ -15,6 +15,7 @@ from cog_dev import web_api
 from cog_dev.moderation import PendingMessageManager
 from config_loader import config_toml, load_toml
 from helper_func.chat_context_manager import ChatContextManager
+from helper_func.llm_agent_API import shadowed_extra_body_warning
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("setup_bot")
@@ -174,7 +175,8 @@ def register_admin_commands(client: MyBot):
     async def reload_toml(ctx: commands.Context) -> None:
         load_toml()
         llm_cfg = json.dumps(config_toml.get("llm_model", {}), indent=2, ensure_ascii=False)
-        await ctx.send(f"`config.toml` reloaded.\n```json\n{llm_cfg}```")
+        warning = shadowed_extra_body_warning(client.chat_state.llm_api.main_provider)
+        await ctx.send(f"`config.toml` reloaded.\n```json\n{llm_cfg}```" + (f"\n⚠️ {warning}" if warning else ""))
 
     @client.command(name="close")
     @commands.is_owner()

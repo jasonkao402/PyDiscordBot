@@ -38,6 +38,19 @@ def session_window() -> tuple[int, int]:
     return int(cfg("llm_model", "detail_memory_range", 14)), max(0, int(cfg("memory", "window_chunk", 7)))
 
 
+def shadowed_extra_body_warning(main_provider: str) -> str | None:
+    """Warn when [api_token.<main>.extra_body] replaces [llm_model.extra_body] (see LLMAPI.extra_body_for).
+
+    The two are not merged, so the shared section is dropped without a word, e.g. its reasoning_effort.
+    """
+    shared = cfg("llm_model", "extra_body")
+    per_provider = config_toml.get("api_token", {}).get(main_provider, {}).get("extra_body")
+    if not shared or per_provider is None:
+        return None
+    return (f"[llm_model.extra_body] keys {sorted(shared)} are ignored: [api_token.{main_provider}.extra_body] "
+            f"replaces it (they are not merged). Move them into [api_token.{main_provider}.extra_body].")
+
+
 class _ProviderPool:
     """Clients for one [api_token.<name>] provider, with round-robin key rotation."""
 
@@ -133,6 +146,8 @@ class LLMAPI:
         self.persona_session_memory: defaultdict[int, deque[ChatInteraction]] = defaultdict(deque)
         main = self._pools[provider_llm]
         print(f"Loaded LLM API with model = {self.main_model}, created {len(main.clients)} clients @ {main.url}.")
+        if warning := shadowed_extra_body_warning(provider_llm):
+            print(f"[config] warning: {warning}")
 
     def pool(self, provider: str | None = None) -> _ProviderPool:
         """Client pool for a provider (created on first use); None = the main chat provider."""

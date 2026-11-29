@@ -613,6 +613,22 @@ class TestPromptLayoutAndRouting(unittest.IsolatedAsyncioTestCase):
         finally:
             config_loader.config_toml["api_token"].pop("nourl")
 
+    def test_shadowed_extra_body_warning(self):
+        from helper_func.llm_agent_API import shadowed_extra_body_warning  # noqa: PLC0415
+
+        llm, fake = config_loader.config_toml["llm_model"], config_loader.config_toml["api_token"]["fake"]
+        try:
+            self.assertIsNone(shadowed_extra_body_warning("fake"))  # neither section set
+            llm["extra_body"] = {"reasoning_effort": "medium"}
+            self.assertIsNone(shadowed_extra_body_warning("fake"))  # shared section is the one used
+            fake["extra_body"] = {"usage": {"include": True}}
+            self.assertIn("reasoning_effort", shadowed_extra_body_warning("fake") or "")
+            # what the warning is about: the per-provider section replaces the shared one
+            self.assertEqual(self.state.llm_api.extra_body_for("fake"), {"usage": {"include": True}})
+        finally:
+            llm.pop("extra_body", None)
+            fake.pop("extra_body", None)
+
     def test_volatile_placeholder_detection(self):
         from helper_func.prompt_preset import volatile_placeholders  # noqa: PLC0415
 

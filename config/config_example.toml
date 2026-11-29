@@ -31,11 +31,6 @@ summary_memory_range = 14    # auto-dream once this many turns are unconsolidate
 retrieval_memory_range = 3   # results returned by search_memory
 round_robin_quota = 50 # Number of requests before switching to the next API key
 
-# Extra request fields for provider_llm, used only when [api_token.<provider_llm>.extra_body] is absent.
-# Prefer per-provider extra_body (see [api_token.openrouter.extra_body] below).
-# [llm_model.extra_body]
-# reasoning_effort = "medium"
-
 # Long-term memory hierarchy: transcripts -> notes -> pages -> injected context, consolidated by "dreaming".
 [memory]
 agent_tools = true            # persona gets search_memory / remember tools; false = auto-inject top-k search results
@@ -125,7 +120,7 @@ keys = [
 [api_token.openrouter.extra_body]
 reasoning = { enabled = false }
 usage = { include = true }
-# provider = { order = ["wafer/mxfp4"], allow_fallbacks = false }
+provider = { order = ["wafer/mxfp4"], allow_fallbacks = false }
 # Jev (typesafe-sdk) urls are base urls: the SDK appends /v1/systemone itself.
 [api_token.jev]
 url = "https://api.typesafe.ai"
