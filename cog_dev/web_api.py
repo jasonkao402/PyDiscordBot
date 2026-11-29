@@ -25,11 +25,17 @@ class ConnectionManager:
         self.active_connections.append(websocket)
 
     def disconnect(self, websocket: WebSocket):
-        self.active_connections.remove(websocket)
+        if websocket in self.active_connections:
+            self.active_connections.remove(websocket)
 
     async def broadcast(self, data: str):
-        for connection in self.active_connections:
-            await connection.send_text(data)
+        # A dead socket must not break moderation (which sits on the chat path): drop it and continue.
+        for connection in list(self.active_connections):
+            try:
+                await connection.send_text(data)
+            except Exception as e:
+                print(f"[web_api] dropping dead websocket: {e!r}")
+                self.disconnect(connection)
 
 
 ws_manager = ConnectionManager()
@@ -45,6 +51,9 @@ async def websocket_endpoint(websocket: WebSocket):
             await websocket.receive_text()
     except WebSocketDisconnect:
         ws_manager.disconnect(websocket)
+    except Exception:
+        ws_manager.disconnect(websocket)
+        raise
 
 
 async def push_update():

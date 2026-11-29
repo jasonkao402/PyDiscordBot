@@ -24,20 +24,20 @@ os.chdir(BASE_DIR)
 
 def get_available_cogs() -> set[str]:
     """Return all .py files in the configured cog directory as 'cog.filename'."""
-    cog_dir = Path(config_toml.get("discord_bot", {}).get("cog_directory", "./cog"))
+    cog_dir = Path(config_toml.get("discord_bot", {}).get("directory", "./cog"))
     if not cog_dir.exists():
         return set()
     return {f"{cog_dir.name}.{f.stem}" for f in cog_dir.glob("*.py") if not f.name.startswith("_")}
 
 def ext_name(name: str) -> str:
     """Normalize 'askAI' -> 'cog.askAI'."""
-    cog_pkg = Path(config_toml.get("discord_bot", {}).get("cog_directory", "./cog")).name
+    cog_pkg = Path(config_toml.get("discord_bot", {}).get("directory", "./cog")).name
     return name if "." in name else f"{cog_pkg}.{name}"
 
 class MyBot(commands.Bot):
     def __init__(self):
         super().__init__(command_prefix="%", intents=discord.Intents.all())
-        self.chat_state: ChatContextManager
+        self.chat_state: ChatContextManager | None = None
         self.debug_guild_cache: discord.Guild | None = None
         self.debug_channel_cache: discord.PartialMessageable | None = None
 
@@ -78,10 +78,11 @@ class MyBot(commands.Bot):
             await self.load_extension(ext_name(cog))
         print(f"Preloaded cogs: {list(self.extensions.keys())}")
 
-        # 3. Sync slash commands to debug guild for faster iteration during development
+        # 3. Sync slash commands to debug guild for faster iteration during development.
+        #    The guild cache is still empty in setup_hook, so use a bare Snowflake instead of get_guild().
         gid = self.bot_config.get("debug_guild_id", -1)
         if isinstance(gid, int) and gid > 0:
-            await self.sync_tree(target_guild=self.get_guild(gid))
+            await self.sync_tree(target_guild=discord.Object(id=gid))
         else:
             await self.sync_tree()  # Sync globally if no debug guild is specified
 
@@ -98,7 +99,7 @@ class MyBot(commands.Bot):
         traceback.print_exception(type(error), error, error.__traceback__)
 
     async def close(self):
-        if self.chat_state:
+        if self.chat_state is not None:
             await self.chat_state.cleanup()
         await super().close()
 
@@ -118,9 +119,9 @@ def register_admin_commands(client: MyBot):
     @client.hybrid_command(name="sync", description="Sync slash commands to a specific guild or globally.")
     @commands.is_owner()
     async def sync(ctx: commands.Context, guild_id: int | None = None) -> None:
-        target_guild = client.get_guild(guild_id) if guild_id else None
+        target_guild = discord.Object(id=guild_id) if guild_id else None
         await client.sync_tree(target_guild)
-        await ctx.send(f"Synced commands to {target_guild.name if guild_id else 'global scope'}.")
+        await ctx.send(f"Synced commands to {f'guild {guild_id}' if guild_id else 'global scope'}.")
 
     @client.command(name="load")
     @commands.is_owner()

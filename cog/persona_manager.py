@@ -8,7 +8,7 @@ from discord.ext import commands
 
 from helper_func.ui_modal import CreatePersonaModal, EditPersonaModalBasic, EditPersonaModalFull, SetNameModal
 from helper_func.utilFunc import UserDict, wcformat
-from persona_db.helper_func import split_uid_list
+from persona_db.helper_func import join_uid_list, split_uid_list
 
 if TYPE_CHECKING:
     from helper_func.chat_context_manager import ChatContextManager
@@ -97,7 +97,7 @@ class PersonaManagerCog(commands.Cog):
             'persona_name': persona_name,
             'content': content,
             'is_public': is_public,
-            'allowed_role_ids': allowed_role_ids
+            'allowed_role_ids': join_uid_list(split_uid_list(allowed_role_ids)),  # same normalization as create
         }
         updates = {k: v for k, v in updates.items() if k in _allowed_fields}
 
@@ -114,15 +114,14 @@ class PersonaManagerCog(commands.Cog):
         else:
             await interaction.response.send_message("Failed to update persona. Ensure you own the persona.", ephemeral=True)
 
-    async def autocomplete_persona_id(self, interaction: Interaction, current: str) -> list[Choice[str]]:
-        """Autocomplete function for persona_id parameter in editpersona command."""
+    async def autocomplete_persona_id(self, interaction: Interaction, current: str) -> list[Choice[int]]:
+        """Autocomplete for persona_id parameters (permission-filtered by the DB)."""
         user_id = interaction.user.id
         user_roles = getattr(interaction.user, 'roles', [])
         user_role_ids = {role.id for role in user_roles}
 
         result = await self.state.autocomplete_persona_id(user_id, user_role_ids, current)
-        return [Choice(name=f"{p.persona_name} (#{p.uid})", value=str(p.uid)) for p in result[:25]
-        ]
+        return [Choice(name=f"{p.persona_name} (#{p.uid})", value=p.uid) for p in result[:25]]
 
     @commands.hybrid_command(name="selectpersona", description="選擇一個角色進行互動")
     @app_commands.describe(persona_id="請輸入要選擇的角色ID")
@@ -176,7 +175,7 @@ class PersonaManagerCog(commands.Cog):
         orig = self.db.get_discord_user(interaction.user.id)
 
         current_name = orig.preferred_name if orig and orig.preferred_name else ""
-        current_desc = orig.descr if orig and orig.descr and orig.descr != "None" else ""
+        current_desc = orig.descr if orig and orig.descr and orig.descr != "None" else ""  # "None": legacy sentinel
 
         await interaction.response.send_modal(
             SetNameModal(self._on_setname_submit, current_name, current_desc)
@@ -185,9 +184,9 @@ class PersonaManagerCog(commands.Cog):
     async def _on_setname_submit(self, interaction: Interaction, name: str, description: str):
         user_id = interaction.user.id
 
-        # Empty field -> reset that field to its default
+        # Empty field -> reset that field to its default (NULL description, not the string "None")
         new_name = name or interaction.user.display_name
-        new_desc = description or "None"
+        new_desc = description or None
 
         res = self.db.update_discord_user(user_id, preferred_name=new_name, descr=new_desc)
         if not res:
@@ -201,7 +200,7 @@ class PersonaManagerCog(commands.Cog):
             descr=new_desc,
         )
         await interaction.response.send_message(
-            f"Your preferred name has been set to **{new_name}** and description to **{new_desc}**.",
+            f"Your preferred name has been set to **{new_name}** and description to **{new_desc or '（空白）'}**.",
             ephemeral=True,
         )
 

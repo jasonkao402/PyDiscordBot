@@ -25,5 +25,10 @@ def load_toml():
     return config_toml
 
 
+def cfg(section: str, key: str, default: Any = None) -> Any:
+    """Read one value at call time, so `/toml` hot-reloads apply without restarting."""
+    return config_toml.get(section, {}).get(key, default)
+
+
 # Load the configuration once and make it accessible
 load_toml()
