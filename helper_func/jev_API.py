@@ -1,16 +1,22 @@
 # jev_API.py
 from __future__ import annotations
 
+import asyncio
+import logging
 from typing import TYPE_CHECKING, ClassVar
 
 from typesafe_sdk import AsyncTypeSafeClient, Choice, Noul, Score
 
-from config_loader import config_toml
+from config_loader import cfg, config_toml
 
 if TYPE_CHECKING:
     from persona_db.PersonaDatabase import ChatInteraction
 
+logger = logging.getLogger(__name__)
+
 provider_jev = config_toml["llm_model"].get("provider_jev", "local_jev")  # Default to "local_jev" if not specified
+
+
 class JevAPI:
     criteria_intent: ClassVar[dict[str, str]] = {
         "directive": "Setting rules, persona constraints, or correcting the AI's previous mistake.",
@@ -29,12 +35,79 @@ class JevAPI:
     def __init__(self) -> None:
         self.jev_model = config_toml["llm_model"].get("model_jev", "")
         self.jev_url = config_toml["api_token"][provider_jev].get("url", "")
-        self.jev_key = config_toml["api_token"][provider_jev].get("keys", "")[0]
-        self.client = AsyncTypeSafeClient(api_key=self.jev_key, model=self.jev_model, base_url=self.jev_url)
+        self.jev_key = (config_toml["api_token"][provider_jev].get("keys") or [""])[0]
+        # typesafe-sdk zstd-compresses request bodies whenever zstd is importable (stdlib since Python 3.14);
+        # the local Jev server rejects that with HTTP 415, so send uncompressed unless the provider opts in.
+        compression = config_toml["api_token"][provider_jev].get("compression", False) or False
+        self.client = AsyncTypeSafeClient(
+            api_key=self.jev_key, model=self.jev_model, base_url=self.jev_url, compression=compression
+        )
 
     async def cleanup(self):
         if self.client:
             await self.client.aclose()
+
+    def _q_intent(self) -> Choice:
+        return Choice(
+            instructions="What is the primary communicative function of the user's message?",
+            criteria=self.criteria_intent,
+        )
+
+    def _q_topic(self) -> Choice:
+        return Choice(
+            instructions="Which topical domain best describes the subject matter of the message?",
+            criteria=self.criteria_topic,
+        )
+
+    @staticmethod
+    def _q_memorable(persona_name: str, subject_name: str) -> Noul:
+        return Noul(
+            instructions=f"From {persona_name}'s perspective, is this message a non-repeatable, memory-worthy fact about {subject_name} or the ongoing topic?"
+            "Ignore small talk, spam-like content, repetition and perishable information."
+        )
+
+    @staticmethod
+    def _q_impact(persona_name: str, subject_name: str) -> Score:
+        return Score(
+            instructions=f"From {persona_name}'s perspective, if this knowledge about {subject_name} did not exist, "
+            "how likely is a different or incorrect decision to be made in a future interaction?",
+            criteria=[
+                "No impact — generic knowledge the LLM already has",
+                "Moderate — would get a preference or detail wrong",
+                "High — would give a factually wrong answer about this person",
+            ],
+        )
+
+    async def analyze_turn(self, user_prompt: str, reply: str, persona_name: str, subject_name: str) -> dict | None:
+        """Intent, topic, memorability and decision impact of one turn in a single call.
+
+        Never raises: Jev is an optional hint signal, so failures/timeouts return None.
+        """
+        try:
+            async with asyncio.timeout(float(cfg("memory", "jev_timeout", 10))):
+                response = await self.client.system_one(
+                    state={
+                        "AI companion": persona_name,
+                        "user": subject_name,
+                        "user_prompt": user_prompt,
+                        "persona_response": reply[:150],
+                    },
+                    questions={
+                        "intent": self._q_intent(),
+                        "topic": self._q_topic(),
+                        "memorable": self._q_memorable(persona_name, subject_name),
+                        "decision_impact": self._q_impact(persona_name, subject_name),
+                    },
+                )
+            return {
+                "intent": response.choices["intent"].choice,
+                "topic": response.choices["topic"].choice,
+                "memorable": float(response.nouls["memorable"].noul),
+                "decision_impact": float(response.scores["decision_impact"].score),
+            }
+        except Exception as e:
+            logger.warning("Jev analyze_turn skipped: %r", e)
+            return None
 
     async def gate_message(self, recent_context: dict, persona_name: str, subject_name: str) -> dict:
         response = await self.client.system_one(
@@ -45,23 +118,9 @@ class JevAPI:
                 "persona_response": recent_context["a"][:150],
             },
             questions={
-                "memorable": Noul(
-                    instructions=f"From {persona_name}'s perspective, is this message a non-repeatable, memory-worthy fact about {subject_name} or the ongoing topic?"
-                    "Ignore small talk, spam-like content, repetition and perishable information."
-                ),
-                "topic": Choice(
-                    instructions="Which topical domain best describes the subject matter of the message?",
-                    criteria=self.criteria_topic,
-                ),
-                "decision_impact": Score(
-                    instructions=f"From {persona_name}'s perspective, if this knowledge about {subject_name} did not exist, "
-                    "how likely is a different or incorrect decision to be made in a future interaction?",
-                    criteria=[
-                        "No impact — generic knowledge the LLM already has",
-                        "Moderate — would get a preference or detail wrong",
-                        "High — would give a factually wrong answer about this person",
-                    ],
-                ),
+                "memorable": self._q_memorable(persona_name, subject_name),
+                "topic": self._q_topic(),
+                "decision_impact": self._q_impact(persona_name, subject_name),
             },
         )
 
@@ -75,12 +134,7 @@ class JevAPI:
         """Determine the intent of a message using the Jev model."""
         response = await self.client.system_one(
             state={"AI companion": persona_name, "user": subject_name, "user_prompt": recent_context["u"]},
-            questions={
-                "intent": Choice(
-                    instructions="What is the primary communicative function of the user's message?",
-                    criteria=self.criteria_intent,
-                ),
-            },
+            questions={"intent": self._q_intent()},
         )
         return {"intent": response.choices["intent"].choice}
 

@@ -1,28 +1,183 @@
+"""Shared state + the memory hierarchy orchestration used by the Discord cogs and headless_runner.
+
+Memory layers (see "The components of agent memory", Anthropic):
+  transcripts (chat_interactions)  ->  notes (memory_notes)  ->  wiki pages (memory_pages)  ->  injected context
+Dreaming = an offline pass that reads the lower layers and rewrites pages, validating notes against transcripts.
+"""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import asyncio
+import logging
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from time import time_ns
+from typing import TYPE_CHECKING, Any
 
-from config_loader import config_toml
+from config_loader import cfg
 from helper_func.jev_API import JevAPI
 from helper_func.llm_agent_API import LLMAPI
-from persona_db.PersonaDatabase import PersonaDatabase
+from helper_func.long_term_memory import (
+    DEFAULT_DREAM_SYSTEM,
+    MemoryRetriever,
+    SearchHit,
+    build_dream_prompt,
+    format_hits,
+    parse_dream_output,
+    render_template,
+)
+from helper_func.prompt_preset import PromptLayout, build_layout, volatile_placeholders
+from helper_func.utilFunc import TWTZ
+from persona_db.DatabaseModels import NOTE_PENDING, SHARED_SUBJECT, user_subject
+from persona_db.PersonaDatabase import DB_DEFAULT_PATH, PageConflictError, PersonaDatabase
 
 if TYPE_CHECKING:
+    from collections.abc import Coroutine
+
+    from cog_dev.moderation import TrimedResponse
     from helper_func.utilFunc import UserDict
-    from persona_db.PersonaDatabase import Persona
+    from persona_db.DatabaseModels import ChatInteraction, MemoryPage, Persona
+
+logger = logging.getLogger(__name__)
+
+MEMORY_TOOLS: list[dict] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "search_memory",
+            "description": (
+                "搜尋你的長期記憶（記憶頁、筆記、較早的對話紀錄）。使用者提到過去的事、或你不確定自己記不記得時使用。"
+                "這是關鍵字比對，不懂同義詞：查不到時換一組不同的詞再查一次，再說不記得。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string", "description": (
+                    "用空格分隔的多個關鍵字：使用者的原話，加上同義詞和可能出現的具體名稱。"
+                    "例如問「我在學什麼樂器」→「樂器 吉他 鋼琴 學 練習」；問「他的狗叫什麼」→「狗 狗狗 柯基 寵物 名字」"
+                )}},
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "remember",
+            "description": "寫下一則筆記，之後整理記憶時會納入。使用者要你記住某件事，或某件事明顯值得記住時使用。",
+            "parameters": {
+                "type": "object",
+                "properties": {"content": {"type": "string", "description": "要記住的事，寫清楚是誰、什麼事、什麼時候"}},
+                "required": ["content"],
+            },
+        },
+    },
+]
+
+DEFAULT_MEMORY_RULES = """<記憶使用規則>
+你有長期記憶工具：
+- search_memory：使用者提到過去的事、或你不確定自己記不記得時，先查再回答，不要瞎猜；查不到就換同義詞或具體名稱再查一次。
+- remember：使用者要你記住某件事，或某件事明顯值得記住時，寫一則筆記。
+記憶中標註「未確認」的內容，提起時用不確定的語氣。
+</記憶使用規則>"""
+
+
+def mem_cfg(key: str, default: Any) -> Any:
+    return cfg("memory", key, default)
+
+
+def _truncate(text: str, budget: int, suffix: str = "…") -> str:
+    text = (text or "").strip()
+    return text if len(text) <= budget else text[:budget].rstrip() + suffix
+
+
+def _first_line(text: str) -> str:
+    for line in (text or "").splitlines():
+        if line.strip():
+            return line.strip().lstrip("#").strip()
+    return ""
+
+
+@dataclass
+class DreamResult:
+    ok: bool
+    message: str
+    pages_changed: list[str] = field(default_factory=list)
+    notes_integrated: int = 0
+    notes_rejected: list[tuple[int, str]] = field(default_factory=list)
+    turns_consolidated: int = 0
+    token_usage: dict = field(default_factory=dict)
+    conflict: bool = False  # pages changed underneath (another process dreamed); safe to retry
+
+    def summary(self) -> str:
+        if not self.ok or not (self.pages_changed or self.notes_integrated or self.notes_rejected
+                               or self.turns_consolidated):
+            return self.message
+        lines = [
+            (f"整理了 {self.turns_consolidated} 輪對話，"
+             f"筆記 {self.notes_integrated} 則納入、{len(self.notes_rejected)} 則退回。"),
+            f"更新的記憶頁：{', '.join(self.pages_changed) if self.pages_changed else '（無）'}",
+        ]
+        lines.extend(f"- 退回 note#{uid}：{reason}" for uid, reason in self.notes_rejected)
+        return "\n".join(lines)
+
+
+class _ToolSession:
+    """Executes the persona's memory tools for one chat turn. `remember` notes are buffered and only
+    written if the turn succeeds (a failed/rejected reply must not leave notes behind)."""
+
+    def __init__(self, ctx: ChatContextManager, persona: Persona, user_dict: UserDict):
+        self.ctx, self.persona, self.user_dict = ctx, persona, user_dict
+        self.notes: list[str] = []
+
+    async def __call__(self, name: str, args: dict) -> str:
+        if name == "search_memory":
+            query = str(args.get("query", "")).strip()
+            if not query:
+                return "（請提供要查詢的內容）"
+            return format_hits(self.ctx.search_memory(self.persona, query, self.user_dict.effective_name))
+        if name == "remember":
+            content = str(args.get("content", "")).strip()[:500]
+            if not content:
+                return "（沒有內容可以記）"
+            self.notes.append(content)
+            return "已記下，之後整理記憶時會納入。"
+        return f"（未知的工具：{name}）"
+
 
 class ChatContextManager:
     """Holds shared database, API, and cache references across multiple Cogs."""
-    def __init__(self):
-        self.db = PersonaDatabase("llm_character_cards.db")
+
+    def __init__(self, db_path: str | None = None):
+        self.db = PersonaDatabase(db_path or cfg("database", "path", DB_DEFAULT_PATH))
         self.llm_api = LLMAPI()
-        self.jev_api = JevAPI()
-        self.ban_list: list[int] = config_toml.get("auth", {}).get("ban_list", [])
+        try:
+            self.jev_api: JevAPI | None = JevAPI()
+        except Exception as e:
+            print(f"[Jev] disabled: {e!r}")
+            self.jev_api = None
+        self.retriever = MemoryRetriever(
+            self.db,
+            rrf_k=int(mem_cfg("rrf_k", 60)),
+            transcript_limit=int(mem_cfg("search_transcript_limit", 400)),
+        )
 
         # Shared caches (mutating these in one Cog updates them everywhere)
         self.persona_cache: dict[int, Persona] = {}
         self.selection_cache: dict[int, int] = {}
         self.discord_user_cache: dict[int, UserDict] = {}
+
+        self.llm_api.usage_hook = self._record_usage
+        self._quota_alerts: list[str] = []
+        self._quota_alerted: set[tuple[str, str, int]] = set()
+
+        self._volatile_warned: set[int] = set()
+        self._hydrated: set[int] = set()
+        self._dream_locks: dict[int, asyncio.Lock] = {}
+        self._dream_failed_at: dict[int, int] = {}  # persona_uid -> time_ns of last failed dream (retry backoff)
+        self._background: set[asyncio.Task] = set()
+
+    @property
+    def ban_list(self) -> list[int]:
+        return cfg("auth", "ban_list", [])
 
     async def clear_cache(self):
         """Clear the persona and selection caches."""
@@ -37,9 +192,414 @@ class ChatContextManager:
         await self.llm_api.get_available_models(force_refresh=True)  # Refresh the model list in the LLM API
 
     async def cleanup(self):
+        for task in list(self._background):
+            task.cancel()
         await self.llm_api.cleanup()
+        if self.jev_api:
+            await self.jev_api.cleanup()
 
     async def autocomplete_persona_id(self, user_id: int, user_role_ids: set[int], current: str) -> list[Persona]:
-        """Autocomplete function for persona_id parameter in editpersona command."""
-        personas = self.persona_cache.values() if self.persona_cache else self.db.list_personas(user_id, user_role_ids)
-        return [p for p in personas if current in str(p.uid) or current.lower() in p.persona_name.lower()]
+        """Personas the user may see, filtered by id / name. Always from the DB, which applies permissions."""
+        personas = self.db.list_personas(user_id, user_role_ids)
+        current = current.lower()
+        return [p for p in personas if current in str(p.uid) or current in p.persona_name.lower()]
+
+    def spawn(self, coro: Coroutine) -> asyncio.Task:
+        """Run a background task, keep a reference, and log (not swallow) its exception."""
+        task = asyncio.create_task(coro)
+        self._background.add(task)
+
+        def _done(t: asyncio.Task) -> None:
+            self._background.discard(t)
+            if not t.cancelled() and t.exception() is not None:
+                logger.error("Background task failed", exc_info=t.exception())
+
+        task.add_done_callback(_done)
+        return task
+
+    # ------------------------------------------------------------------ usage counters
+
+    @staticmethod
+    def usage_day() -> str:
+        """Today's date in the timezone the provider's daily quota resets in ([usage] tz_offset_hours)."""
+        tz = timezone(timedelta(hours=float(cfg("usage", "tz_offset_hours", 8))))
+        return datetime.now(tz).strftime("%Y-%m-%d")
+
+    def _record_usage(self, model: str, kind: str, numbers: dict[str, float], error: bool) -> None:
+        day = self.usage_day()
+        self.db.record_llm_usage(
+            day, model, kind,
+            prompt_tokens=int(numbers["prompt_tokens"]), completion_tokens=int(numbers["completion_tokens"]),
+            cached_tokens=int(numbers["cached_tokens"]), cost=float(numbers["cost"]), error=error,
+        )
+        limit = (cfg("usage", "daily_limits", {}) or {}).get(model)
+        if not limit:
+            return
+        used = self.db.llm_requests_for(day, model)
+        for threshold in (90, 100):
+            key = (day, model, threshold)
+            if used * 100 >= threshold * limit and key not in self._quota_alerted:
+                self._quota_alerted.add(key)
+                self._quota_alerts.append(f"⚠️ {model} 今日已用 {used}/{limit} request（{threshold}%）")
+
+    def pop_quota_alerts(self) -> list[str]:
+        alerts, self._quota_alerts = self._quota_alerts, []
+        return alerts
+
+    def usage_brief(self, model: str | None = None) -> str:
+        """One line for the per-turn debug message, e.g. "今日 gemini: 37/200 request"."""
+        model = model or self.llm_api.main_model
+        used = self.db.llm_requests_for(self.usage_day(), model)
+        limit = (cfg("usage", "daily_limits", {}) or {}).get(model)
+        return f"今日 {model}: {used}{f'/{limit}' if limit else ''} request"
+
+    def usage_report(self, day: str | None = None) -> str:
+        day = day or self.usage_day()
+        rows = self.db.list_llm_usage(day)
+        if not rows:
+            return f"📊 {day}：還沒有任何 request。"
+        limits = cfg("usage", "daily_limits", {}) or {}
+        lines = [f"📊 {day} 用量（UTC{float(cfg('usage', 'tz_offset_hours', 8)):+g}）"]
+        for model in dict.fromkeys(r.model for r in rows):
+            mine = [r for r in rows if r.model == model]
+            total = sum(r.requests for r in mine)
+            limit = limits.get(model)
+            head = f"{total}/{limit} request（{total * 100 // limit}%）" if limit else f"{total} request"
+            kinds = "・".join(f"{r.kind} {r.requests}" for r in mine)
+            errors = sum(r.errors for r in mine)
+            prompt, cached = sum(r.prompt_tokens for r in mine), sum(r.cached_tokens for r in mine)
+            completion, cost = sum(r.completion_tokens for r in mine), sum(r.cost for r in mine)
+            lines.append(f"**{model}**：{head}")
+            lines.append(f"  {kinds}{f'・失敗 {errors}' if errors else ''}")
+            if prompt or completion:
+                hit = f"，快取命中 {cached:,}（{cached * 100 // prompt}%）" if prompt else ""
+                lines.append(f"  token：輸入 {prompt:,}{hit}・輸出 {completion:,}{f'・cost {cost:.4f}' if cost else ''}")
+        return "\n".join(lines)
+
+    # ------------------------------------------------------------------ names / sessions
+
+    def user_name(self, user_uid: int, hint: str | None = None) -> str:
+        cached = self.discord_user_cache.get(user_uid)
+        if cached:
+            return cached.effective_name
+        user = self.db.get_discord_user(user_uid)
+        if user and user.preferred_name:
+            return user.preferred_name
+        return hint or f"User{user_uid % 10000}"
+
+    def ensure_session(self, persona_uid: int) -> int:
+        """Rehydrate the persona's session memory from the DB the first time it is used after a restart."""
+        if persona_uid in self._hydrated:
+            return 0
+        self._hydrated.add(persona_uid)
+        limit = int(cfg("llm_model", "detail_memory_range", 14))
+        rows = self.db.list_recent_chat_interactions(persona_uid, limit, self.db.get_session_reset(persona_uid))
+        loaded = self.llm_api.hydrate(persona_uid, rows)
+        if loaded:
+            print(f"Rehydrated {loaded} turns of session memory for persona #{persona_uid}")
+        return loaded
+
+    def bonk(self, persona_uid: int) -> None:
+        """Erase session memory; the DB watermark keeps it erased across restarts."""
+        self.llm_api.reset_memory(persona_uid)
+        self.db.set_session_reset(persona_uid, time_ns())
+        self._hydrated.add(persona_uid)
+
+    def goback(self, persona_uid: int) -> ChatInteraction | None:
+        """Revert the last turn in memory and delete its transcript row."""
+        self.ensure_session(persona_uid)
+        removed = self.llm_api.revert_last_interaction(persona_uid)
+        if removed:
+            self.db.delete_chat_interaction(removed.msg_uid)
+        return removed
+
+    def forget_user(self, persona_uid: int, user_uid: int) -> tuple[bool, int]:
+        return self.db.forget_user(persona_uid, user_uid)
+
+    # ------------------------------------------------------------------ read path
+
+    def _page_user_names(self, pages: list[MemoryPage]) -> dict[int, str]:
+        return {p.user_uid: self.user_name(p.user_uid) for p in pages if p.user_uid is not None}
+
+    def search_memory(
+        self, persona: Persona, query: str, speaker_name: str | None = None, top_k: int | None = None
+    ) -> list[SearchHit]:
+        pages = self.db.list_memory_pages(persona.uid)
+        docs = self.retriever.corpus(
+            persona.uid,
+            persona.persona_name,
+            exclude_msg_uids=self.llm_api.session_msg_uids(persona.uid),
+            user_names=self._page_user_names(pages),
+        )
+        topic = None
+        if mem_cfg("use_jev_topic", False):  # experimental: topic of the latest analyzed turn
+            topic = next((ci.jev_topic for ci in reversed(self.llm_api.inspect_memory(persona.uid)) if ci.jev_topic),
+                         None)
+        k = top_k or int(cfg("llm_model", "retrieval_memory_range", 3))
+        return self.retriever.search(docs, query, speaker_name=speaker_name, topic=topic, top_k=k,
+                                     extra_names=[persona.persona_name])
+
+    @staticmethod
+    def _search_hint() -> str:
+        return "…（更多內容可用 search_memory 查詢）" if mem_cfg("agent_tools", True) else "…"
+
+    def memory_index(self, persona: Persona) -> str:
+        """Speaker-independent part of the injected layer (system prompt, cacheable): shared page head,
+        everyone the persona knows (first line of each page), and the memory usage rules.
+        Changes only when dreaming rewrites pages."""
+        pages = self.db.list_memory_pages(persona.uid)
+        shared = next((p for p in pages if p.subject_key == SHARED_SUBJECT), None)
+        index_budget = int(mem_cfg("inject_index_chars", 800))
+        index_parts = []
+        if shared:
+            index_parts.append(_truncate(shared.content, index_budget // 2, self._search_hint()))
+        known = [line for p in pages if p.user_uid is not None and (line := _first_line(p.content))]
+        if known:
+            index_parts.append("我認識的人：\n" + "\n".join(f"- {line}" for line in known))
+
+        out = ""
+        if index_parts:
+            out = "<記憶索引>\n" + _truncate("\n".join(index_parts), index_budget, self._search_hint()) + "\n</記憶索引>"
+        if mem_cfg("agent_tools", True):
+            rules = cfg("prompt_template", "memory_rules", "") or DEFAULT_MEMORY_RULES
+            out = f"{out}\n{rules}" if out else rules
+        return out
+
+    def speaker_memory(self, persona: Persona, user_dict: UserDict) -> str:
+        """The current speaker's page (depth 0: differs per speaker in a shared channel)."""
+        page = self.db.get_memory_page(persona.uid, user_subject(user_dict.uid))
+        if not page:
+            return ""
+        budget = int(mem_cfg("inject_user_chars", 1500))
+        return f"<關於{user_dict.effective_name}的記憶>\n{_truncate(page.content, budget, self._search_hint())}\n</關於{user_dict.effective_name}的記憶>"
+
+    def build_memory_context(self, persona: Persona, user_dict: UserDict) -> str:
+        """Everything memory-related that one request sees (for debugging / tests)."""
+        return "\n".join(part for part in (self.memory_index(persona), self.speaker_memory(persona, user_dict)) if part)
+
+    def build_prompt_layout(self, persona: Persona, user_dict: UserDict, retrieved: str = "") -> PromptLayout:
+        if persona.uid not in self._volatile_warned and (volatile := volatile_placeholders(persona.content)):
+            self._volatile_warned.add(persona.uid)
+            print(f"[prompt] persona #{persona.uid} card uses {volatile} in the system prompt: the prefix changes "
+                  f"per request/speaker, so provider prefix caching cannot hit. Prefer [prompt_preset] depth0 / {{{{date}}}}.")
+        return build_layout(
+            persona, user_dict,
+            memory_index=self.memory_index(persona),
+            speaker_memory=self.speaker_memory(persona, user_dict),
+            retrieved=retrieved,
+        )
+
+    def _previous_user_prompt(self, persona_uid: int) -> str:
+        mem = self.llm_api.inspect_memory(persona_uid)
+        return mem[-1].user_prompt if mem else ""
+
+    # ------------------------------------------------------------------ chat turn
+
+    async def chat(
+        self,
+        persona: Persona,
+        user_dict: UserDict,
+        content: str,
+        *,
+        image_b64: str | None = None,
+        image_mime: str = "image/jpeg",
+        stored_prompt: str | None = None,
+    ) -> TrimedResponse:
+        """One persona reply with the memory hierarchy wired in. Persists the turn (and notes) on success."""
+        self.ensure_session(persona.uid)
+        agent_tools = bool(mem_cfg("agent_tools", True))
+        tool_session = _ToolSession(self, persona, user_dict) if agent_tools else None
+        retrieved = ""
+        if not agent_tools:
+            # fallback when the model/endpoint has no tool calling: put top-k search results into depth 0
+            query = " ".join(filter(None, [content, self._previous_user_prompt(persona.uid)]))
+            hits = self.search_memory(persona, query, user_dict.effective_name)
+            if hits:
+                retrieved = f"<可能相關的記憶>\n{format_hits(hits)}\n</可能相關的記憶>"
+        layout = self.build_prompt_layout(persona, user_dict, retrieved)
+
+        response = await self.llm_api.persona_chat_oneshot(
+            content,
+            persona,
+            user_dict,
+            encoded_image=image_b64,
+            image_mime=image_mime,
+            system_prompt=layout.system,
+            depth0=layout.depth0,
+            tools=MEMORY_TOOLS if agent_tools else None,
+            tool_executor=tool_session,
+            stored_prompt=stored_prompt,
+            msg_uid=time_ns(),
+        )
+        ci = response.interaction
+        if response._code != 200 or ci is None:
+            return response
+
+        if not self.db.save_chat_interaction(ci):
+            print(f"Failed to save chat interaction {ci.msg_uid}")
+        for note in tool_session.notes if tool_session else []:
+            self.db.create_memory_note(persona.uid, user_dict.uid, note, source_msg_uid=ci.msg_uid)
+        self.db.increment_interaction_count(persona.uid, user_dict.uid)
+        return response
+
+    async def analyze_turn(self, persona: Persona, user_dict: UserDict, ci: ChatInteraction) -> dict | None:
+        """Jev scores for one turn, stored as hints on the transcript. Never raises."""
+        if self.jev_api is None or not mem_cfg("use_jev", True):
+            return None
+        result = await self.jev_api.analyze_turn(ci.user_prompt, ci.main_content, persona.persona_name,
+                                                 user_dict.effective_name)
+        self.db.record_llm_usage(self.usage_day(), self.jev_api.jev_model or "jev", "jev", error=result is None)
+        if result:
+            ci.jev_intent, ci.jev_topic = result["intent"], result["topic"]
+            ci.jev_memorable, ci.jev_impact = result["memorable"], result["decision_impact"]
+            self.db.update_chat_interaction(
+                ci.msg_uid, jev_intent=ci.jev_intent, jev_topic=ci.jev_topic,
+                jev_memorable=ci.jev_memorable, jev_impact=ci.jev_impact,
+            )
+        return result
+
+    # ------------------------------------------------------------------ write path: dreaming
+
+    def should_dream(self, persona_uid: int) -> bool:
+        if not mem_cfg("auto_dream", True):
+            return False
+        if self.is_dreaming(persona_uid) or self._in_backoff(persona_uid):
+            return False
+        threshold = int(cfg("llm_model", "summary_memory_range", 14))
+        return self.db.count_unconsolidated_interactions(persona_uid) >= threshold
+
+    def is_dreaming(self, persona_uid: int) -> bool:
+        lock = self._dream_locks.get(persona_uid)
+        return bool(lock and lock.locked())
+
+    def _in_backoff(self, persona_uid: int) -> bool:
+        failed_at = self._dream_failed_at.get(persona_uid)
+        retry_ns = float(mem_cfg("dream_retry_minutes", 30)) * 60 * 1e9
+        return failed_at is not None and time_ns() - failed_at < retry_ns
+
+    def idle_dream_candidates(self) -> list[int]:
+        """Personas with unconsolidated turns or pending notes and no chat for `dream_idle_minutes`."""
+        idle_ns = int(float(mem_cfg("dream_idle_minutes", 30)) * 60 * 1e9)
+        now = time_ns()
+        recent = set()
+        candidates = []
+        for persona_uid, _count, newest in self.db.unconsolidated_activity():
+            if now - newest >= idle_ns:
+                candidates.append(persona_uid)
+            else:
+                recent.add(persona_uid)
+        for persona_uid in self.db.personas_with_pending_notes():
+            if persona_uid not in recent and persona_uid not in candidates:
+                candidates.append(persona_uid)
+        return [uid for uid in candidates if not self.is_dreaming(uid) and not self._in_backoff(uid)]
+
+    async def dream(self, persona: Persona) -> DreamResult:
+        """One consolidation pass for a persona. Single writer per persona; writes nothing on failure."""
+        lock = self._dream_locks.setdefault(persona.uid, asyncio.Lock())
+        if lock.locked():
+            return DreamResult(ok=False, message="這個角色正在整理記憶中，請稍後再試。")
+        async with lock:
+            result = await self._dream_locked(persona)
+        if result.ok:
+            self._dream_failed_at.pop(persona.uid, None)
+        else:
+            self._dream_failed_at[persona.uid] = time_ns()
+        return result
+
+    async def _dream_locked(self, persona: Persona) -> DreamResult:
+        pid = persona.uid
+        turns = self.db.list_unconsolidated_interactions(pid, limit=int(mem_cfg("dream_batch_turns", 40)))
+        notes = self.db.list_memory_notes(pid, status=NOTE_PENDING, limit=int(mem_cfg("dream_batch_notes", 10)))
+        if not turns and not notes:
+            return DreamResult(ok=True, message="沒有需要整理的內容。")
+        return await self._consolidate(persona, turns, notes, kind="dream")
+
+    async def backfill_batch(self, persona: Persona, turns: list[ChatInteraction]) -> DreamResult:
+        """Consolidate one batch of never-dreamed history into pages (backfill_memory_pages.py).
+        Shares the persona's dream lock; page writes are additionally version-checked across processes."""
+        lock = self._dream_locks.setdefault(persona.uid, asyncio.Lock())
+        async with lock:
+            return await self._consolidate(persona, turns, [], kind="backfill")
+
+    async def _consolidate(
+        self, persona: Persona, turns: list[ChatInteraction], notes: list, *, kind: str
+    ) -> DreamResult:
+        """One dreaming pass over `turns` + `notes`: rewrite pages, rule on notes, mark turns consolidated."""
+        pid = persona.uid
+
+        # Which pages may be rewritten: every page we show the model in full, so it never overwrites unseen text.
+        user_uids = list(dict.fromkeys([*(t.user_uid for t in turns), *(n.user_uid for n in notes if n.user_uid)]))
+        if any(n.user_uid is None for n in notes):
+            # notes without an owner (legacy /memo summaries) may concern anyone this persona knows
+            user_uids = list(dict.fromkeys([*user_uids, *self.db.list_users_for_persona(pid)]))
+        hint_names = {t.user_uid: t.user_display_name for t in turns if t.user_display_name}
+        names = {uid: self.user_name(uid, hint_names.get(uid)) for uid in user_uids}
+        subjects = [SHARED_SUBJECT, *(user_subject(uid) for uid in user_uids)]
+        pages: dict[str, tuple[str, str | None]] = {}
+        versions: dict[str, int] = {}
+        for subject in subjects:
+            page = self.db.get_memory_page(pid, subject)
+            label = "共用" if subject == SHARED_SUBJECT else names[int(subject.removeprefix("user:"))]
+            pages[subject] = (label, page.content if page else None)
+            versions[subject] = page.version if page else 0
+
+        page_chars = int(mem_cfg("page_chars", 1500))
+        system = render_template(
+            cfg("prompt_template", "dream", "") or DEFAULT_DREAM_SYSTEM,
+            persona=persona.persona_name,
+            today=datetime.now(TWTZ).strftime("%Y-%m-%d (%a)"),
+            page_chars=page_chars,
+        )
+        use_hints = bool(mem_cfg("use_jev_hints", True))
+        prompt = build_dream_prompt(
+            persona_name=persona.persona_name,
+            pages=pages,
+            notes=notes,
+            turns=turns,
+            user_names=names,
+            jev_hint_memorable=float(mem_cfg("jev_hint_memorable", 0.55)) if use_hints else None,
+            jev_hint_impact=float(mem_cfg("jev_hint_impact", 1.70)) if use_hints else None,
+        )
+        dream_model = mem_cfg("model_dream", "") or None
+        dream_provider = mem_cfg("provider_dream", "") or None
+        if dream_provider and not dream_model:
+            print(f"[dream] provider_dream={dream_provider!r} needs model_dream; using the main provider instead")
+            dream_provider = None
+        response = await self.llm_api.complete(
+            system, prompt,
+            model=dream_model,
+            provider=dream_provider,
+            max_tokens=int(mem_cfg("dream_max_tokens", 16000)),  # page rewrites + reasoning need headroom
+            kind=kind,
+        )
+        if response._code != 200:
+            return DreamResult(ok=False, message=f"整理失敗（未寫入任何資料）：{response.response_text[:300]}",
+                               token_usage=response.token_usage)
+
+        plan = parse_dream_output(
+            response.response_text,
+            allowed_subjects=set(subjects),
+            note_uids={n.note_uid for n in notes},
+            max_page_chars=page_chars * 2,
+        )
+        if plan is None:
+            logger.warning("Unparseable dream output for persona %s:\n%s", pid, response.response_text[:2000])
+            return DreamResult(ok=False, message="整理結果無法解析（未寫入任何資料）。", token_usage=response.token_usage)
+
+        consolidated = [t.msg_uid for t in turns]
+        try:
+            self.db.commit_dream(pid, plan.pages, plan.verdicts, consolidated, expected_versions=versions)
+        except PageConflictError as e:
+            return DreamResult(ok=False, conflict=True, token_usage=response.token_usage,
+                               message=f"記憶頁在整理期間被其他程序更新（{e}），這批未寫入，可以重試。")
+        self.llm_api.mark_memorized(pid, consolidated)
+        return DreamResult(
+            ok=True,
+            message="整理完成。",
+            pages_changed=[subject if subject == SHARED_SUBJECT else f"{subject}（{pages[subject][0]}）"
+                           for subject, _ in plan.pages],
+            notes_integrated=sum(1 for _, integrated, _ in plan.verdicts if integrated),
+            notes_rejected=[(uid, reason) for uid, integrated, reason in plan.verdicts if not integrated],
+            turns_consolidated=len(consolidated),
+            token_usage=response.token_usage,
+        )

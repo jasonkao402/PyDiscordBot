@@ -1,0 +1,478 @@
+"""Long-term memory search: BM25 + grep hybrid retrieval fused with Reciprocal Rank Fusion.
+
+Corpus = the lower layers of the memory hierarchy for one persona:
+  * wiki pages, split into entries (one bullet / paragraph each)
+  * memory notes that dreaming has not consolidated yet (pending)
+  * transcripts (chat turns) outside the current session window
+
+Everything here is pure / DB-read-only so it can be unit tested without Discord or an LLM.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import math
+import re
+import unicodedata
+from collections import Counter
+from dataclasses import dataclass
+from functools import lru_cache
+from typing import TYPE_CHECKING
+
+import jieba
+
+from persona_db.DatabaseModels import NOTE_PENDING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Sequence
+
+    from persona_db.DatabaseModels import ChatInteraction, MemoryNote, MemoryPage
+    from persona_db.PersonaDatabase import PersonaDatabase
+
+logger = logging.getLogger(__name__)
+
+STOPWORDS = frozenset(
+    # zh (simplified, because tokens are normalized with OpenCC t2s)
+    "的 了 是 我 你 他 她 它 们 在 和 与 及 也 都 就 又 还 很 吗 呢 啊 吧 喔 哦 呀 啦 嘛 么 这 那 个 有 没 不 要 会 说 着 过 "
+    "一 上 下 吗 被 把 让 给 对 从 到 而 但 或 如果 因为 所以 什么 怎么 这个 那个 我们 你们 他们 自己 一下 一个 "
+    # en
+    "a an the and or but if of to in on at for with is are was were be been it this that i you he she we they "
+    "me my your his her our their do does did not no yes so as by from".split()
+)
+
+_PUNCT_RE = re.compile(r"^[\W_]+$", re.UNICODE)
+_BULLET_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+")
+
+
+@lru_cache(maxsize=1)
+def _opencc():  # -> opencc.OpenCC | None
+    try:
+        import opencc
+
+        return opencc.OpenCC("t2s")
+    except Exception as e:
+        logger.warning("OpenCC unavailable (%s); tokenizing without t2s normalization", e)
+        return None
+
+
+def normalize(text: str) -> str:
+    """Lowercase + NFKC + Traditional->Simplified (only for matching; stored text is unchanged)."""
+    text = unicodedata.normalize("NFKC", text).lower()
+    converter = _opencc()
+    return converter.convert(text) if converter else text
+
+
+@lru_cache(maxsize=4096)
+def _tokenize_normalized(normalized: str) -> tuple[str, ...]:
+    tokens = []
+    for raw in jieba.lcut_for_search(normalized):
+        tok = raw.strip()
+        if not tok or tok in STOPWORDS or _PUNCT_RE.match(tok):
+            continue
+        if len(tok) == 1 and tok.isascii():
+            continue
+        tokens.append(tok)
+    return tuple(tokens)
+
+
+def tokenize(text: str) -> list[str]:
+    return list(_tokenize_normalized(normalize(text)))
+
+
+@dataclass(frozen=True)
+class MemoryDoc:
+    doc_id: str  # "page:<page_uid>:<n>" | "note:<note_uid>" | "msg:<msg_uid>"
+    kind: str  # "page" | "note" | "transcript"
+    text: str
+    date: str  # YYYY-MM-DD
+    label: str  # human readable source, e.g. "石蓮的記憶頁"
+    topic: str | None = None
+    who: str | None = None  # person the doc is about/by (page owner, transcript speaker); a name, not content
+
+
+class BM25Index:
+    """Plain Okapi BM25 over pre-tokenized documents."""
+
+    def __init__(self, docs_tokens: Sequence[Sequence[str]], k1: float = 1.2, b: float = 0.75):
+        self.k1, self.b = k1, b
+        self.tfs = [Counter(tokens) for tokens in docs_tokens]
+        self.lengths = [len(tokens) for tokens in docs_tokens]
+        self.avgdl = (sum(self.lengths) / len(self.lengths)) if self.lengths else 0.0
+        df: Counter[str] = Counter()
+        for tf in self.tfs:
+            df.update(tf.keys())
+        n = len(self.tfs)
+        self.idf = {term: math.log(1 + (n - freq + 0.5) / (freq + 0.5)) for term, freq in df.items()}
+
+    def scores(self, query_tokens: Iterable[str]) -> list[float]:
+        terms = [t for t in set(query_tokens) if t in self.idf]
+        result = []
+        for tf, length in zip(self.tfs, self.lengths, strict=True):
+            score = 0.0
+            norm = self.k1 * (1 - self.b + self.b * length / self.avgdl) if self.avgdl else self.k1
+            for term in terms:
+                freq = tf.get(term, 0)
+                if freq:
+                    score += self.idf[term] * freq * (self.k1 + 1) / (freq + norm)
+            result.append(score)
+        return result
+
+
+def bm25_rank(docs: Sequence[MemoryDoc], query: str) -> list[str]:
+    """doc_ids with a positive BM25 score, best first."""
+    if not docs:
+        return []
+    index = BM25Index([tokenize(d.text) for d in docs])
+    scored = [(s, i) for i, s in enumerate(index.scores(tokenize(query))) if s > 0]
+    scored.sort(key=lambda x: (-x[0], -date_key(docs[x[1]])))
+    return [docs[i].doc_id for _, i in scored]
+
+
+def date_key(doc: MemoryDoc) -> int:
+    """Sortable integer for a YYYY-MM-DD date (0 when unknown)."""
+    digits = doc.date.replace("-", "")
+    return int(digits) if digits.isdigit() else 0
+
+
+def _is_cjk(ch: str) -> bool:
+    return "\u4e00" <= ch <= "\u9fff" or "\u3400" <= ch <= "\u4dbf"
+
+
+def grep_keywords(query: str, extra: Iterable[str] = ()) -> list[str]:
+    """Literal keywords for grep: query tokens of length >= 2 or single CJK characters (e.g. 狗 matches 狗狗),
+    plus extra terms (e.g. the speaker's name)."""
+    words = [t for t in tokenize(query) if len(t) >= 2 or _is_cjk(t)]
+    words.extend(normalize(e).strip() for e in extra if e and e.strip())
+    return list(dict.fromkeys(words))
+
+
+def grep_rank(docs: Sequence[MemoryDoc], keywords: Sequence[str]) -> list[str]:
+    """Rank by number of distinct keywords appearing as substrings; ties broken by recency.
+
+    Catches names, English words and numbers that jieba tends to split (e.g. "Pokémon" -> "Pok","é","mon").
+    """
+    if not keywords:
+        return []
+    scored = []
+    for doc in docs:
+        haystack = normalize(doc.text)
+        hits = sum(1 for kw in keywords if kw and kw in haystack)
+        if hits:
+            scored.append((hits, date_key(doc), doc.doc_id))
+    scored.sort(key=lambda x: (-x[0], -x[1]))
+    return [doc_id for _, _, doc_id in scored]
+
+
+def topic_rank(docs: Sequence[MemoryDoc], topic: str | None) -> list[str]:
+    """Experimental: documents tagged with the same Jev topic, newest first."""
+    if not topic:
+        return []
+    same = [d for d in docs if d.topic == topic]
+    same.sort(key=date_key, reverse=True)
+    return [d.doc_id for d in same]
+
+
+def rrf_fuse(rankings: Sequence[Sequence[str]], k: int = 60) -> list[tuple[str, float]]:
+    """Reciprocal Rank Fusion: score(d) = sum over rankings of 1 / (k + rank), rank starting at 1.
+
+    Empty rankings contribute nothing; if every ranking is empty the result is empty.
+    """
+    scores: dict[str, float] = {}
+    for ranking in rankings:
+        for rank, doc_id in enumerate(ranking, start=1):
+            scores[doc_id] = scores.get(doc_id, 0.0) + 1.0 / (k + rank)
+    return sorted(scores.items(), key=lambda kv: -kv[1])
+
+
+# ---------------------------------------------------------------------- corpus building
+
+def split_page_entries(content: str) -> list[str]:
+    """Split a markdown page into searchable entries.
+
+    Each bullet (with its continuation lines) is one entry; plain paragraphs are entries too.
+    The nearest heading is prefixed so an entry keeps its context ("## 喜好 / 喜歡拉麵").
+    """
+    entries: list[str] = []
+    heading = ""
+    current: list[str] = []
+
+    def flush() -> None:
+        if current:
+            body = " ".join(line.strip() for line in current).strip()
+            if body:
+                entries.append(f"{heading} / {body}" if heading else body)
+            current.clear()
+
+    for line in content.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            flush()
+            continue
+        if stripped.startswith("#"):
+            flush()
+            heading = stripped.lstrip("#").strip()
+            continue
+        if _BULLET_RE.match(line):
+            flush()
+            current.append(_BULLET_RE.sub("", line))
+        else:
+            current.append(stripped)
+    flush()
+    return entries
+
+
+def _date_of(iso: str | None) -> str:
+    return (iso or "")[:10]
+
+
+def docs_from_page(page: MemoryPage, label: str, who: str | None = None) -> list[MemoryDoc]:
+    return [
+        MemoryDoc(f"page:{page.page_uid}:{n}", "page", entry, _date_of(page.updated_at), label, who=who)
+        for n, entry in enumerate(split_page_entries(page.content))
+    ]
+
+
+def docs_from_note(note: MemoryNote, label: str) -> MemoryDoc:
+    return MemoryDoc(f"note:{note.note_uid}", "note", note.content, _date_of(note.created_at), label)
+
+
+def docs_from_transcript(ci: ChatInteraction, persona_name: str) -> MemoryDoc:
+    who = ci.user_display_name or ci.user_internal_name or f"User{ci.user_uid % 10000}"
+    text = f"{who}：{ci.user_prompt or ''}\n{persona_name}：{ci.main_content or ''}"
+    return MemoryDoc(f"msg:{ci.msg_uid}", "transcript", text, _date_of(ci.created_at), "對話紀錄", ci.jev_topic, who)
+
+
+@dataclass
+class SearchHit:
+    doc: MemoryDoc
+    score: float
+
+
+class MemoryRetriever:
+    """Builds the per-persona corpus from the DB and runs the hybrid search."""
+
+    def __init__(self, db: PersonaDatabase, rrf_k: int = 60, transcript_limit: int = 400):
+        self.db = db
+        self.rrf_k = rrf_k
+        self.transcript_limit = transcript_limit
+
+    def corpus(
+        self,
+        persona_uid: int,
+        persona_name: str,
+        exclude_msg_uids: Iterable[int] = (),
+        user_names: dict[int, str] | None = None,
+    ) -> list[MemoryDoc]:
+
+        user_names = user_names or {}
+        docs: list[MemoryDoc] = []
+        for page in self.db.list_memory_pages(persona_uid):
+            uid = page.user_uid
+            owner = None if uid is None else user_names.get(uid, f"User{uid % 10000}")
+            label = "共用記憶頁" if owner is None else f"{owner}的記憶頁"
+            docs.extend(docs_from_page(page, label, who=owner))
+        # only pending notes: integrated ones now live (curated, possibly updated) in the pages,
+        # rejected ones contradicted the transcripts
+        docs.extend(docs_from_note(note, "筆記（未整理）") for note in self.db.list_memory_notes(persona_uid, status=NOTE_PENDING))
+        excluded = set(exclude_msg_uids)
+        for ci in self.db.list_chat_interactions_for_persona(persona_uid, limit=self.transcript_limit):
+            if ci.msg_uid not in excluded:
+                docs.append(docs_from_transcript(ci, persona_name))
+        return docs
+
+    def search(
+        self,
+        docs: Sequence[MemoryDoc],
+        query: str,
+        speaker_name: str | None = None,
+        topic: str | None = None,
+        top_k: int = 3,
+        extra_names: Iterable[str] = (),
+    ) -> list[SearchHit]:
+        """Hybrid search. Names (people, the persona) only *boost* ranking: a document must also match a
+        content word, otherwise every turn a person ever said would match their name and drown real hits."""
+        by_id = {d.doc_id: d for d in docs}
+        rankings = [
+            bm25_rank(docs, query),
+            grep_rank(docs, grep_keywords(query, [speaker_name] if speaker_name else [])),
+        ]
+        if topic:
+            rankings.append(topic_rank(docs, topic))
+
+        names = {normalize(n).strip() for n in (*(d.who for d in docs), speaker_name, *extra_names) if n}
+        names.discard("")
+        content_query = " ".join(t for t in tokenize(query) if not any(t in n or n in t for n in names))
+        qualifying_query = content_query or query  # a query made only of names may match by name
+        qualifying = set(bm25_rank(docs, qualifying_query)) | set(grep_rank(docs, grep_keywords(qualifying_query)))
+        fused = [(doc_id, s) for doc_id, s in rrf_fuse(rankings, k=self.rrf_k) if doc_id in qualifying]
+        return [SearchHit(by_id[doc_id], score) for doc_id, score in fused[:top_k]]
+
+
+def format_hits(hits: Sequence[SearchHit]) -> str:
+    if not hits:
+        return "（沒有找到相關記憶。可以換同義詞或更具體的名稱再查一次）"
+    return "\n".join(f"- [{h.doc.date or '日期不明'} · {h.doc.label}] {h.doc.text}" for h in hits)
+
+
+# ---------------------------------------------------------------------- dreaming (offline consolidation)
+
+DEFAULT_DREAM_SYSTEM = """你是「{persona}」的記憶整理者。
+目的：讓 {persona} 下次和每個人聊天時，記得對他們重要、而且對話當下看不到的事——近況、計畫、喜好、你們之間的約定與梗、被糾正過的事。
+你會拿到現有的記憶頁、待整理的筆記、以及新的對話紀錄，請改寫需要更新的記憶頁。
+
+原則：
+- 以對話紀錄為準。筆記和對話紀錄矛盾，判定 rejected 並說明原因。
+- 來源在本批對話中的筆記，若本批紀錄找不到根據也判定 rejected；來源是較早對話或舊版摘要的筆記，原始對話不在本批，只要不矛盾就納入（標為「舊摘要，未確認」）。
+- 抽象整理，不要逐句抄寫；合併重複，刪掉過時或已不重要的內容。
+- 每條事實後面標註（日期，來源，已確認/未確認）：使用者親口說的是「已確認」，推測的是「未確認」。
+- 有時效的事（考試、約會、出差……）要寫出日期；已經過去的改成過去式或刪除。今天是 {today}。
+- 使用者頁的第一行寫「# 名字：一句話摘要」。每頁不超過 {page_chars} 字。
+- shared 頁記錄群組共同的事件和梗，以及 {persona} 被要求遵守的規則。
+- 只輸出 JSON，不要任何其他文字。"""
+
+DREAM_OUTPUT_SPEC = """## 輸出格式（只輸出這個 JSON）
+{"pages": [{"subject": "shared 或 user:<id>", "content": "整頁新的 markdown"}],
+ "notes": [{"note_id": 12, "verdict": "integrated 或 rejected", "reason": "簡短原因"}]}
+- pages 只列出有變動的頁；content 給空字串代表刪除該頁。
+- 每一條待整理筆記都要給出 verdict。"""
+
+
+def render_template(template: str, **values: object) -> str:
+    """`{name}` substitution that leaves other braces (e.g. JSON examples) alone."""
+    for key, value in values.items():
+        template = template.replace("{" + key + "}", str(value))
+    return template
+
+
+def _clip(text: str, limit: int) -> str:
+    text = (text or "").strip()
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def build_dream_prompt(
+    *,
+    persona_name: str,
+    pages: dict[str, tuple[str, str | None]],
+    notes: Sequence[MemoryNote],
+    turns: Sequence[ChatInteraction],
+    user_names: dict[int, str],
+    jev_hint_memorable: float | None = 0.55,
+    jev_hint_impact: float | None = 1.70,
+    turn_chars: int = 600,
+) -> str:
+    """User message for one dreaming pass.
+
+    pages: subject_key -> (label, current content or None when the page does not exist yet).
+    Jev scores are passed as *hints* only; the model decides what is worth keeping.
+    """
+    out = ["## 現有記憶頁（可以改寫的頁面）"]
+    for subject, (label, content) in pages.items():
+        out.append(f"### {subject}（{label}）\n{content.strip() if content else '（尚未建立）'}")
+
+    out.append("\n## 待整理的筆記")
+    batch_uids = {ci.msg_uid for ci in turns}
+    if notes:
+        for note in notes:
+            who = user_names.get(note.user_uid, "未指定") if note.user_uid is not None else "未指定"
+            if note.source_msg_uid is None:
+                source = "舊版摘要，原始對話不在本批"
+            elif note.source_msg_uid in batch_uids:
+                source = "本批對話"
+            else:
+                source = "較早的對話，不在本批"
+            out.append(f"- note_id={note.note_uid}（{(note.created_at or '')[:10]}，關於：{who}，來源：{source}）\n"
+                       f"  {_clip(note.content, 1500)}")
+    else:
+        out.append("（無）")
+
+    out.append("\n## 新的對話紀錄（尚未整理，依時間排序）")
+    if turns:
+        for ci in turns:
+            who = ci.user_display_name or user_names.get(ci.user_uid) or f"User{ci.user_uid % 10000}"
+            line = (
+                f"[{(ci.created_at or '')[:16].replace('T', ' ')}] {who}（user:{ci.user_uid}）：{_clip(ci.user_prompt, turn_chars)}\n"
+                f"  {persona_name}：{_clip(ci.main_content, turn_chars)}"
+            )
+            hints = []
+            if jev_hint_memorable is not None and (ci.jev_memorable or 0) >= jev_hint_memorable:
+                hints.append("可能值得記住")
+            if jev_hint_impact is not None and (ci.jev_impact or 0) >= jev_hint_impact:
+                hints.append("缺了這件事可能會答錯")
+            if ci.jev_intent == "directive":
+                hints.append("使用者在糾正或定規則")
+            if hints:
+                line += f"\n  （Jev 提示，僅供參考：{'、'.join(hints)}）"
+            out.append(line)
+    else:
+        out.append("（無）")
+
+    out.append("\n" + DREAM_OUTPUT_SPEC)
+    return "\n".join(out)
+
+
+@dataclass
+class DreamPlan:
+    pages: list[tuple[str, str]]  # (subject_key, new content); "" deletes the page
+    verdicts: list[tuple[int, bool, str]]  # (note_uid, integrated?, reason)
+
+
+def _extract_json_object(text: str) -> dict | None:
+    text = (text or "").strip()
+    fence = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)
+    if fence:
+        text = fence.group(1).strip()
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end <= start:
+        return None
+    try:
+        data = json.loads(text[start : end + 1])
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def parse_dream_output(
+    text: str,
+    allowed_subjects: set[str],
+    note_uids: set[int],
+    max_page_chars: int = 3000,
+) -> DreamPlan | None:
+    """Validate the dreaming model's JSON. Returns None (write nothing) when it is not usable.
+
+    - pages for subjects that were not shown to the model are dropped (it never saw their content);
+    - notes the model did not rule on are treated as integrated, so they cannot starve the queue.
+    """
+    data = _extract_json_object(text)
+    if data is None:
+        return None
+    raw_pages = data.get("pages", [])
+    raw_notes = data.get("notes", [])
+    if not isinstance(raw_pages, list) or not isinstance(raw_notes, list):
+        return None
+
+    pages: dict[str, str] = {}
+    for item in raw_pages:
+        if not isinstance(item, dict):
+            continue
+        subject, content = item.get("subject"), item.get("content")
+        if isinstance(subject, str) and subject in allowed_subjects and isinstance(content, str):
+            pages[subject] = content[:max_page_chars]
+
+    verdicts: dict[int, tuple[bool, str]] = {}
+    for item in raw_notes:
+        if not isinstance(item, dict):
+            continue
+        try:
+            note_uid = int(item.get("note_id"))
+        except (TypeError, ValueError):
+            continue
+        verdict = str(item.get("verdict", "")).strip().lower()
+        if note_uid in note_uids and verdict in {"integrated", "rejected"}:
+            verdicts[note_uid] = (verdict == "integrated", str(item.get("reason", ""))[:300])
+    for note_uid in note_uids - verdicts.keys():
+        verdicts[note_uid] = (True, "（模型未回報，視為已讀）")
+
+    return DreamPlan(
+        pages=list(pages.items()),
+        verdicts=[(uid, integrated, reason) for uid, (integrated, reason) in sorted(verdicts.items())],
+    )

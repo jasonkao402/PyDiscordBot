@@ -130,15 +130,24 @@ class UserDict:
     # openai api role name regex = ^[a-zA-Z0-9_-]{1,64}$
     @property
     def role_name(self):
-        return self.name.replace('.', '_')
+        return re.sub(r"[^a-zA-Z0-9_-]", "_", self.name)[:64] or f"User{self.uid % 10000}"
+
+# Placeholders whose value changes between requests. Inside the system prompt they break provider prefix
+# caching, so prompt_preset keeps them for the depth-0 block (see helper_func/prompt_preset.py).
+VOLATILE_PLACEHOLDERS = ("time", "user", "descr")
+
 
 class PlaceholderReplacer:
-    def __init__(self, _user_dict: UserDict):
+    """{{user}} {{descr}} (current speaker), {{char}} (persona), {{time}} (minute), {{date}} (day)."""
+
+    def __init__(self, _user_dict: UserDict, char_name: str = ""):
         self.user_dict = _user_dict
         self.converters = {
             "user": lambda: self.user_dict.effective_name,
             "descr": lambda: self.user_dict.descr or "",
+            "char": lambda: char_name,
             "time": lambda: datetime.now(TWTZ).strftime("%Y/%m/%d %H:%M %a"),
+            "date": lambda: datetime.now(TWTZ).strftime("%Y/%m/%d %a"),
         }
 
     # 支援 Unicode（包含中文、日文、數字、底線）

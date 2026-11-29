@@ -1,0 +1,672 @@
+"""Tests for the memory hierarchy (search, dreaming, tool loop) and the Phase 0 fixes.
+
+Runs offline: an in-memory DB, a fake OpenAI client, and an in-memory config.
+    python -m unittest memory_unittest
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import tempfile
+import time
+import unittest
+from types import SimpleNamespace
+
+import config_loader
+
+# Must be set before importing modules that read config at import time.
+config_loader.config_toml.clear()
+config_loader.config_toml.update({
+    "llm_model": {
+        "provider_llm": "fake", "provider_jev": "nojev", "model_main": "fake-model",
+        "detail_memory_range": 14, "summary_memory_range": 3, "retrieval_memory_range": 3,
+    },
+    "api_token": {"fake": {"url": "http://127.0.0.1:9", "keys": ["sk-test"]}},
+    "memory": {"use_jev": False, "max_tool_rounds": 2, "agent_tools": True},
+    "auth": {"admin_list": [1]},
+})
+
+from cog_dev import web_api  # noqa: E402
+from cog_dev.moderation import ActionState, PendingMessageManager  # noqa: E402
+from helper_func import long_term_memory as ltm  # noqa: E402
+from helper_func.chat_context_manager import ChatContextManager  # noqa: E402
+from helper_func.llm_agent_API import LLMAPI, _attach_image, usage_numbers  # noqa: E402
+from helper_func.utilFunc import UserDict  # noqa: E402
+from persona_db.DatabaseModels import (  # noqa: E402
+    NOTE_INTEGRATED,
+    NOTE_PENDING,
+    NOTE_REJECTED,
+    SHARED_SUBJECT,
+    MemoryNote,
+    user_subject,
+)
+from persona_db.PersonaDatabase import ChatInteraction, PersonaDatabase  # noqa: E402
+
+# ---------------------------------------------------------------------- fakes
+
+
+def _resp(content=None, tool_calls=None, reasoning=None):
+    msg = SimpleNamespace(content=content, tool_calls=tool_calls, reasoning_content=reasoning, reasoning=None)
+    usage = SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=15)
+    return SimpleNamespace(choices=[SimpleNamespace(message=msg, finish_reason="stop")], usage=usage)
+
+
+def _tool_call(call_id, name, args):
+    return SimpleNamespace(id=call_id, function=SimpleNamespace(name=name, arguments=json.dumps(args, ensure_ascii=False)))
+
+
+class FakeCompletions:
+    def __init__(self, script):
+        self.script = list(script)
+        self.calls: list[dict] = []
+
+    async def create(self, **kwargs):
+        self.calls.append(kwargs)
+        step = self.script.pop(0)
+        return step(kwargs) if callable(step) else step
+
+
+class FakeClient:
+    def __init__(self, script):
+        self.completions = FakeCompletions(script)
+        self.chat = SimpleNamespace(completions=self.completions)
+
+    async def close(self):
+        pass
+
+
+def _install_moderation(reject: bool = False) -> None:
+    manager = PendingMessageManager()
+    manager.window = 0.01
+    if reject:
+        async def moderate(msg):
+            msg._action_state = ActionState.REJECTED
+            return msg
+        manager.moderate = moderate  # type: ignore[method-assign]
+    web_api.pending_manager = manager
+
+
+def _persona(db: PersonaDatabase, name="哈基亞"):
+    uid = db.create_persona(name, "你是{{user}}的貓娘女僕。", 1, True)
+    return db.get_persona_no_check(uid)
+
+
+# ---------------------------------------------------------------------- pure retrieval
+
+
+class TestRetrieval(unittest.TestCase):
+    def docs(self):
+        return [
+            ltm.MemoryDoc("a", "page", "石蓮下週三要考微積分期中考（2026-11-20，石蓮說的，已確認）", "2026-11-20", "石蓮的記憶頁"),
+            ltm.MemoryDoc("b", "note", "石蓮最喜歡玩 Pokémon 和吃拉麵", "2026-11-21", "筆記"),
+            ltm.MemoryDoc("c", "transcript", "小明：今天天氣很好\n哈基亞：對呀", "2026-11-22", "對話紀錄", "life_routine"),
+        ]
+
+    def test_tokenize_drops_stopwords_and_punct(self):
+        tokens = ltm.tokenize("我的，期中考！")
+        self.assertIn("期中考", tokens)
+        self.assertNotIn("的", tokens)
+        self.assertNotIn("，", tokens)
+
+    def test_traditional_and_simplified_match(self):
+        self.assertEqual(ltm.tokenize("下週"), ltm.tokenize("下周"))
+
+    def test_bm25_ranks_relevant_doc_first(self):
+        self.assertEqual(ltm.bm25_rank(self.docs(), "期中考")[0], "a")
+
+    def test_grep_catches_term_jieba_splits(self):
+        self.assertEqual(ltm.grep_rank(self.docs(), ltm.grep_keywords("Pokémon")), ["b"])
+
+    def test_rrf_math(self):
+        fused = dict(ltm.rrf_fuse([["a", "b"], ["b", "c"]], k=60))
+        self.assertAlmostEqual(fused["b"], 1 / 62 + 1 / 61)
+        self.assertAlmostEqual(fused["a"], 1 / 61)
+        self.assertEqual([d for d, _ in ltm.rrf_fuse([["a", "b"], ["b", "c"]], k=60)], ["b", "a", "c"])
+        self.assertEqual(ltm.rrf_fuse([[], []]), [])
+
+    def test_search_requires_a_query_hit(self):
+        retriever = ltm.MemoryRetriever(db=None)  # type: ignore[arg-type]
+        # the speaker name matches doc a and b, but the query matches nothing -> no results
+        self.assertEqual(retriever.search(self.docs(), "量子力學", speaker_name="石蓮"), [])
+        hits = retriever.search(self.docs(), "拉麵", speaker_name="石蓮")
+        self.assertEqual(hits[0].doc.doc_id, "b")
+
+    def test_names_boost_but_do_not_qualify(self):
+        docs = [
+            ltm.MemoryDoc("filler1", "transcript", "阿華：今天一樣來杯美式\n小橘：好的", "2026-10-09", "對話紀錄", who="阿華"),
+            ltm.MemoryDoc("dog", "transcript", "阿華：我家的柯基叫豆豆\n小橘：要吃狗狗蛋糕嗎", "2026-10-03", "對話紀錄", who="阿華"),
+            ltm.MemoryDoc("filler2", "transcript", "阿華：今天一樣來杯美式（第二杯）\n小橘：好", "2026-10-10", "對話紀錄", who="阿華"),
+        ]
+        retriever = ltm.MemoryRetriever(db=None)  # type: ignore[arg-type]
+        hits = retriever.search(docs, "阿華 狗 寵物 名字", extra_names=["小橘"])
+        self.assertEqual([h.doc.doc_id for h in hits], ["dog"])  # 狗 (single char) matches 狗狗; name-only fillers dropped
+        # a query that is only a name may still match by name
+        self.assertEqual(len(retriever.search(docs, "阿華", top_k=5)), 3)
+
+    def test_split_page_entries(self):
+        page = "# 石蓮：資工系學生\n## 近況\n- 下週三期中考\n  考微積分\n- 最近熬夜\n\n## 喜好\n喜歡拉麵"
+        entries = ltm.split_page_entries(page)
+        self.assertEqual(entries, ["近況 / 下週三期中考 考微積分", "近況 / 最近熬夜", "喜好 / 喜歡拉麵"])
+
+
+# ---------------------------------------------------------------------- dreaming helpers
+
+
+class TestDreamParsing(unittest.TestCase):
+    def test_fenced_json_and_filters(self):
+        text = """好的，以下是結果：
+```json
+{"pages": [{"subject": "user:5", "content": "# 石蓮：學生"}, {"subject": "user:999", "content": "unseen"}, "junk"],
+ "notes": [{"note_id": 1, "verdict": "rejected", "reason": "對話裡沒有提到"}]}
+```"""
+        plan = ltm.parse_dream_output(text, {"shared", "user:5"}, {1, 2})
+        self.assertIsNotNone(plan)
+        self.assertEqual(plan.pages, [("user:5", "# 石蓮：學生")])  # user:999 was never shown -> dropped
+        self.assertEqual(plan.verdicts[0], (1, False, "對話裡沒有提到"))
+        self.assertEqual(plan.verdicts[1][0:2], (2, True))  # unmentioned note -> integrated
+
+    def test_garbage_returns_none(self):
+        self.assertIsNone(ltm.parse_dream_output("I cannot do that.", {"shared"}, set()))
+        self.assertIsNone(ltm.parse_dream_output('{"pages": "oops"}', {"shared"}, set()))
+
+    def test_page_is_capped(self):
+        plan = ltm.parse_dream_output(json.dumps({"pages": [{"subject": "shared", "content": "x" * 50}]}),
+                                      {"shared"}, set(), max_page_chars=10)
+        self.assertEqual(plan.pages, [("shared", "x" * 10)])
+
+    def test_prompt_shows_jev_hints_only_as_hints(self):
+        turns = [
+            ChatInteraction(1, 5, 1, user_prompt="我下週三期中考", main_content="加油", user_display_name="石蓮",
+                            jev_memorable=0.2, jev_impact=0.7, jev_intent="disclosure"),
+            ChatInteraction(2, 5, 1, user_prompt="不要叫我主人", main_content="好的", user_display_name="石蓮",
+                            jev_memorable=0.9, jev_impact=1.9, jev_intent="directive"),
+        ]
+        prompt = ltm.build_dream_prompt(persona_name="哈基亞", pages={"shared": ("共用", None)}, notes=[],
+                                        turns=turns, user_names={5: "石蓮"})
+        self.assertIn("我下週三期中考", prompt)  # low-scored turn is still shown: Jev never filters
+        self.assertIn("使用者在糾正或定規則", prompt)
+        self.assertEqual(prompt.count("Jev 提示"), 1)
+
+    def test_prompt_labels_note_sources(self):
+        turns = [ChatInteraction(10, 5, 1, user_prompt="嗨", main_content="嗨", user_display_name="石蓮")]
+        notes = [MemoryNote(1, 1, 5, "本輪記下的", source_msg_uid=10), MemoryNote(2, 1, None, "[舊版 /memo 摘要] 搬家"),
+                 MemoryNote(3, 1, 5, "之前記下的", source_msg_uid=3)]
+        prompt = ltm.build_dream_prompt(persona_name="哈基亞", pages={}, notes=notes, turns=turns, user_names={5: "石蓮"})
+        self.assertIn("note_id=1（", prompt)
+        self.assertRegex(prompt, r"note_id=1[^\n]*來源：本批對話")
+        self.assertRegex(prompt, r"note_id=2[^\n]*來源：舊版摘要")
+        self.assertRegex(prompt, r"note_id=3[^\n]*來源：較早的對話")
+        self.assertIn("只要不矛盾就納入", ltm.DEFAULT_DREAM_SYSTEM)
+
+    def test_render_template_leaves_json_braces(self):
+        self.assertEqual(ltm.render_template('{persona} {"a": 1}', persona="哈基亞"), '哈基亞 {"a": 1}')
+
+
+# ---------------------------------------------------------------------- DB layer
+
+
+class TestDatabase(unittest.TestCase):
+    def setUp(self):
+        self.db = PersonaDatabase(":memory:")
+        self.persona = _persona(self.db)
+
+    def test_fresh_db_has_descr(self):
+        self.db.create_discord_user(7)
+        self.assertIsNone(self.db.get_discord_user(7).descr)
+
+    def test_default_timestamps_are_per_instance(self):
+        a = ChatInteraction(1, 1, 1)
+        time.sleep(0.01)
+        b = ChatInteraction(2, 1, 1)
+        self.assertNotEqual(a.created_at, b.created_at)
+
+    def test_save_and_rehydrate_keep_msg_uid(self):
+        ci = ChatInteraction(123456789, 5, self.persona.uid, main_content="嗨", user_prompt="哈囉",
+                             user_internal_name="shilian", user_display_name="石蓮")
+        self.assertTrue(self.db.save_chat_interaction(ci))
+        rows = self.db.list_recent_chat_interactions(self.persona.uid, 10)
+        self.assertEqual([(r.msg_uid, r.user_display_name, r.user_internal_name) for r in rows],
+                         [(123456789, "石蓮", "shilian")])
+
+    def test_commit_dream_is_versioned_and_atomic(self):
+        for uid in (1, 2):
+            self.db.save_chat_interaction(ChatInteraction(uid, 5, self.persona.uid, main_content="r", user_prompt="p"))
+        n1 = self.db.create_memory_note(self.persona.uid, 5, "石蓮喜歡拉麵")
+        n2 = self.db.create_memory_note(self.persona.uid, 5, "石蓮是貓")
+        self.db.commit_dream(self.persona.uid, [(user_subject(5), "# 石蓮 v1")], [(n1, True, ""), (n2, False, "無根據")], [1, 2])
+        self.db.commit_dream(self.persona.uid, [(user_subject(5), "# 石蓮 v2")], [], [])
+        page = self.db.get_memory_page(self.persona.uid, user_subject(5))
+        self.assertEqual((page.version, page.content), (2, "# 石蓮 v2"))
+        self.assertEqual(self.db.list_memory_page_history(page.page_uid)[0][2], "# 石蓮 v1")
+        statuses = {n.note_uid: n.status for n in self.db.list_memory_notes(self.persona.uid)}
+        self.assertEqual(statuses, {n1: NOTE_INTEGRATED, n2: NOTE_REJECTED})
+        self.assertEqual(self.db.count_unconsolidated_interactions(self.persona.uid), 0)
+        # empty content deletes
+        self.db.commit_dream(self.persona.uid, [(user_subject(5), "")], [], [])
+        self.assertIsNone(self.db.get_memory_page(self.persona.uid, user_subject(5)))
+
+    def test_dream_transaction_rolls_back_on_error(self):
+        with self.assertRaises(ValueError), self.db.transaction():
+            self.db.memory_pages.upsert(self.persona.uid, SHARED_SUBJECT, "# shared", [])
+            self.db.memory_notes.set_status(1, "bogus")  # raises inside the transaction
+        self.assertIsNone(self.db.get_memory_page(self.persona.uid, SHARED_SUBJECT))
+
+    def test_legacy_migration_runs_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "legacy.db")
+            db = PersonaDatabase(path)
+            pid = _persona(db).uid
+            db.create_persona_memory("舊的摘要", pid, [])
+            db.save_chat_interaction(ChatInteraction(1, 5, pid, main_content="r", user_prompt="p"))
+            db._conn.execute("PRAGMA user_version = 0")  # pretend this DB predates the migration
+            db._conn.close()
+
+            db = PersonaDatabase(path)
+            notes = db.list_memory_notes(pid, status=NOTE_PENDING)
+            self.assertEqual(len(notes), 1)
+            self.assertIn("舊的摘要", notes[0].content)
+            self.assertEqual(db.count_unconsolidated_interactions(pid), 0)
+            db._conn.close()
+
+            db = PersonaDatabase(path)  # reopening must not duplicate notes or fail on existing columns
+            self.assertEqual(len(db.list_memory_notes(pid)), 1)
+            cols = {row[1] for row in db._conn.execute("PRAGMA table_info(chat_interactions)")}
+            self.assertIn("jev_topic", cols)
+            db._conn.close()
+
+    def test_forget_user_keeps_transcripts(self):
+        self.db.save_chat_interaction(ChatInteraction(1, 5, self.persona.uid, main_content="r", user_prompt="p"))
+        self.db.create_memory_note(self.persona.uid, 5, "note")
+        self.db.commit_dream(self.persona.uid, [(user_subject(5), "# 石蓮")], [], [1])
+        self.assertEqual(self.db.forget_user(self.persona.uid, 5), (True, 1))
+        self.assertIsNotNone(self.db.get_chat_interaction(1))
+
+
+class TestAttachImage(unittest.TestCase):
+    def test_does_not_mutate_input(self):
+        messages = [{"role": "user", "content": "看這張圖"}]
+        out = _attach_image(messages, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}})
+        self.assertEqual(messages, [{"role": "user", "content": "看這張圖"}])
+        self.assertIsInstance(out[-1]["content"], list)
+        self.assertEqual(_attach_image(messages, None), messages)
+
+
+# ---------------------------------------------------------------------- LLM tool loop + orchestration
+
+
+class TestToolLoop(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        _install_moderation()
+        self.api = LLMAPI()
+        self.db = PersonaDatabase(":memory:")
+        self.persona = _persona(self.db)
+        self.user = UserDict(uid=5, name="shilian", preferred_name="石蓮")
+
+    async def test_tool_call_then_answer(self):
+        fake = FakeClient([
+            _resp(tool_calls=[_tool_call("c1", "search_memory", {"query": "期中考"})], reasoning="想一下"),
+            _resp(content="你下週三要考微積分！"),
+        ])
+        self.api.llm_apis = [fake]
+        seen = []
+
+        async def executor(name, args):
+            seen.append((name, args))
+            return "- [2026-11-20 · 筆記] 期中考是微積分"
+
+        response = await self.api.persona_chat_oneshot("我要考什麼？", self.persona, self.user,
+                                                       tools=[{"type": "function"}], tool_executor=executor, msg_uid=42)
+        self.assertEqual(response._code, 200)
+        self.assertEqual(seen, [("search_memory", {"query": "期中考"})])
+        self.assertEqual(response.tool_log[0][0], "search_memory")
+        second = fake.completions.calls[1]["messages"]
+        self.assertEqual(second[-1]["role"], "tool")
+        self.assertEqual(second[-2]["reasoning_content"], "想一下")  # echoed back for DeepSeek thinking mode
+        self.assertEqual(response.token_usage["total_tokens"], 30)
+        memory = self.api.inspect_memory(self.persona.uid)
+        self.assertEqual(len(memory), 1)
+        self.assertIs(memory[0], response.interaction)
+        self.assertEqual((memory[0].msg_uid, memory[0].user_prompt), (42, "我要考什麼？"))
+        # history expansion never contains tool messages
+        roles = [m["role"] for m in self.api.expand_chat_interaction_to_messages(memory)]
+        self.assertEqual(roles, ["user", "assistant"])
+
+    async def test_tool_rounds_are_bounded(self):
+        def answer_when_forced(kwargs):
+            if kwargs.get("tool_choice") == "none":
+                return _resp(content="好啦我直接回答")
+            return _resp(tool_calls=[_tool_call("c", "search_memory", {"query": "x"})])
+
+        fake = FakeClient([answer_when_forced] * 3)
+        self.api.llm_apis = [fake]
+
+        async def executor(name, args):
+            return "nothing"
+
+        response = await self.api.persona_chat_oneshot("hi", self.persona, self.user, tools=[{"type": "function"}],
+                                                       tool_executor=executor)
+        self.assertEqual(response.response_text, "好啦我直接回答")
+        self.assertEqual(len(fake.completions.calls), 3)
+        self.assertEqual(fake.completions.calls[2]["tool_choice"], "none")
+
+    async def test_failed_or_rejected_replies_are_not_remembered(self):
+        self.api.llm_apis = [FakeClient([_resp(content="")])]
+        empty = await self.api.persona_chat_oneshot("hi", self.persona, self.user)
+        self.assertEqual(empty._code, -1)
+
+        _install_moderation(reject=True)
+        self.api.llm_apis = [FakeClient([_resp(content="不該送出的話")])]
+        rejected = await self.api.persona_chat_oneshot("hi", self.persona, self.user)
+        self.assertTrue(rejected.rejected)
+        self.assertEqual(rejected._code, -1)
+
+        self.api.debug_mode = True
+        debug = await self.api.persona_chat_oneshot("hi", self.persona, self.user)
+        self.assertEqual(debug._code, -1)
+        self.assertEqual(self.api.inspect_memory(self.persona.uid), [])
+
+    async def test_image_not_stored_in_memory(self):
+        fake = FakeClient([_resp(content="好可愛的貓")])
+        self.api.llm_apis = [fake]
+        response = await self.api.persona_chat_oneshot("看", self.persona, self.user, encoded_image="AAAA",
+                                                       image_mime="image/png")
+        sent_last = fake.completions.calls[0]["messages"][-1]["content"]
+        self.assertEqual(sent_last[0]["image_url"]["url"], "data:image/png;base64,AAAA")
+        self.assertEqual(response.interaction.user_prompt, "看")
+
+
+class TestChatContextManager(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        _install_moderation()
+        self.state = ChatContextManager(db_path=":memory:")
+        self.db = self.state.db
+        self.persona = _persona(self.db)
+        self.user = UserDict(uid=5, name="shilian", preferred_name="石蓮")
+
+    async def _chat(self, script, text="我下週三期中考，記住喔"):
+        self.state.llm_api.llm_apis = [FakeClient(script)]
+        return await self.state.chat(self.persona, self.user, text)
+
+    async def test_remember_note_is_saved_with_turn(self):
+        response = await self._chat([
+            _resp(tool_calls=[_tool_call("c1", "remember", {"content": "石蓮下週三期中考"})]),
+            _resp(content="好，我記住了！"),
+        ])
+        ci = response.interaction
+        self.assertEqual(self.db.get_chat_interaction(ci.msg_uid).user_display_name, "石蓮")
+        notes = self.db.list_memory_notes(self.persona.uid)
+        self.assertEqual([(n.content, n.source_msg_uid, n.user_uid) for n in notes], [("石蓮下週三期中考", ci.msg_uid, 5)])
+
+    async def test_failed_turn_writes_nothing(self):
+        response = await self._chat([
+            _resp(tool_calls=[_tool_call("c1", "remember", {"content": "x"})]),
+            _resp(content=""),
+        ])
+        self.assertEqual(response._code, -1)
+        self.assertEqual(self.db.list_memory_notes(self.persona.uid), [])
+        self.assertEqual(self.db.list_chat_interactions_for_persona(self.persona.uid), [])
+
+    async def test_dream_writes_pages_and_consolidates(self):
+        await self._chat([_resp(tool_calls=[_tool_call("c1", "remember", {"content": "石蓮下週三期中考"})]),
+                          _resp(content="好！")])
+        note = self.db.list_memory_notes(self.persona.uid)[0]
+        dream_json = json.dumps({
+            "pages": [{"subject": "user:5", "content": "# 石蓮：學生\n- 2026-12-02 期中考（石蓮說的，已確認）"}],
+            "notes": [{"note_id": note.note_uid, "verdict": "integrated", "reason": "對話中有提到"}],
+        }, ensure_ascii=False)
+        dream_client = FakeClient([_resp(content=f"```json\n{dream_json}\n```")])
+        self.state.llm_api.llm_apis = [dream_client]
+        result = await self.state.dream(self.persona)
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(result.turns_consolidated, 1)
+        self.assertIn("石蓮下週三期中考", dream_client.completions.calls[0]["messages"][-1]["content"])
+        self.assertEqual(self.db.count_unconsolidated_interactions(self.persona.uid), 0)
+        self.assertTrue(all(ci.is_memorized for ci in self.state.llm_api.inspect_memory(self.persona.uid)))
+
+        # the page is injected for this speaker and searchable
+        context = self.state.build_memory_context(self.persona, self.user)
+        self.assertIn("期中考", context)
+        self.assertIn("search_memory", context)
+        hits = self.state.search_memory(self.persona, "期中考", "石蓮")
+        self.assertEqual(hits[0].doc.kind, "page")
+        # another user sees only the index line, not the page body
+        other = self.state.build_memory_context(self.persona, UserDict(uid=6, name="other"))
+        self.assertIn("石蓮：學生", other)
+        self.assertNotIn("2026-12-02", other)
+
+    async def test_bad_dream_output_writes_nothing_and_backs_off(self):
+        await self._chat([_resp(content="好！")])
+        self.state.llm_api.llm_apis = [FakeClient([_resp(content="抱歉我不會")])]
+        result = await self.state.dream(self.persona)
+        self.assertFalse(result.ok)
+        self.assertEqual(self.db.count_unconsolidated_interactions(self.persona.uid), 1)
+        self.assertEqual(self.db.list_memory_pages(self.persona.uid), [])
+        self.assertTrue(self.state._in_backoff(self.persona.uid))
+        self.assertNotIn(self.persona.uid, self.state.idle_dream_candidates())
+
+    async def test_rehydrate_bonk_and_goback(self):
+        for text in ("一", "二"):
+            await self._chat([_resp(content=f"回{text}")], text)
+        fresh = ChatContextManager(db_path=":memory:")
+        fresh.db = self.db  # same DB, new process
+        self.assertEqual(fresh.ensure_session(self.persona.uid), 2)
+        self.assertEqual([c.user_prompt for c in fresh.llm_api.inspect_memory(self.persona.uid)], ["一", "二"])
+
+        removed = fresh.goback(self.persona.uid)
+        self.assertEqual(removed.user_prompt, "二")
+        self.assertIsNone(self.db.get_chat_interaction(removed.msg_uid))
+
+        fresh.bonk(self.persona.uid)
+        restarted = ChatContextManager(db_path=":memory:")
+        restarted.db = self.db
+        self.assertEqual(restarted.ensure_session(self.persona.uid), 0)  # bonk survives restarts
+
+    async def test_auto_dream_threshold(self):
+        for text in ("一", "二"):
+            await self._chat([_resp(content="嗯")], text)
+        self.assertFalse(self.state.should_dream(self.persona.uid))
+        await self._chat([_resp(content="嗯")], "三")
+        self.assertTrue(self.state.should_dream(self.persona.uid))  # summary_memory_range = 3
+
+
+class TestUsageCounter(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        _install_moderation()
+        config_loader.config_toml["usage"] = {"tz_offset_hours": 8, "daily_limits": {"fake-model": 4}}
+        self.state = ChatContextManager(db_path=":memory:")
+        self.persona = _persona(self.state.db)
+        self.user = UserDict(uid=5, name="shilian", preferred_name="石蓮")
+
+    async def asyncTearDown(self):
+        config_loader.config_toml.pop("usage", None)
+
+    def _rows(self):
+        return {(r.model, r.kind): (r.requests, r.errors) for r in self.state.db.list_llm_usage(self.state.usage_day())}
+
+    async def test_counts_each_request_by_kind(self):
+        self.state.llm_api.llm_apis = [FakeClient([
+            _resp(tool_calls=[_tool_call("c1", "search_memory", {"query": "x"})]), _resp(content="好"),
+        ])]
+        await self.state.chat(self.persona, self.user, "hi")
+        self.assertEqual(self._rows(), {("fake-model", "chat"): (1, 0), ("fake-model", "tool"): (1, 0)})
+        self.assertIn("2/4 request", self.state.usage_brief())
+
+        self.state.llm_api.llm_apis = [FakeClient([_resp(content='{"pages": [], "notes": []}')])]
+        await self.state.dream(self.persona)
+        self.assertEqual(self._rows()[("fake-model", "dream")], (1, 0))
+
+    async def test_errors_count_and_quota_alerts(self):
+        import httpx  # noqa: PLC0415
+        import openai  # noqa: PLC0415
+
+        async def boom(**_kwargs):
+            raise openai.APIConnectionError(request=httpx.Request("POST", "http://127.0.0.1:9"))
+
+        failing = FakeClient([])
+        failing.completions.create = boom  # type: ignore[method-assign]
+        self.state.llm_api.llm_apis = [failing]
+        for _ in range(4):
+            response = await self.state.chat(self.persona, self.user, "hi")
+            self.assertEqual(response._code, -1)
+        self.assertEqual(self._rows(), {("fake-model", "chat"): (4, 4)})
+        alerts = self.state.pop_quota_alerts()
+        self.assertEqual(len(alerts), 2)  # 90% and 100%, each once
+        self.assertIn("4/4", alerts[-1])
+        self.assertEqual(self.state.pop_quota_alerts(), [])
+        report = self.state.usage_report()
+        self.assertIn("4/4 request（100%）", report)
+        self.assertIn("失敗 4", report)
+
+    def test_usage_numbers_reads_cache_fields(self):
+        deepseek = SimpleNamespace(prompt_tokens=100, completion_tokens=5, prompt_cache_hit_tokens=80)
+        openai_like = SimpleNamespace(prompt_tokens=100, completion_tokens=5,
+                                      prompt_tokens_details=SimpleNamespace(cached_tokens=64), cost=0.01)
+        self.assertEqual(usage_numbers(deepseek)["cached_tokens"], 80)
+        self.assertEqual(usage_numbers(openai_like)["cached_tokens"], 64)
+        self.assertEqual(usage_numbers(None)["prompt_tokens"], 0)
+
+
+class TestPromptLayoutAndRouting(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        _install_moderation()
+        self._saved = {k: dict(v) for k, v in config_loader.config_toml.items() if isinstance(v, dict)}
+        config_loader.config_toml["prompt_preset"] = {"main": "【主提示】", "before_char": "【世界觀】", "after_char": "【回答規則】"}
+        self.state = ChatContextManager(db_path=":memory:")
+        db = self.state.db
+        self.persona = db.get_persona_no_check(db.create_persona("小橘", "你是{{char}}，咖啡廳的橘貓店長。", 1, True))
+        self.ming = UserDict(uid=5, name="xiaoming", preferred_name="小明", descr="資工系學生")
+        self.hua = UserDict(uid=6, name="ahua", preferred_name="阿華")
+
+    async def asyncTearDown(self):
+        config_loader.config_toml.pop("prompt_preset", None)
+        for key, value in self._saved.items():
+            config_loader.config_toml[key] = value
+
+    async def test_layout_order_and_depth0(self):
+        self.state.db.commit_dream(self.persona.uid, [(user_subject(5), "# 小明：學生\n- 芒果過敏")], [], [])
+        layout = self.state.build_prompt_layout(self.persona, self.ming)
+        order = [layout.system.index(x) for x in ("【主提示】", "【世界觀】", "你是小橘", "【回答規則】", "我認識的人")]
+        self.assertEqual(order, sorted(order))
+        self.assertNotIn("現在時間", layout.system)
+        self.assertNotIn("芒果過敏", layout.system)  # speaker page is volatile in a shared channel -> depth 0
+        self.assertIn("現在時間", layout.depth0)
+        self.assertIn("資工系學生", layout.depth0)
+        self.assertIn("芒果過敏", layout.depth0)
+
+    async def test_prefix_is_stable_across_turns_and_speakers(self):
+        fake = FakeClient([_resp(content=f"回覆{i}") for i in range(3)])
+        self.state.llm_api.llm_apis = [fake]
+        await self.state.chat(self.persona, self.ming, "第一句")
+        await self.state.chat(self.persona, self.hua, "第二句")
+        await self.state.chat(self.persona, self.ming, "第三句")
+        calls = [c["messages"] for c in fake.completions.calls]
+        self.assertEqual(calls[0][0], calls[1][0])  # identical system message for different speakers
+        for prev, nxt in zip(calls, calls[1:], strict=False):
+            self.assertEqual(nxt[: len(prev) - 1], prev[:-1])  # each request extends the previous one's prefix
+        self.assertIn("現在時間", calls[2][-1]["content"])
+        stored = self.state.llm_api.inspect_memory(self.persona.uid)
+        self.assertEqual([ci.user_prompt for ci in stored], ["第一句", "第二句", "第三句"])  # depth 0 never stored
+
+    async def test_chunked_window(self):
+        config_loader.config_toml["llm_model"]["detail_memory_range"] = 3
+        config_loader.config_toml["memory"]["window_chunk"] = 2
+        api = self.state.llm_api
+        sizes = []
+        for i in range(8):
+            api._append_session(1, ChatInteraction(i, 5, 1, user_prompt="p", main_content="r"))
+            sizes.append(len(api.inspect_memory(1)))
+        self.assertEqual(sizes, [1, 2, 3, 4, 5, 3, 4, 5])
+        config_loader.config_toml["memory"]["window_chunk"] = 0  # classic sliding window
+        api._append_session(1, ChatInteraction(99, 5, 1, user_prompt="p", main_content="r"))
+        self.assertEqual(len(api.inspect_memory(1)), 3)
+
+    async def test_dream_routes_to_its_own_provider(self):
+        config_loader.config_toml["api_token"]["other"] = {"url": "http://127.0.0.1:9", "keys": ["sk-o"],
+                                                          "extra_body": {"thinking": "on"}}
+        config_loader.config_toml["memory"].update(provider_dream="other", model_dream="dream-model")
+        try:
+            chat_fake = FakeClient([_resp(content="好")])
+            self.state.llm_api.llm_apis = [chat_fake]
+            await self.state.chat(self.persona, self.ming, "嗨")
+            dream_fake = FakeClient([_resp(content='{"pages": [], "notes": []}')])
+            self.state.llm_api.pool("other").clients = [dream_fake]
+            result = await self.state.dream(self.persona)
+            self.assertTrue(result.ok, result.message)
+            self.assertEqual(len(chat_fake.completions.calls), 1)
+            self.assertEqual(dream_fake.completions.calls[0]["model"], "dream-model")
+            self.assertEqual(dream_fake.completions.calls[0]["extra_body"], {"thinking": "on"})
+            rows = {(r.model, r.kind) for r in self.state.db.list_llm_usage(self.state.usage_day())}
+            self.assertIn(("dream-model", "dream"), rows)
+        finally:
+            config_loader.config_toml["api_token"].pop("other", None)
+            for key in ("provider_dream", "model_dream"):
+                config_loader.config_toml["memory"].pop(key, None)
+
+    def test_volatile_placeholder_detection(self):
+        from helper_func.prompt_preset import volatile_placeholders  # noqa: PLC0415
+
+        self.assertEqual(volatile_placeholders("現在{{time}}，你好{{user}}，今天{{date}} \\{{descr}}"), ["time", "user"])
+
+
+class TestBackfill(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        _install_moderation()
+        self.state = ChatContextManager(db_path=":memory:")
+        self.db = self.state.db
+        self.persona = _persona(self.db)
+        for i in range(5):  # history from before the memory hierarchy (as the v1 migration leaves it)
+            self.db.save_chat_interaction(ChatInteraction(100 + i, 5, self.persona.uid, is_memorized=True,
+                                                          user_prompt=f"舊話{i}", main_content="嗯",
+                                                          user_display_name="石蓮"))
+
+    def _legacy(self):
+        return [ci.msg_uid for ci in self.db.list_legacy_interactions(self.persona.uid)]
+
+    async def test_backfill_consumes_history_and_is_resumable(self):
+        self.assertEqual(self._legacy(), [100, 101, 102, 103, 104])
+        self.assertEqual(self.db.legacy_interaction_stats()[0][:2], (self.persona.uid, 5))
+        page = json.dumps({"pages": [{"subject": "user:5", "content": "# 石蓮：老朋友"}], "notes": []})
+        self.state.llm_api.llm_apis = [FakeClient([_resp(content=page), _resp(content=page)])]
+        first = await self.state.backfill_batch(self.persona, self.db.list_legacy_interactions(self.persona.uid, 3))
+        self.assertTrue(first.ok, first.message)
+        self.assertEqual(self._legacy(), [103, 104])  # resumable: done turns are no longer legacy
+        await self.state.backfill_batch(self.persona, self.db.list_legacy_interactions(self.persona.uid, 3))
+        self.assertEqual(self._legacy(), [])
+        self.assertEqual(self.db.get_memory_page(self.persona.uid, user_subject(5)).version, 2)
+        rows = {(r.kind, r.requests) for r in self.db.list_llm_usage(self.state.usage_day())}
+        self.assertIn(("backfill", 2), rows)
+
+    async def test_normal_dream_is_not_legacy(self):
+        self.db.save_chat_interaction(ChatInteraction(200, 5, self.persona.uid, user_prompt="新", main_content="好"))
+        self.state.llm_api.llm_apis = [FakeClient([_resp(content='{"pages": [], "notes": []}')])]
+        await self.state.dream(self.persona)
+        self.assertEqual(self.db.count_unconsolidated_interactions(self.persona.uid), 0)
+        self.assertNotIn(200, self._legacy())  # dreamed turns get consolidated_at, so backfill skips them
+
+    async def test_conflicting_page_write_is_rejected(self):
+        self.db.commit_dream(self.persona.uid, [(user_subject(5), "# v1")], [], [])
+
+        def bot_writes_meanwhile(_kwargs):  # another process rewrites the page while this pass waits on the LLM
+            self.db.commit_dream(self.persona.uid, [(user_subject(5), "# written by the bot")], [], [])
+            return _resp(content=json.dumps({"pages": [{"subject": "user:5", "content": "# backfill"}], "notes": []}))
+
+        self.state.llm_api.llm_apis = [FakeClient([bot_writes_meanwhile])]
+        result = await self.state.backfill_batch(self.persona, self.db.list_legacy_interactions(self.persona.uid, 2))
+        self.assertTrue(result.conflict)
+        self.assertEqual(self.db.get_memory_page(self.persona.uid, user_subject(5)).content, "# written by the bot")
+        self.assertEqual(len(self._legacy()), 5)  # nothing from the conflicting batch was committed
+
+
+class TestSqliteSanity(unittest.TestCase):
+    def test_note_status_check_constraint(self):
+        db = PersonaDatabase(":memory:")
+        with self.assertRaises(sqlite3.IntegrityError):
+            db._conn.execute(
+                "INSERT INTO memory_notes (persona_uid, content, status, created_at) VALUES (1, 'x', 'bogus', 'now')"
+            )
+        self.assertIsInstance(MemoryNote(1, 1, None, "x").status, str)
+
+
+if __name__ == "__main__":
+    unittest.main()

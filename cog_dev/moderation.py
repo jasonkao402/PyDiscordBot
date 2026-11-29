@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+    from persona_db.DatabaseModels import ChatInteraction
+
 TIME_WINDOW = 6.0  # seconds for auto-send after message is added to moderation queueq
 class ActionState(IntEnum):
     DEFAULT = 0     # default state, will auto-send after window
@@ -22,8 +24,13 @@ class TrimedResponse:
     response_text: str
     timestamp: int
     thinking_content: str = ""
-    token_usage: dict[str, int] = field(default_factory=dict)
+    token_usage: dict[str, float] = field(default_factory=dict)
     _code: int = 0
+    # set by LLMAPI.persona_chat_oneshot on success: the exact object appended to session memory
+    interaction: ChatInteraction | None = None
+    # (tool name, arguments, result preview) for each tool call made while producing this response
+    tool_log: list[tuple[str, dict, str]] = field(default_factory=list)
+    rejected: bool = False  # True when an admin rejected it in the moderation web UI
 
     def __str__(self):
         return f"Response:\n{self.response_text}\nThinking:\n{self.thinking_content}\nTokens:\n{' '.join(f'{k}: {v}' for k, v in self.token_usage.items())}"

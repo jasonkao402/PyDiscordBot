@@ -1,3 +1,28 @@
+[project]
+name = "pydiscordbot"
+version = "0.1.0"
+description = "Persona chat Discord bot with a long-term memory hierarchy"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "discord.py>=2.6",  # discord.ui.Label (modals)
+    "fastapi",
+    "httpx",
+    "jieba",
+    "matplotlib",
+    "openai>=1.40",
+    "OpenCC",
+    "pydantic",
+    "toml",
+    "typesafe-sdk>=0.7.5",
+    "uvicorn",
+    "wcwidth",
+]
+
+[project.optional-dependencies]
+analysis = ["pandas", "plotly", "tqdm"]  # jev_scoring.py / jev_postprocess.py
+obs = ["opencv-python"]                  # peek_screen/obs_peek.py
+
 [tool.pyright]
 enableTypeIgnoreComments = false
 reportOptionalMemberAccess = false
@@ -11,5 +36,5 @@ typeCheckingMode = "standard"
 
 [dependency-groups]
 dev = [
-    "typesafe-sdk>=0.7.5",
+    "ruff",
 ]

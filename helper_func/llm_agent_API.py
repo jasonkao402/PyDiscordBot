@@ -1,81 +1,181 @@
-# helper_func/llmAgentAPI.py
+# helper_func/llm_agent_API.py
 from __future__ import annotations
 
+import json
 from collections import defaultdict, deque
 from time import time_ns
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from google.genai import errors
+import openai
 from openai import AsyncOpenAI
 
 from cog_dev import web_api
-from cog_dev.moderation import PendingMessage, TrimedResponse
-from config_loader import config_toml
+from cog_dev.moderation import ActionState, PendingMessage, TrimedResponse
+from config_loader import cfg, config_toml
 from helper_func.utilFunc import PlaceholderReplacer, UserDict, wcformat
 from persona_db.DatabaseModels import ChatInteraction
 from persona_db.helper_func import iso_timestamp
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Iterable
+
     from persona_db.PersonaDatabase import Persona
 
-model_config: dict[str, str] = config_toml.get("llm_model", "")
-prompt_config: dict[str, str] = config_toml.get("prompt_template", "")
+    ToolExecutor = Callable[[str, dict], Awaitable[str]]
+    UsageHook = Callable[[str, str, dict[str, float], bool], None]
 
 provider_llm = config_toml["llm_model"].get("provider_llm", "NOT_FOUND")
-detail_memory_range = config_toml["llm_model"].get("detail_memory_range", 14)
-summary_memory_range = config_toml["llm_model"].get("summary_memory_range", 14)
-retrieval_memory_range = config_toml["llm_model"].get("retrieval_memory_range", 3)
 round_robin_quota = config_toml["llm_model"].get("round_robin_quota", 50)
-extra_body = {
-    "provider_llm": {
-        "order": ["coreweave/fp8", "relace", "digitalocean", "deepinfra/fp8"],
-        "ignore": ["fireworks", "streamlake", "phala", "venice", "moonshotai/int4", "novita", "parasail/int4"],
-        "sort": "throughput",
-    },
-    "reasoning_effort": "medium",
-    # "reasoning": {"enabled": True},
-}
+
+
+def session_window() -> tuple[int, int]:
+    """(keep, chunk): session memory grows to keep+chunk turns, then drops back to `keep` in one go.
+
+    Trimming in chunks instead of sliding one turn at a time keeps the history prefix identical for `chunk`
+    turns, so provider prefix caches (DeepSeek, OpenAI-compatible) keep hitting. chunk = 0 -> classic sliding.
+    """
+    return int(cfg("llm_model", "detail_memory_range", 14)), max(0, int(cfg("memory", "window_chunk", 7)))
+
+
+class _ProviderPool:
+    """Clients for one [api_token.<name>] provider, with round-robin key rotation."""
+
+    def __init__(self, name: str):
+        token = config_toml.get("api_token", {}).get(name)
+        if not token:
+            msg = f"Unknown LLM provider: [api_token.{name}] is missing"
+            raise RuntimeError(msg)
+        keys = token.get("keys", [])
+        if not keys:
+            msg = f"No API keys configured under [api_token.{name}]"
+            raise RuntimeError(msg)
+        self.name = name
+        self.url = token.get("url", "")
+        self.clients = [AsyncOpenAI(api_key=key, base_url=self.url) for key in keys]
+        self.index = 0
+        self.usage = 0
+
+    @property
+    def client(self) -> AsyncOpenAI:
+        return self.clients[self.index % len(self.clients)]
+
+    def rotate(self, quota: int) -> None:
+        self.usage += 1
+        if self.usage >= quota and len(self.clients) > 1:
+            print(f"[{self.name}] switching API key {self.index} -> {(self.index + 1) % len(self.clients)}")
+            self.index = (self.index + 1) % len(self.clients)
+            self.usage = 0
+
+
+def image_part(encoded_image: str, mime: str = "image/jpeg") -> dict:
+    """OpenAI-style image content part."""
+    return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded_image}", "detail": "low"}}
+
+
+def _attach_image(messages: list[dict], image: dict | None) -> list[dict]:
+    """Return a copy of `messages` whose last message also carries `image`.
+
+    Never mutates the input: the last message dict is shared with session-memory bookkeeping,
+    so mutating it used to leak base64 images into memory (and into every later request).
+    """
+    result = list(messages)
+    if not image or not result:
+        return result
+    last = dict(result[-1])
+    text = last.get("content", "")
+    if isinstance(text, str):
+        last["content"] = [image, {"type": "text", "text": text}]
+        result[-1] = last
+    return result
+
+
+def usage_numbers(usage: Any) -> dict[str, float]:
+    """Normalize one response's usage. `cached_tokens` = prompt tokens served from the provider's prefix cache
+    (DeepSeek: prompt_cache_hit_tokens; OpenAI-compatible: prompt_tokens_details.cached_tokens)."""
+    if not usage:
+        return {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "cost": 0.0}
+    details = getattr(usage, "prompt_tokens_details", None)
+    cached = getattr(usage, "prompt_cache_hit_tokens", None) or (getattr(details, "cached_tokens", None) if details else 0)
+    return {
+        "prompt_tokens": getattr(usage, "prompt_tokens", 0) or 0,
+        "completion_tokens": getattr(usage, "completion_tokens", 0) or 0,
+        "cached_tokens": cached or 0,
+        "cost": float(getattr(usage, "cost", 0) or 0),
+    }
+
+
+def _accumulate_usage(total: dict[str, float], usage: Any) -> None:
+    if not usage:
+        return
+    total["prompt_tokens"] += getattr(usage, "prompt_tokens", 0) or 0
+    total["completion_tokens"] += getattr(usage, "completion_tokens", 0) or 0
+    total["total_tokens"] += getattr(usage, "total_tokens", 0) or 0
+    total["cost"] += getattr(usage, "cost", 0) or 0  # some providers (OpenRouter) report cost
 
 
 class LLMAPI:
     def __init__(self, _debug_mode: bool = False) -> None:
         self.main_model: str = config_toml["llm_model"].get("model_main", "NOT_FOUND")
         self.available_models: list[str] = []  # Cache for available models
-
-        _api_key_pool = config_toml["api_token"][provider_llm].get("keys", [])
-        _api_base_url = config_toml["api_token"][provider_llm].get("url", "")
         self.max_tokens = config_toml["llm_model"].get("max_tokens", 5120)
-        # Initialize round-robin usage counter and quota
-        self.round_robin_usage = 0
         self.round_robin_quota = round_robin_quota
-        self.round_robin_api_index = 0
-        self.round_robin_api_total = len(_api_key_pool)
 
         self.debug_mode = _debug_mode
-        # self.llm_apis = [genai.Client(
-        #     api_key=api_key, http_options=http_options,
-        # ) for api_key in _api_key_pool]
-        self.llm_apis = [
-            AsyncOpenAI(api_key=api_key, base_url=_api_base_url)
-            for api_key in _api_key_pool
-        ]
-        self.persona_session_memory: defaultdict[int, deque[ChatInteraction]] = (
-            defaultdict(lambda: deque(maxlen=detail_memory_range))
-        )
-        print(
-            f"Loaded LLM API with model = {self.main_model}, created {len(self.llm_apis)} clients @ {_api_base_url}."
-        )
+        # called once per completion request: (model, kind, usage_numbers, error). Set by ChatContextManager.
+        self.usage_hook: UsageHook | None = None
+        self.main_provider = provider_llm
+        self._pools: dict[str, _ProviderPool] = {provider_llm: _ProviderPool(provider_llm)}
+        # no maxlen: trimmed in chunks by _append_session (see session_window)
+        self.persona_session_memory: defaultdict[int, deque[ChatInteraction]] = defaultdict(deque)
+        main = self._pools[provider_llm]
+        print(f"Loaded LLM API with model = {self.main_model}, created {len(main.clients)} clients @ {main.url}.")
+
+    def pool(self, provider: str | None = None) -> _ProviderPool:
+        """Client pool for a provider (created on first use); None = the main chat provider."""
+        name = provider or self.main_provider
+        if name not in self._pools:
+            self._pools[name] = _ProviderPool(name)
+        return self._pools[name]
+
+    @property
+    def llm_apis(self) -> list[AsyncOpenAI]:
+        return self.pool().clients
+
+    @llm_apis.setter
+    def llm_apis(self, clients: list) -> None:  # used by tests to inject fake clients
+        self.pool().clients = clients
+
+    def extra_body_for(self, provider: str | None = None) -> dict:
+        """Extra request fields: [api_token.<provider>.extra_body], else [llm_model.extra_body] for the main provider."""
+        name = provider or self.main_provider
+        per_provider = config_toml.get("api_token", {}).get(name, {}).get("extra_body")
+        if per_provider is not None:
+            return dict(per_provider)
+        return dict(cfg("llm_model", "extra_body", {}) or {}) if name == self.main_provider else {}
+
+    @property
+    def extra_body(self) -> dict:
+        return self.extra_body_for(None)
+
+    @property
+    def max_tool_rounds(self) -> int:
+        return int(cfg("memory", "max_tool_rounds", 2))
 
     async def cleanup(self):
-        for llm_api in self.llm_apis:
-            await llm_api.close()
-        print(f"Closed {len(self.llm_apis)} LLM API clients.")
+        total = 0
+        for pool in self._pools.values():
+            for client in pool.clients:
+                await client.close()
+                total += 1
+        print(f"Closed {total} LLM API clients.")
 
     def update_main_model(self, new_model: str):
         """Update the main model used for LLM interactions."""
         self.main_model = new_model
         print(f"Main model updated to: {self.main_model}")
+
+    # ------------------------------------------------------------------ session memory
 
     def inspect_memory(self, persona_id: int) -> list[ChatInteraction]:
         return list(self.persona_session_memory[persona_id])
@@ -83,17 +183,44 @@ class LLMAPI:
     def reset_memory(self, persona_id: int):
         self.persona_session_memory.pop(persona_id, None)
 
-    def rotate_api_index(self):
-        """Rotate the API index for round-robin usage."""
-        self.round_robin_usage += 1
-        if self.round_robin_usage >= self.round_robin_quota:
-            c, n = self.round_robin_api_index, (self.round_robin_api_index + 1) % self.round_robin_api_total
-            print(f"Switching API from index {c} to {n}.")
-            self.round_robin_api_index = n
-            self.round_robin_usage = 0  # Reset the counter after switching
+    def hydrate(self, persona_id: int, interactions: Iterable[ChatInteraction]) -> int:
+        """Load persisted turns into an empty session (after a restart). Never clobbers a live session."""
+        mem = self.persona_session_memory[persona_id]
+        if mem:
+            return 0
+        mem.extend(interactions)
+        return len(mem)
 
+    def session_msg_uids(self, persona_id: int) -> set[int]:
+        return {ci.msg_uid for ci in self.persona_session_memory.get(persona_id, ())}
+
+    def mark_memorized(self, persona_id: int, msg_uids: Iterable[int]) -> None:
+        uids = set(msg_uids)
+        for ci in self.persona_session_memory.get(persona_id, ()):
+            if ci.msg_uid in uids:
+                ci.is_memorized = True
+
+    def revert_last_interaction(self, persona_id: int) -> ChatInteraction | None:
+        """Remove and return the last interaction for a given persona."""
+        chat_mem = self.persona_session_memory[persona_id]
+        if chat_mem:
+            removed_interaction = chat_mem.pop()
+            print(f"Reverted last interaction for persona {persona_id}: {removed_interaction.msg_uid}")
+            return removed_interaction
+        print(f"No interactions to revert for persona {persona_id}.")
+        return None
+
+    def _append_session(self, persona_id: int, interaction: ChatInteraction) -> None:
+        mem = self.persona_session_memory[persona_id]
+        mem.append(interaction)
+        keep, chunk = session_window()
+        if len(mem) > keep + chunk:
+            while len(mem) > keep:
+                mem.popleft()
+
+    @staticmethod
     def expand_chat_interaction_to_messages(
-        self, chat_interactions: deque[ChatInteraction], skip_memorized: bool = False
+        chat_interactions: Iterable[ChatInteraction], skip_memorized: bool = False
     ) -> list[dict]:
         messages = []
         for interaction in chat_interactions:
@@ -103,20 +230,15 @@ class LLMAPI:
 
             if interaction.user_prompt and interaction.main_content:
                 _user_role_name = interaction.user_internal_name or f"User{interaction.user_uid % 10000}"
-                messages.extend(({"role": "user", "content": interaction.user_prompt, "name": _user_role_name},
+                _content = (
+                    f"{interaction.user_display_name} said {interaction.user_prompt}"
+                    if interaction.user_display_name
+                    else interaction.user_prompt
+                )
+                messages.extend(({"role": "user", "content": _content, "name": _user_role_name},
                                  {"role": "assistant", "content": interaction.main_content}))
 
         return messages
-
-    def get_msg_uids_from_memory(
-        self, persona_id: int, skip_memorized: bool = False
-    ) -> list[int]:
-        chat_interactions = self.persona_session_memory[persona_id]
-        return [
-            interaction.msg_uid
-            for interaction in chat_interactions
-            if not (skip_memorized and interaction.is_memorized)
-        ]
 
     def _debug_response(self, timestamp: int, message: str = "") -> TrimedResponse:
         return TrimedResponse(
@@ -129,98 +251,186 @@ class LLMAPI:
         _pr = PlaceholderReplacer(_user_dict)
         return _pr.replace_placeholders(_persona.content)
 
+    # ------------------------------------------------------------------ core request
+
     async def llm_api_v6(
         self,
         messages: list[dict],
         system: str,
         user_dict: UserDict,
-        image: str | dict | None = None,
+        image: dict | None = None,
+        *,
+        tools: list[dict] | None = None,
+        tool_executor: ToolExecutor | None = None,
+        model: str | None = None,
+        moderate: bool = True,
+        timestamp: int | None = None,
+        max_tokens: int | None = None,
+        kind: str = "chat",
+        provider: str | None = None,
+        moderation_input: str | None = None,
     ) -> TrimedResponse:
         """
-        messages: list of strings (assistant / user messages)
+        messages: chat messages (user / assistant)
         system: system instruction string
-        user_dict: dictionary containing user information
-        image: optional image part for the last user message
+        user_dict: the user this reply is for (shown in the moderation UI)
+        image: optional image part attached to the last user message
+        tools / tool_executor: optional OpenAI function tools; calls are executed and fed back,
+            at most `max_tool_rounds` times, then the model is forced to answer (tool_choice="none").
+        moderate: route the final reply through the moderation queue (False for internal calls).
+        kind: usage-counter label of the first request ("chat", "dream"); tool follow-up rounds count as "tool".
+        provider: [api_token.<name>] to use; None = main chat provider.
+        moderation_input: what the moderation UI shows as the user's message (default: last message content).
         """
-        _timestamp = time_ns()
+        _timestamp = timestamp or time_ns()
         if self.debug_mode:
-            return self._debug_response(
-                _timestamp,
-                "Debug response."
-            )
-        message_list = [
-            {"role": "system", "content": system},
-            *messages,
-        ]
-        _temp = message_list[-1].get("content", "")
-        if image and isinstance(_temp, str):
-            message_list[-1]["content"] = [
-                image,
-                {"type": "text", "text": _temp},
-        ]
-        try:
-            response = await self.llm_apis[
-                self.round_robin_api_index
-            ].chat.completions.create(
-                model=self.main_model,
-                messages=message_list,
-                max_tokens=self.max_tokens,
-                extra_body=extra_body,
-            )
-            self.rotate_api_index()  # Rotate API index after a successful call
+            return self._debug_response(_timestamp, "Debug response.")
 
-        except errors.APIError as e:
-            api_error = f"[{e.code}]{e.message}"
-            print(f"API Error: {api_error}\n---")
-            return self._debug_response(
-                _timestamp,
-                f"API Error: {api_error}"
-            )
-            
-        getattr(response, "choices", None)  # Ensure choices attribute exists
-        if not getattr(response, "choices", None):
-            print(f"API response has no choices: {response}")
-            return self._debug_response(
-                _timestamp,
-                f"API response has no choices: {response}"
-            )
-            
-        response_text = str(response.choices[0].message.content)
-        thinking_content = str(
-            getattr(response.choices[0].message, "reasoning", None) or
-            getattr(response.choices[0].message, "reasoning_content", None) or
-            ""
-        )
-        token_usage = (
-            {
-                "prompt_tokens": response.usage.prompt_tokens,
-                "completion_tokens": response.usage.completion_tokens,
-                "total_tokens": response.usage.total_tokens,
-                "cost": getattr(
-                    response.usage, "cost", 0
-                ),  # Some APIs might provide estimated cost
+        message_list: list[dict] = [{"role": "system", "content": system}, *_attach_image(messages, image)]
+        use_tools = bool(tools and tool_executor)
+        thinking_parts: list[str] = []
+        tool_log: list[tuple[str, dict, str]] = []
+        usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cost": 0.0}
+        rounds = 0
+
+        while True:
+            kwargs: dict[str, Any] = {
+                "model": model or self.main_model,
+                "messages": message_list,
+                "max_tokens": max_tokens or self.max_tokens,
+                "extra_body": self.extra_body_for(provider),
             }
-            if response.usage
-            else {}
-        )
-        response_code = 200 if response else -1
+            if use_tools:
+                kwargs["tools"] = tools
+                if rounds >= self.max_tool_rounds:
+                    kwargs["tool_choice"] = "none"
+            request_kind = kind if rounds == 0 else "tool"
+            pool = self.pool(provider)
+            try:
+                response = await pool.client.chat.completions.create(**kwargs)
+            except openai.APIError as e:
+                self._report_usage(kwargs["model"], request_kind, None, error=True)
+                print(f"API Error: {e!r}\n---")
+                return self._debug_response(_timestamp, f"API Error: {e}")
+            pool.rotate(self.round_robin_quota)
+            self._report_usage(kwargs["model"], request_kind, getattr(response, "usage", None), error=False)
 
-        final_msg = await web_api.pending_manager.moderate(
-            PendingMessage(
-                uid=str(uuid4()),
-                user_id=user_dict.uid,
-                user_display_name=user_dict.effective_name,
-                input_msg=messages[-1]["content"] if messages else "",
-                content=response_text,
+            if not getattr(response, "choices", None):
+                print(f"API response has no choices: {response}")
+                return self._debug_response(_timestamp, f"API response has no choices: {response}")
+
+            message = response.choices[0].message
+            thinking = getattr(message, "reasoning", None) or getattr(message, "reasoning_content", None)
+            if thinking:
+                thinking_parts.append(str(thinking))
+            _accumulate_usage(usage, response.usage)
+
+            tool_calls = getattr(message, "tool_calls", None) or []
+            if not (use_tools and tool_calls and rounds < self.max_tool_rounds):
+                content = message.content or ""
+                break
+
+            assert tool_executor is not None
+            rounds += 1
+            assistant_msg: dict[str, Any] = {
+                "role": "assistant",
+                "content": message.content or "",
+                "tool_calls": [
+                    {"id": tc.id, "type": "function",
+                     "function": {"name": tc.function.name, "arguments": tc.function.arguments}}
+                    for tc in tool_calls
+                ],
+            }
+            # DeepSeek thinking mode expects its reasoning echoed back within the same turn
+            if getattr(message, "reasoning_content", None):
+                assistant_msg["reasoning_content"] = message.reasoning_content
+            message_list.append(assistant_msg)
+            for tc in tool_calls:
+                try:
+                    args = json.loads(tc.function.arguments or "{}")
+                except json.JSONDecodeError:
+                    args = {}
+                if not isinstance(args, dict):
+                    args = {}
+                try:
+                    result = await tool_executor(tc.function.name, args)
+                except Exception as e:
+                    result = f"工具執行失敗：{e}"
+                tool_log.append((tc.function.name, args, result[:300]))
+                message_list.append({"role": "tool", "tool_call_id": tc.id, "content": result})
+
+        thinking_content = "\n\n".join(thinking_parts)
+        if not content.strip():
+            return TrimedResponse(
+                response_text="[Empty response from model]",
+                thinking_content=thinking_content,
+                timestamp=_timestamp,
+                token_usage=usage,
+                tool_log=tool_log,
+                _code=-1,
             )
-        )
+
+        if moderate:
+            last_content = moderation_input if moderation_input is not None else (
+                messages[-1].get("content", "") if messages else "")
+            final_msg = await web_api.pending_manager.moderate(
+                PendingMessage(
+                    uid=str(uuid4()),
+                    user_id=user_dict.uid,
+                    user_display_name=user_dict.effective_name,
+                    input_msg=last_content if isinstance(last_content, str) else "",
+                    content=content,
+                )
+            )
+            if final_msg._action_state == ActionState.REJECTED:
+                return TrimedResponse(
+                    response_text="[REJECTED]",
+                    thinking_content=thinking_content,
+                    timestamp=_timestamp,
+                    token_usage=usage,
+                    tool_log=tool_log,
+                    _code=-1,
+                    rejected=True,
+                )
+            content = final_msg.content
 
         return TrimedResponse(
-            response_text=final_msg.content,
+            response_text=content,
             thinking_content=thinking_content,
             timestamp=_timestamp,
-            token_usage=token_usage,
-            _code=response_code,
+            token_usage=usage,
+            tool_log=tool_log,
+            _code=200,
+        )
+
+    def _report_usage(self, model: str, kind: str, usage: Any, *, error: bool) -> None:
+        if self.usage_hook is None:
+            return
+        try:
+            self.usage_hook(model, kind, usage_numbers(usage), error)
+        except Exception as e:  # noqa: BLE001 - accounting must never break a chat
+            print(f"usage hook failed: {e!r}")
+
+    async def complete(
+        self,
+        system: str,
+        user_content: str,
+        *,
+        model: str | None = None,
+        max_tokens: int | None = None,
+        provider: str | None = None,
+        kind: str = "dream",
+    ) -> TrimedResponse:
+        """Single internal completion (no persona, no tools, no moderation). Used by dreaming / backfill."""
+        return await self.llm_api_v6(
+            [{"role": "user", "content": user_content}],
+            system,
+            user_dict=UserDict(uid=0, name="System"),
+            model=model,
+            moderate=False,
+            max_tokens=max_tokens,
+            kind=kind,
+            provider=provider,
         )
 
     async def persona_chat_oneshot(
@@ -229,150 +439,90 @@ class LLMAPI:
         _persona: Persona,
         _user_dict: UserDict,
         encoded_image: str | None = None,
+        image_mime: str = "image/jpeg",
+        *,
+        memory_context: str = "",
+        system_prompt: str | None = None,
+        depth0: str = "",
+        tools: list[dict] | None = None,
+        tool_executor: ToolExecutor | None = None,
+        stored_prompt: str | None = None,
+        msg_uid: int | None = None,
     ) -> TrimedResponse:
-        """Get a response from the LLM for a given persona and user prompt (and message context from recent memory)"""
-        persona_name = (
-            _persona.persona_name or "UnknownPersona"
-        )
+        """Get a response from the LLM for a given persona and user prompt (and message context from recent memory).
 
-        _pr = PlaceholderReplacer(_user_dict)
-        system_instruction = _pr.replace_placeholders(_persona.content)
-        # f'\n最新對話發生在:{strftime("%Y/%m/%d %H:%M %a")}'
+        On success the turn is appended to session memory and returned as `response.interaction`;
+        the caller persists that same object, so memory and DB share one msg_uid.
+        `stored_prompt` overrides what is remembered as the user's prompt (e.g. "[畫面截圖] ...").
+        `system_prompt` (stable, cache-friendly prefix) and `depth0` (volatile block placed right before the
+        user's words in the latest message, never stored in history) come from helper_func.prompt_preset;
+        without them the persona card + `memory_context` is used as the system prompt (legacy layout).
+        """
+        persona_name = _persona.persona_name or "UnknownPersona"
+
+        if system_prompt is None:
+            system_instruction = PlaceholderReplacer(_user_dict, persona_name).replace_placeholders(_persona.content)
+            if memory_context:
+                system_instruction = f"{system_instruction}\n\n{memory_context}"
+        else:
+            system_instruction = system_prompt
 
         _debug_user_persona_pair = f"{wcformat(_user_dict.name)}@{persona_name}"
         print(f"{_debug_user_persona_pair}: {prompt_str}\n")
 
+        said = f"{_user_dict.effective_name} said {prompt_str}"
         latest_prompt = {
             "role": "user",
-            "content": f"{_user_dict.effective_name} said {prompt_str}",
+            "content": f"{depth0}\n\n{said}" if depth0 else said,
+            "name": _user_dict.role_name,
         }
 
         chat_mem = self.persona_session_memory[_persona.uid]
-        _timestamp = time_ns()
+        _timestamp = msg_uid or time_ns()
         try:
-            image_part = {}
-            if encoded_image:
-                # OpenAI
-                image_part = {
-                    "type": "image_url",
-                    "image_url": {
-                        "url": f"data:image/jpeg;base64,{encoded_image}",
-                        "detail": "low",
-                    },
-                }
             response = await self.llm_api_v6(
                 [*self.expand_chat_interaction_to_messages(chat_mem), latest_prompt],
                 system_instruction,
                 user_dict=_user_dict,
-                image=image_part,
+                image=image_part(encoded_image, image_mime) if encoded_image else None,
+                tools=tools,
+                tool_executor=tool_executor,
+                timestamp=_timestamp,
+                moderation_input=prompt_str,
             )
-
-            # print(f'{user_persona_pair} Response:\n{tResponse}')
-
         except TimeoutError as e:
             print(f"{_debug_user_persona_pair} API request timed out. Error: {e}")
             return self._debug_response(
                 _timestamp,
                 f"{_debug_user_persona_pair} API request timed out. Please try again later.\n{e}"
             )
-
         except Exception as e:
-            print(f"{_debug_user_persona_pair} Reply error:\n{e}")
+            print(f"{_debug_user_persona_pair} Reply error:\n{e!r}")
             return self._debug_response(
                 _timestamp,
                 f"{_debug_user_persona_pair} Caught an exception:\n{e}"
             )
 
-        else:
-            # Only append to memory if no exception
-            chat_mem.append(
-                ChatInteraction(
-                    msg_uid=_timestamp,
-                    user_uid=_user_dict.uid,
-                    persona_uid=_persona.uid,
-                    main_content=response.response_text,
-                    user_prompt=latest_prompt["content"],
-                    user_internal_name=_user_dict.role_name,
-                )
-            )
-            # For debugging: print the current memory
-            if self.debug_mode:
-                print(f"Current session memory for persona {persona_name}:")
-                for idx, mem in enumerate(chat_mem):
-                    print(
-                        f"{idx + 1:2d}. User Prompt: {mem.user_prompt} | Assistant Reply: {mem.main_content} | Memorized: {mem.is_memorized}"
-                    )
-
+        if response._code != 200:
+            # debug / error / rejected replies must never become part of the conversation
             return response
 
-    async def persona_memory_summarize(self, _persona: Persona, _user_dict: UserDict) -> TrimedResponse:
-        """Summarize the recent memory for a given persona."""
-        chat_mem = self.persona_session_memory[_persona.uid]
-        _timestamp = time_ns()
-        if not chat_mem:
-            return TrimedResponse(
-                response_text="No recent interactions to summarize.",
-                timestamp=_timestamp,
-                _code=-1,
-            )
-
-        _pr = PlaceholderReplacer(_user_dict)
-        system_instruction = _pr.replace_placeholders(_persona.content)
-        system_instruction += prompt_config["memory_format"]
-        # system_instruction = f'{_persona.content}\n最新對話發生在:{strftime("%Y/%m/%d %H:%M %a")}\n{prompt_config["memory_format"]}'
-        expand_messages = self.expand_chat_interaction_to_messages(
-            chat_mem, skip_memorized=True
+        interaction = ChatInteraction(
+            msg_uid=_timestamp,
+            user_uid=_user_dict.uid,
+            persona_uid=_persona.uid,
+            main_content=response.response_text,
+            user_prompt=stored_prompt if stored_prompt is not None else prompt_str,
+            user_internal_name=_user_dict.role_name,
+            user_display_name=_user_dict.effective_name,
         )
-        if not expand_messages:
-            return TrimedResponse(
-                response_text="No new interactions to summarize since the last summarization.",
-                timestamp=_timestamp,
-                _code=-1,
-            )
-        expand_messages.append(
-            {"role": "user", "content": prompt_config["memory_request"] + prompt_config["memory_format"]}
-        )
-        response: TrimedResponse
-        print(
-            f"Summarizing memory with system instruction:\n...{system_instruction[-50:]}\nChatMem len() = {len(expand_messages)}:"
-        )
-        try:
-            if self.debug_mode:
-                for idx, mem in enumerate(expand_messages):
-                    print(f"{idx + 1:2d} {mem['role'][0]}: {mem['content']}")
-                response = self._debug_response(
-                    _timestamp,
-                    "Debug response for memory summarization."
-                )
-            else:
-                response = await self.llm_api_v6(
-                    expand_messages,
-                    system_instruction,
-                    user_dict=UserDict(uid=0, name="System"),
-                )
-
-        except Exception as e:
-            print(f"Memory summarization error:\n{e}")
-            return self._debug_response(
-                _timestamp,
-                f"Memory summarization error:\n{e}"
-            )
-        else:
-            # only mark as memorized if summarization succeeded
-            for message in chat_mem:
-                message.is_memorized = True
-
+        self._append_session(_persona.uid, interaction)
+        response.interaction = interaction
+        if self.debug_mode:
+            print(f"Current session memory for persona {persona_name}:")
+            for idx, mem in enumerate(chat_mem):
+                print(f"{idx + 1:2d}. {mem.user_prompt} | {mem.main_content} | Memorized: {mem.is_memorized}")
         return response
-
-    def revert_last_interaction(self, persona_id: int) -> bool:
-        """Revert the last interaction for a given persona."""
-        chat_mem = self.persona_session_memory[persona_id]
-        if chat_mem:
-            removed_interaction = chat_mem.pop()
-            print(f"Reverted last interaction for persona {persona_id}: {removed_interaction}")
-            return True
-        print(f"No interactions to revert for persona {persona_id}.")
-        return False
 
     async def get_available_models(self, force_refresh: bool = False) -> list[str]:
         """Return a list of available models from the current LLM API."""
@@ -380,7 +530,7 @@ class LLMAPI:
             return self.available_models  # Return cached models if available
 
         self.available_models = []  # Clear the cache
-        _list = self.llm_apis[0].models.list()
+        _list = self.pool().clients[0].models.list()
         result = [model.id async for model in _list]
         self.available_models = result
         return result

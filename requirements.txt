@@ -1,21 +1,16 @@
-aiohttp
-async_timeout
-discord.py
+# Runtime dependencies (mirrors [project.dependencies] in pyproject.toml; `uv sync` is preferred)
+discord.py>=2.6
 fastapi
-google-genai
 httpx
 jieba
-Jinja2
 matplotlib
-numpy
-openai
+openai>=1.40
 OpenCC
-pandas
-Pillow
 pydantic
-requests
-starlette
 toml
-tqdm
-uvicorn
+typesafe-sdk>=0.7.5
+uvicorn[standard]
 wcwidth
+# Optional
+# pandas plotly tqdm   -> jev_scoring.py / jev_postprocess.py
+# opencv-python        -> peek_screen/obs_peek.py

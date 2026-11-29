@@ -11,35 +11,83 @@ preload = [
     "persona_manager",
 ]
 
+[database]
+path = "llm_character_cards.db"
+
 [webui]
 host = "localhost"
 port = 8070
 
 [llm_model]
 provider_llm = "deepseek"
-provider_jev = "local_jev"
+provider_jev = "jev_local"
 model_main = "deepseek/deepseek-v4.1-flash-1017"
 model_debug = "deepseek/deepseek-v4.1-flash-1017"
 model_jev = "jev-latest"
 model_embed = "shaw/dmeta-embedding-zh"
 max_tokens = 5120
-detail_memory_range = 14
-summary_memory_range = 14
-retrieval_memory_range = 3
+detail_memory_range = 14     # turns kept in session memory (and rehydrated after a restart)
+summary_memory_range = 14    # auto-dream once this many turns are unconsolidated
+retrieval_memory_range = 3   # results returned by search_memory
 round_robin_quota = 50 # Number of requests before switching to the next API key
 
-[prompt_template]
-memory_request = "可以幫忙依照時間順序整理一下剛剛在聊什麼嗎？保留大綱即可，省略不重要的零碎小事。"
-memory_format = """
-<記憶格式>
-使用json格式，每則記錄一定要記錄到下列 key & value，並且嚴格遵守格式。
-"event_id": 從1遞增的整數(int)
-"what": 要記憶的互動或事件(string)
-"who": 互動或事件的參與者名字(string)
+# Extra fields sent with every chat completion request (provider specific).
+[llm_model.extra_body]
+reasoning_effort = "medium"
+# OpenRouter only: provider routing preferences
+# [llm_model.extra_body.provider]
+# order = ["coreweave/fp8", "deepinfra/fp8"]
+# sort = "throughput"
 
-備註:"when"已幫你記住，記得遵守上述json格式。
-</記憶格式>
-"""
+# Long-term memory hierarchy: transcripts -> notes -> pages -> injected context, consolidated by "dreaming".
+[memory]
+agent_tools = true            # persona gets search_memory / remember tools; false = auto-inject top-k search results
+max_tool_rounds = 2
+window_chunk = 7              # session grows to detail_memory_range + window_chunk turns, then drops back at once
+                              # (keeps the history prefix cacheable); 0 = classic one-by-one sliding window
+auto_dream = true             # dream after summary_memory_range unconsolidated turns
+dream_idle_minutes = 60       # also dream personas idle this long that have pending turns/notes
+dream_retry_minutes = 60      # back-off after a failed dream
+dream_batch_turns = 40
+dream_batch_notes = 10
+model_dream = ""              # empty = model_main
+provider_dream = ""           # another [api_token.<name>] for dreaming (needs model_dream), e.g. a per-request-billed
+                              # provider: dreams are few but large
+dream_max_tokens = 16000      # rewriting several pages (+ reasoning) needs more than max_tokens
+page_chars = 1500             # target size of one memory page
+inject_index_chars = 800      # always-injected persona index budget
+inject_user_chars = 1500      # always-injected current-speaker page budget
+search_transcript_limit = 400 # newest transcripts searchable by search_memory
+rrf_k = 60
+use_jev = true                # score each turn with Jev in the background (hints only, never a filter)
+use_jev_hints = true          # show Jev hints to the dreaming pass
+jev_hint_memorable = 0.55
+jev_hint_impact = 1.70
+use_jev_topic = false         # experimental: add a same-topic ranking to search_memory
+jev_timeout = 10
+
+# Daily request counters (/usage, headless `usage`). Days roll over at midnight in this UTC offset.
+[usage]
+tz_offset_hours = 8
+# Optional per-model daily request limits: warns in the debug channel at 90% and 100%.
+[usage.daily_limits]
+"抗截断-pg-gemini-4-hydrogen" = 200
+
+# SillyTavern-style layout, most stable first (system prompt = main → before_char → persona card → after_char →
+# memory index). Keep per-request values out of these so provider prefix caches hit; they belong in depth0,
+# which is placed right before the user's words in the latest message and never stored in history.
+# Placeholders: {{char}} {{user}} {{descr}} {{date}} {{time}}  ({{user}} {{descr}} {{time}} are volatile).
+[prompt_preset]
+main = ""          # 系統提示 / 破甲
+before_char = ""   # 角色前：世界觀
+after_char = ""    # 角色後：回答規則、格式指導
+depth0 = ""        # 深度 0；empty = built-in block with time, speaker and their self-description
+
+[prompt_template]
+# Optional overrides; defaults live in helper_func/chat_context_manager.py (memory_rules)
+# and helper_func/long_term_memory.py (dream, placeholders: {persona} {today} {page_chars}).
+# memory_rules = """..."""
+# dream = """..."""
 reply_format = """
 <回答格式> 使用json格式，每次回覆使用者一定要記錄到下列 key & value，並且嚴格遵守格式。
 "what_to_reply" : 要回答的實際內容(string)
@@ -70,11 +118,15 @@ url = "https://openrouter.ai/api/v1"
 keys = [
     "EXAMPLE_OPENROUTER_API_KEY",
 ]
+# Per-provider request fields (override [llm_model.extra_body], which only applies to provider_llm)
+# [api_token.openrouter.extra_body]
+# provider = { order = ["deepinfra/fp8"], sort = "throughput" }
 [api_token.jev]
 url = "https://api.typesafe.ai/v1/systemone"
 keys = [
     "EXAMPLE_JEV_API_KEY",
 ]
+compression = "zstd"   # request compression; omit / false for servers without zstd support (e.g. local Jev)
 [api_token.jev_local]
 url = "http://localhost/v1/systemone"
 keys = [

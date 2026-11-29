@@ -3,16 +3,39 @@ from __future__ import annotations
 import base64
 from typing import TYPE_CHECKING
 
-from discord import Color, Embed, Interaction, Message, app_commands
-from discord.ext import commands
+import discord
+from discord import ButtonStyle, Color, Embed, Interaction, Message, app_commands
+from discord.ext import commands, tasks
 
-from config_loader import config_toml
-from helper_func.utilFunc import UserDict, long_message_splitter
+from config_loader import cfg
+from helper_func.utilFunc import UserDict, dev_check, long_message_splitter
+from persona_db.DatabaseModels import user_subject
 
 if TYPE_CHECKING:
     from discord.abc import Messageable
 
+    from cog_dev.moderation import TrimedResponse
+    from helper_func.chat_context_manager import ChatContextManager, DreamResult
+    from persona_db.DatabaseModels import ChatInteraction, Persona
     from setup_bot import MyBot
+
+class _ForgetConfirmView(discord.ui.View):
+    def __init__(self, state: ChatContextManager, persona: Persona, user_id: int):
+        super().__init__(timeout=60)
+        self.state, self.persona, self.user_id = state, persona, user_id
+
+    @discord.ui.button(label="確認刪除", style=ButtonStyle.danger)
+    async def confirm(self, interaction: Interaction, _button: discord.ui.Button) -> None:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("這不是你的確認按鈕喔。", ephemeral=True)
+            return
+        page_deleted, notes_deleted = self.state.forget_user(self.persona.uid, self.user_id)
+        self.stop()
+        await interaction.response.edit_message(
+            content=(f"已清除 {self.persona.persona_name} 關於你的記憶頁（{'有' if page_deleted else '無'}）"
+                     f"與 {notes_deleted} 則筆記。原始對話紀錄仍保留。"),
+            view=None,
+        )
 
 
 class LLMChatCog(commands.Cog):
@@ -21,8 +44,6 @@ class LLMChatCog(commands.Cog):
         self.state = bot.chat_state
         self.db = self.state.db
         self.llm_api = self.state.llm_api
-        self.jev_api = self.state.jev_api
-        self.ban_list = self.state.ban_list
 
         self.persona_cache = self.state.persona_cache
         self.selection_cache = self.state.selection_cache
@@ -30,298 +51,256 @@ class LLMChatCog(commands.Cog):
         self.debug_channel = self.bot.debug_channel
 
         if self.debug_channel:
-            ch_name = getattr(self.debug_channel, "name", "Unknown")
-            print(
-                f"Debug channel found: {ch_name} (ID: {getattr(self.debug_channel, 'id', 'N/A')}, Type: {type(self.debug_channel)})"
-            )
+            print(f"Debug channel found: ID {getattr(self.debug_channel, 'id', 'N/A')}")
         else:
             print("Debug channel not found or invalid. Debug messages will be printed to console.")
+
+    async def cog_load(self):
+        self.idle_dream_loop.start()
+
+    async def cog_unload(self):
+        self.idle_dream_loop.cancel()
+
+    # ------------------------------------------------------------------ helpers
+
+    def _selected_persona(self, user_id: int) -> Persona | None:
+        return self.persona_cache.get(self.selection_cache.get(user_id, -1))
+
+    async def _persona_for(self, interaction: Interaction) -> Persona | None:
+        """Selected persona for a slash-command user (loads selection from the DB after a restart)."""
+        user = interaction.user
+        user_dict = UserDict(uid=user.id, name=user.name, preferred_name=user.display_name)
+        await self.handle_cache(user_dict, interaction.channel)  # type: ignore[arg-type]
+        return self._selected_persona(user.id)
+
+    def _can_manage(self, persona: Persona, user_id: int) -> bool:
+        return persona.owner_uid == user_id or dev_check(user_id)
+
+    async def _debug_send(self, text: str, title: str = "") -> Message | None:
+        """Send to the debug channel, or print when there is none."""
+        if self.debug_channel:
+            if title:
+                return await long_message_splitter(self.debug_channel, text, title=title)
+            return await self.debug_channel.send(text[:1990])
+        print(f"[debug] {title}\n{text}" if title else f"[debug] {text}")
+        return None
+
+    async def handle_cache(self, _user_dict: UserDict, _ch: Messageable) -> None:
+        _user_id = _user_dict.uid
+        if _user_id not in self.discord_user_cache:
+            user_fromDB = self.db.get_discord_user(_user_id)
+            if not user_fromDB:
+                self.db.create_discord_user(_user_id)
+                print(f"created new user {_user_id} in db")
+                self.discord_user_cache[_user_id] = _user_dict
+            else:
+                descr = user_fromDB.descr if user_fromDB.descr and user_fromDB.descr != "None" else None
+                self.discord_user_cache[_user_id] = UserDict(
+                    uid=_user_id,
+                    name=_user_dict.name,
+                    preferred_name=user_fromDB.preferred_name or _user_dict.preferred_name,
+                    descr=descr,
+                )
+
+        if _user_id not in self.selection_cache:
+            persona_id = self.db.get_selected_persona_uid(_user_id) or -1
+            self.selection_cache[_user_id] = persona_id
+
+        persona_id = self.selection_cache[_user_id]
+        if persona_id != -1 and persona_id not in self.persona_cache:
+            db_persona = self.db.get_persona_no_check(persona_id)
+            if db_persona:
+                self.persona_cache[db_persona.uid] = db_persona
+            else:
+                await _ch.send("Selected persona not found in database.\nPlease select another persona using /selectpersona.")
+
+    async def _run_persona_chat(
+        self,
+        target: Messageable,
+        user_dict: UserDict,
+        content: str,
+        *,
+        image_b64: str | None = None,
+        image_mime: str = "image/jpeg",
+        stored_prompt: str | None = None,
+    ) -> None:
+        """Memory-aware reply to a user message, then Jev + dreaming in the background."""
+        await self.handle_cache(user_dict, target)
+        persona = self._selected_persona(user_dict.uid)
+        user_dict = self.discord_user_cache.get(user_dict.uid, user_dict)
+        if not persona:
+            await target.send("No persona selected. Use /selectpersona to select one.")
+            return
+
+        if self.llm_api.debug_mode:
+            print(f"Debug Info:\n  - User: {user_dict}\n  - Persona: {persona}")
+            layout = self.state.build_prompt_layout(persona, user_dict)
+            print(f"System prompt (cached prefix):\n{layout.system}\n--- depth 0 (latest message):\n{layout.depth0}")
+
+        async with target.typing():
+            response = await self.state.chat(
+                persona, user_dict, content, image_b64=image_b64, image_mime=image_mime, stored_prompt=stored_prompt
+            )
+
+        if response.rejected:
+            print(f"Reply for {user_dict.name} was rejected in moderation; nothing sent.")
+            return
+        if response._code != 200 or response.interaction is None:
+            await target.send(f"Error from LLM API: {response.response_text[:1800]}")
+            return
+
+        msg_response_text = await long_message_splitter(target, response.response_text, title=persona.persona_name)
+        await self._post_turn_debug(persona, response, msg_response_text)
+        self.state.spawn(self._analyze_and_report(persona, user_dict, response.interaction))
+        if self.state.should_dream(persona.uid):
+            self.state.spawn(self._dream_and_report(persona, reason="auto"))
+
+    async def _post_turn_debug(self, persona: Persona, response: TrimedResponse, main_msg: Message) -> None:
+        lines = [f"-# {persona.persona_name} {getattr(main_msg, 'jump_url', '')}"]
+        lines.extend(f"-# 🔎 {name}({', '.join(f'{k}={v!r}' for k, v in args.items())}) → {result[:120]!r}"
+                     for name, args, result in response.tool_log)
+        lines.append("-# Token usage: " + ", ".join(f"{k}={v}" for k, v in response.token_usage.items()))
+        lines.append(f"-# 📊 {self.state.usage_brief()}")
+        lines.extend(self.state.pop_quota_alerts())
+        if response.thinking_content and self.debug_channel:
+            thinking_msg = await long_message_splitter(
+                self.debug_channel, response.thinking_content, title=f"{persona.persona_name} Thinking"
+            )
+            await main_msg.edit(content=f"{main_msg.content}\n\n-# Thinking {thinking_msg.jump_url}")
+        await self._debug_send("\n".join(lines))
+
+    async def _analyze_and_report(self, persona: Persona, user_dict: UserDict, ci: ChatInteraction) -> None:
+        result = await self.state.analyze_turn(persona, user_dict, ci)
+        if result:
+            await self._debug_send(
+                f"-# Jev #{ci.msg_uid}: intent={result['intent']} topic={result['topic']} "
+                f"memorable={result['memorable']:.2f} impact={result['decision_impact']:.2f}"
+            )
+
+    async def _dream_and_report(self, persona: Persona, reason: str) -> DreamResult:
+        result = await self.state.dream(persona)
+        alerts = "\n".join(self.state.pop_quota_alerts())
+        await self._debug_send(f"-# 💤 Dream ({reason}) {persona.persona_name}: {result.summary()}"
+                               + (f"\n{alerts}" if alerts else ""))
+        return result
+
+    # ------------------------------------------------------------------ listeners / loops
+
+    @commands.Cog.listener()
+    async def on_message(self, message: Message):
+        user = message.author
+        channel = message.channel
+        if user.bot or user.id == self.bot.user.id:
+            return
+
+        # Use mentions to trigger bot LLM chat
+        if self.bot.user.mentioned_in(message) and not message.mention_everyone and not message.role_mentions:
+            if user.id in self.state.ban_list:
+                print(f"Ignored message from banned user {user.name} ({user.id})")
+                return
+            if channel.id not in cfg("auth", "channel_list", []):
+                ch_name = getattr(channel, "name", "Unknown(DM)")
+                print(f"Ignored message from {user.name} ({user.id}) in channel {ch_name} ({channel.id})")
+                return
+
+            content = message.content.replace(self.bot.user.mention, "", 1).strip()
+            image_b64, image_mime = None, "image/jpeg"
+            if message.attachments:
+                attachment = message.attachments[0]
+                if attachment.content_type and attachment.content_type.startswith("image/"):
+                    image_b64 = base64.b64encode(await attachment.read()).decode("utf-8")
+                    image_mime = attachment.content_type.split(";")[0]
+            user_dict = UserDict(uid=user.id, name=user.name, preferred_name=user.display_name)
+            await self._run_persona_chat(channel, user_dict, content, image_b64=image_b64, image_mime=image_mime)
+
+    @tasks.loop(minutes=5)
+    async def idle_dream_loop(self):
+        for persona_uid in self.state.idle_dream_candidates():
+            persona = self.persona_cache.get(persona_uid) or self.db.get_persona_no_check(persona_uid)
+            if persona:
+                await self._dream_and_report(persona, reason="idle")
+
+    @idle_dream_loop.before_loop
+    async def _before_idle_dream(self) -> None:
+        await self.bot.wait_until_ready()
+
+    # ------------------------------------------------------------------ commands
 
     @app_commands.command(name="bonk", description="Erase the current chat session memory for the selected persona")
     async def bonk(self, interaction: Interaction):
         """Erase the current chat session memory for the selected persona."""
-        user_id = interaction.user.id
-
-        # Get the selected persona
-        _persona = self.persona_cache.get(self.selection_cache.get(user_id, -1), None)
-
+        _persona = await self._persona_for(interaction)
         if not _persona:
-            await interaction.response.send_message(
-                "No persona selected. Use /selectpersona to select one.", ephemeral=True
-            )
+            await interaction.response.send_message("No persona selected. Use /selectpersona to select one.", ephemeral=True)
             return
-
-        # Clear the memory for the selected persona
-        self.llm_api.reset_memory(_persona.uid)
+        if not self._can_manage(_persona, interaction.user.id):
+            await interaction.response.send_message("只有角色擁有者或管理員可以清除共用的對話記憶。", ephemeral=True)
+            return
+        self.state.bonk(_persona.uid)
         await interaction.response.send_message(f"Session memory for {_persona.persona_name} has been erased.")
 
     @app_commands.command(name="goback", description="Revert the last interaction for the selected persona")
     async def goback(self, interaction: Interaction):
         """Revert the last interaction for the selected persona."""
-        user_id = interaction.user.id
-
-        # Get the selected persona
-        _persona = self.persona_cache.get(self.selection_cache.get(user_id, -1), None)
-
+        _persona = await self._persona_for(interaction)
         if not _persona:
-            await interaction.response.send_message(
-                "No persona selected. Use /selectpersona to select one.", ephemeral=True
-            )
+            await interaction.response.send_message("No persona selected. Use /selectpersona to select one.", ephemeral=True)
             return
-
-        # Revert the last interaction for the selected persona
-        success = self.llm_api.revert_last_interaction(_persona.uid)
-        if success:
-            await interaction.response.send_message(
-                f"The last interaction for {_persona.persona_name} has been reverted."
-            )
+        if not self._can_manage(_persona, interaction.user.id):
+            await interaction.response.send_message("只有角色擁有者或管理員可以回退共用的對話。", ephemeral=True)
+            return
+        removed = self.state.goback(_persona.uid)
+        if removed:
+            await interaction.response.send_message(f"The last interaction for {_persona.persona_name} has been reverted.")
         else:
             await interaction.response.send_message(f"No interactions to revert for {_persona.persona_name}.")
 
     @app_commands.command(name="currentpersona", description="Show the currently selected persona")
     async def current_persona(self, interaction: Interaction):
         """Show the currently selected persona."""
-        user_id = interaction.user.id
-
-        # Get the selected persona
-        persona_id = self.selection_cache.get(user_id, -1)
-        _persona = self.persona_cache.get(persona_id, None)
-
+        _persona = await self._persona_for(interaction)
         if not _persona:
-            await interaction.response.send_message(
-                "No persona selected. Use /selectpersona to select one.", ephemeral=True
-            )
+            await interaction.response.send_message("No persona selected. Use /selectpersona to select one.", ephemeral=True)
             return
-
-        # Create an embed to display persona details
         embed = Embed(title=f"Current Persona: {_persona.persona_name} (#{_persona.uid})", color=Color.blue())
         embed.add_field(name="is_public", value="Yes" if _persona.is_public else "No", inline=False)
-        # if not _persona.is_public:
-        #     embed.add_field(name="Content", value=_persona.content[:50], inline=False)  # Limit content to 1024 characters for embed
-
         await interaction.response.send_message(embed=embed)
 
-    async def handle_cache(self, _user_dict: UserDict, _ch: Messageable):
-        _user_id = _user_dict.uid
-        if _user_id not in self.discord_user_cache:
-            user_fromDB = self.db.get_discord_user(_user_id)
-            print(f"from db loaded user {_user_id}")
-            if not user_fromDB:
-                # if user not in database, create a new record with default preferred name as display name
-                self.db.create_discord_user(_user_id)
-                print(f"created new user {_user_id} in db")
-                self.discord_user_cache[_user_id] = UserDict(
-                    uid=_user_id, name=_user_dict.name, preferred_name=_user_dict.preferred_name
-                )
-            else:
-                self.discord_user_cache[_user_id] = UserDict(
-                    uid=_user_id,
-                    name=_user_dict.name,
-                    preferred_name=user_fromDB.preferred_name,
-                    descr=user_fromDB.descr,
-                )
-
-        _personaID_fromDB = -1
-        if _user_id not in self.selection_cache:
-            # get selected persona from database if not in cache
-            _personaID_fromDB = self.db.get_selected_persona_uid(_user_id) or -1
-            print(f"from db load persona # {_personaID_fromDB} for user {_user_id} selection")
-            if _personaID_fromDB == -1:
-                await _ch.send("No persona selected. Use /selectpersona to select one. (lvl 1)")
-            self.selection_cache[_user_id] = _personaID_fromDB
-
-        if _personaID_fromDB != -1 and _personaID_fromDB not in self.persona_cache:
-            # load the selected persona into cache
-            db_persona = self.db.get_persona_no_check(self.selection_cache[_user_id])
-            if not db_persona:
-                await _ch.send(
-                    "Selected persona not found in database.\nPlease select another persona using /selectpersona."
-                )
-                return
-            self.persona_cache[db_persona.uid] = db_persona
-
-    async def handle_llm_trigger(self, _ch: Messageable, _msg: Message, _user_dict: UserDict):
-        """Handle the logic for detecting and triggering the LLM feature."""
-        # Load persona selection from cache or database
-        _user_id = _user_dict.uid
-        await self.handle_cache(_user_dict, _ch)
-
-        _persona = self.persona_cache.get(self.selection_cache.get(_user_id, -1), None)
-        _user_dict = self.discord_user_cache.get(_user_id, _user_dict)
-
-        if self.llm_api.debug_mode:
-            debug_info = f"""
-                Debug Info:
-                  - User: {_user_dict}
-                  - Selected Persona ID: {self.selection_cache.get(_user_id, "None")}
-                """
-            print(debug_info)
-
-            system_instruction = (
-                self.llm_api._debug_system_instruction(_persona, _user_dict)
-                if _persona
-                else "No persona available for system instruction."
-            )
-            print(f"System Instruction:\n{system_instruction}")
-
-        if not _persona:
-            await _ch.send("No persona selected. Use /selectpersona to select one. (lvl 2)")
-            return
-
-        encoded_image = None
-        if _msg.attachments:
-            attachment = _msg.attachments[0]
-            if attachment.content_type and attachment.content_type.startswith("image/"):
-                image_bytes = await attachment.read()
-                encoded_image = base64.b64encode(image_bytes).decode("utf-8")
-        async with _ch.typing():
-            # strip out the bot mention part from the message content
-            if self.bot.user.mentioned_in(_msg):
-                _content = _msg.content.replace(self.bot.user.mention, "", 1).strip()
-            else:
-                _content = _msg.content
-            jev_intent = await self.jev_api.message_intent(
-                recent_context={"u": _content},
-                persona_name=_persona.persona_name,
-                subject_name=_user_dict.effective_name,
-            )
-            response = await self.llm_api.persona_chat_oneshot(
-                prompt_str=_content, _persona=_persona, _user_dict=_user_dict, encoded_image=encoded_image
-            )
-            if response._code == -1:
-                await _ch.send(f"Error from LLM API: {response.response_text}")
-                return
-            self.db.increment_interaction_count(_persona.uid, _user_id)
-            res = self.db.create_chat_interaction(
-                msg_uid=response.timestamp,
-                user_uid=_user_id,
-                persona_uid=_persona.uid,
-                main_content=response.response_text,
-                user_prompt=_content,
-            )
-            jev_gate = await self.jev_api.gate_message(
-                recent_context={"u": _content, "a": response.response_text},
-                persona_name=_persona.persona_name,
-                subject_name=_user_dict.effective_name,
-            )
-            if not res:
-                print("Failed to create chat interaction in database")
-
-        # split both main and thinking content into multiple messages if too long for one message.
-        # send thinking content reference link in the original channel to reduce clutter.
-        msg_response_text = await long_message_splitter(_ch, response.response_text, title=_persona.persona_name)
-        token_usage_str = "\n".join(f"-# {k}: {v}" for k, v in response.token_usage.items())
-        jev_str = "\n".join(f"-# {k}: {v}" for k, v in {**jev_intent, **jev_gate}.items())
-        await _ch.send(f"-# Token usage:\n{token_usage_str}\n-# Jev analysis:\n{jev_str}")
-        # await _ch.send("-# Token usage:\n" + '\n'.join(f'-# {k}: {v}' for k, v in tResponse.token_usage.items()))
-
-        if response.thinking_content:
-            if self.debug_channel:
-                msg_thinking_text = await long_message_splitter(
-                    self.debug_channel, response.thinking_content, title=f"{_persona.persona_name} Thinking"
-                )
-                await self.debug_channel.send(f"-# Main content {msg_response_text.jump_url}\n")
-                # Edit the last one of original response messages to include a reference to the thinking content in the debug channel
-                edit_content = f"{msg_response_text.content}\n\n-# Thinking {msg_thinking_text.jump_url}"
-                await msg_response_text.edit(content=edit_content)
-            else:
-                # No thinking content or debug channel available, just print response and token usage in debug channel or console
-                print(str(response))
-
-    @commands.Cog.listener()
-    async def on_message(self, message: Message):
-        user = message.author
-        channel = message.channel
-        _user_id = user.id
-        ch_whitelist = config_toml.get("auth", {}).get("channel_list", [])
-        userDict = UserDict(uid=_user_id, name=user.name, preferred_name=user.display_name)
-        # Ignore self messages
-        if _user_id == self.bot.user.id:
-            return
-
-        # Use mentions to trigger bot LLM chat
-        if self.bot.user.mentioned_in(message) and not message.mention_everyone and not message.role_mentions:
-            if _user_id in self.ban_list:
-                print(f"Ignored message from banned user {userDict.name} ({_user_id})")
-                return
-            if channel.id not in ch_whitelist:
-                ch_name = getattr(channel, "name", "Unknown(DM)")
-                print(f"Ignored message from {userDict.name} ({_user_id}) in channel {ch_name} ({channel.id})")
-                return
-            await self.handle_llm_trigger(message.channel, message, userDict)
-
-    @app_commands.command(
-        name="memo", description="Summarize the current persona's short term memory into a long term memory"
-    )
+    @app_commands.command(name="memo", description="Consolidate the selected persona's memory now (dreaming)")
     async def memo(self, interaction: Interaction):
-        user_id = interaction.user.id
-        persona_id = self.selection_cache.get(user_id, -1)
-        _user_dict = self.discord_user_cache.get(
-            user_id, UserDict(uid=user_id, name=interaction.user.name, preferred_name=interaction.user.display_name)
-        )
-        # --- Early validation (synchronous, send direct response) ---
-        if persona_id == -1:
+        user = interaction.user
+        _persona = await self._persona_for(interaction)
+        if not _persona:
             await interaction.response.send_message("No persona selected. Use /selectpersona to select one.")
             return
-
-        _persona = self.persona_cache.get(persona_id)
-        if not _persona:
-            await interaction.response.send_message(
-                "Selected persona not found. Please select another persona using /selectpersona."
-            )
-            return
-
-        # --- Defer the response (long operation) ---
         await interaction.response.defer(thinking=True)
+        result = await self._dream_and_report(_persona, reason=f"manual by {user.name}")
+        await interaction.followup.send(f"**{_persona.persona_name}**：{result.summary()}")
 
-        try:
-            source_msg_uids = self.llm_api.get_msg_uids_from_memory(persona_id, skip_memorized=True)
-            tResponse = await self.llm_api.persona_memory_summarize(_persona=_persona, _user_dict=_user_dict)
-            print(f"Summarization response, msg_uids: {source_msg_uids}\nresponse: {tResponse}")
+    @app_commands.command(name="mymemory", description="See what the selected persona remembers about you")
+    async def my_memory(self, interaction: Interaction):
+        _persona = await self._persona_for(interaction)
+        if not _persona:
+            await interaction.response.send_message("No persona selected. Use /selectpersona to select one.", ephemeral=True)
+            return
+        page = self.db.get_memory_page(_persona.uid, user_subject(interaction.user.id))
+        pending = [n for n in self.db.list_memory_notes(_persona.uid, status="pending") if n.user_uid == interaction.user.id]
+        text = page.content if page else "（還沒有關於你的記憶頁）"
+        if pending:
+            text += "\n\n**待整理的筆記**\n" + "\n".join(f"- {n.content}" for n in pending)
+        await long_message_splitter(interaction, text, title=f"{_persona.persona_name} 記得的你", ephemeral=True)
 
-            if tResponse._code == -1:
-                # Summarization failed
-                await interaction.followup.send("Failed to summarize persona memory.")
-                return
-
-        except Exception as e:
-            print(f"Unexpected error in memo command: {e}")
-            await interaction.followup.send(f"An unexpected error occurred: {e}")
-        else:
-            # --- Success path ---
-            # Send initial confirmation via followup
-            await interaction.followup.send("Summarization successful. Saving summarized memory...")
-
-            # Send the long summary via channel splitter
-            msg_response_text = await long_message_splitter(
-                interaction.followup, tResponse.response_text, title=f"{_persona.persona_name} Summary"
-            )
-
-            if tResponse.thinking_content and self.debug_channel:
-                msg_thinking_text = await long_message_splitter(
-                    self.debug_channel, tResponse.thinking_content, title=f"{_persona.persona_name} Thinking Summary"
-                )
-                usage_info = "\n".join(f"-# {k}: {v}" for k, v in tResponse.token_usage.items())
-                await self.debug_channel.send(
-                    f"-# Main content {msg_response_text.jump_url}\n-# Token usage:\n{usage_info}"
-                )
-                # Edit the last one of original response messages to include a reference to the thinking content in the debug channel
-                edit_content = f"{msg_response_text.content}\n\n-# Thinking {msg_thinking_text.jump_url}"
-                await msg_response_text.edit(content=edit_content)
-
-            else:
-                # No thinking content or debug channel available, just print response and token usage in debug channel or console
-                print(str(tResponse))
-
-            # Update interaction count and save memory in DB
-            self.db.increment_interaction_count(persona_id, user_id)
-            res = self.db.create_persona_memory(
-                memory_content=tResponse.response_text, persona_uid=persona_id, source_msg_uids=source_msg_uids
-            )
-            if not res:
-                print("Failed to create persona memory in database")
-                await interaction.followup.send("Failed to create persona memory.")
-                return
+    @app_commands.command(name="forgetme", description="Delete what the selected persona remembers about you")
+    async def forget_me(self, interaction: Interaction):
+        _persona = await self._persona_for(interaction)
+        if not _persona:
+            await interaction.response.send_message("No persona selected. Use /selectpersona to select one.", ephemeral=True)
+            return
+        await interaction.response.send_message(
+            f"確定要刪除 {_persona.persona_name} 關於你的記憶頁和筆記嗎？（原始對話紀錄會保留）",
+            view=_ForgetConfirmView(self.state, _persona, interaction.user.id),
+            ephemeral=True,
+        )
 
 
 async def setup(bot: MyBot):
