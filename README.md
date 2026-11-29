@@ -15,6 +15,7 @@ Copy `config/config_example.toml` to `config/config.toml` and fill in the tokens
 Notable sections:
 - `[llm_model]`: provider, model, and memory window sizes. `[llm_model.extra_body]` holds provider-specific request fields (e.g. OpenRouter `provider` routing).
 - `[memory]`: long-term memory switches (agent tools, dreaming cadence, injection budgets, Jev hints).
+- `[obs_peek]`: enables `/peek`.
 - `[database] path`: SQLite file (default `llm_character_cards.db`). The schema migrates itself on start; back up the file before the first run of a new version.
 
 ## Run
@@ -39,6 +40,13 @@ The layout follows Anthropic's [The components of agent memory](https://www.anth
 - **Providers:** `provider_dream` / `model_dream` can send dreaming (few, large requests) to a different, e.g. per-request-billed, provider. `/usage` shows requests, tokens and cache hits per model per day.
 - **Jev:** analyzes each turn in the background. Its scores are hints for dreaming, never a filter.
 - **User commands:** `/mymemory`, `/forgetme`. Admin: `/memorypage`, `/chathistory`.
+
+## OBS screen peek (`/peek`, admin only)
+```sh
+uv run python peek_screen/obs_debug.py   # find the camera index of the OBS virtual camera
+uv run python peek_screen/obs_peek.py    # serves http://127.0.0.1:8900/grid
+```
+Then set `[obs_peek] enabled = true`. Session memory stores only `[畫面截圖] <prompt>`, never the image itself.
 
 ## Tests
 ```sh

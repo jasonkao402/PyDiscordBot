@@ -1,18 +1,23 @@
 from __future__ import annotations
 
+import base64
+import logging
 import re
 import textwrap
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
+import httpx
 from discord import Interaction, Message, Webhook, WebhookMessage, app_commands
 from wcwidth import wcswidth
 
-from config_loader import config_toml
+from config_loader import cfg, config_toml
 
 if TYPE_CHECKING:
     from discord.abc import Messageable
+
+logger = logging.getLogger(__name__)
 
 TWTZ = timezone(timedelta(hours=8))
 DISCORD_LIMIT = 2000
@@ -131,6 +136,22 @@ class UserDict:
     @property
     def role_name(self):
         return re.sub(r"[^a-zA-Z0-9_-]", "_", self.name)[:64] or f"User{self.uid % 10000}"
+
+async def fetch_obs_grid() -> str | None:
+    """Fetch the OBS peek timeline grid (JPEG) as base64, or None if the service is off/unreachable."""
+    url = cfg("obs_peek", "url", "http://127.0.0.1:8900/grid")
+    try:
+        async with httpx.AsyncClient(timeout=float(cfg("obs_peek", "timeout", 3))) as client:
+            response = await client.get(url)
+            response.raise_for_status()
+    except httpx.HTTPError as e:
+        logger.warning("OBS peek unavailable at %s: %r", url, e)
+        return None
+    if not response.headers.get("content-type", "").startswith("image/") or not response.content:
+        logger.warning("OBS peek returned non-image content from %s", url)
+        return None
+    return base64.b64encode(response.content).decode("ascii")
+
 
 # Placeholders whose value changes between requests. Inside the system prompt they break provider prefix
 # caching, so prompt_preset keeps them for the depth-0 block (see helper_func/prompt_preset.py).

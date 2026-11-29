@@ -83,6 +83,11 @@ before_char = ""   # 角色前：世界觀
 after_char = ""    # 角色後：回答規則、格式指導
 depth0 = ""        # 深度 0；empty = built-in block with time, speaker and their self-description
 
+[obs_peek]
+enabled = false
+url = "http://127.0.0.1:8900/grid"
+timeout = 3
+
 [prompt_template]
 # Optional overrides; defaults live in helper_func/chat_context_manager.py (memory_rules)
 # and helper_func/long_term_memory.py (dream, placeholders: {persona} {today} {page_chars}).

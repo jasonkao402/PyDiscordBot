@@ -8,7 +8,7 @@ from discord import ButtonStyle, Color, Embed, Interaction, Message, app_command
 from discord.ext import commands, tasks
 
 from config_loader import cfg
-from helper_func.utilFunc import UserDict, dev_check, long_message_splitter
+from helper_func.utilFunc import UserDict, dev_check, fetch_obs_grid, long_message_splitter
 from persona_db.DatabaseModels import user_subject
 
 if TYPE_CHECKING:
@@ -18,6 +18,15 @@ if TYPE_CHECKING:
     from helper_func.chat_context_manager import ChatContextManager, DreamResult
     from persona_db.DatabaseModels import ChatInteraction, Persona
     from setup_bot import MyBot
+
+PEEK_DEFAULT_PROMPT = "這是我螢幕最近幾秒的時間軸截圖（由左到右、由上到下），你看到了什麼？"
+
+
+def _admin_or_owner_check():  # -> commands.check decorator
+    async def predicate(ctx: commands.Context) -> bool:
+        return dev_check(ctx.author.id) or await ctx.bot.is_owner(ctx.author)
+    return commands.check(predicate)
+
 
 class _ForgetConfirmView(discord.ui.View):
     def __init__(self, state: ChatContextManager, persona: Persona, user_id: int):
@@ -124,7 +133,7 @@ class LLMChatCog(commands.Cog):
         image_mime: str = "image/jpeg",
         stored_prompt: str | None = None,
     ) -> None:
-        """Memory-aware reply to a user message, then Jev + dreaming in the background."""
+        """Shared by @mention chat and /peek: memory-aware reply, then Jev + dreaming in the background."""
         await self.handle_cache(user_dict, target)
         persona = self._selected_persona(user_dict.uid)
         user_dict = self.discord_user_cache.get(user_dict.uid, user_dict)
@@ -301,6 +310,26 @@ class LLMChatCog(commands.Cog):
             view=_ForgetConfirmView(self.state, _persona, interaction.user.id),
             ephemeral=True,
         )
+
+    @commands.hybrid_command(name="peek", description="讓角色看看主人的 OBS 畫面（管理員限定）")
+    @app_commands.describe(prompt="想問角色的話（可省略）")
+    @_admin_or_owner_check()
+    async def peek(self, ctx: commands.Context, *, prompt: str = ""):
+        if not cfg("obs_peek", "enabled", False):
+            await ctx.send("OBS peek 沒有啟用（config 的 [obs_peek] enabled）。", ephemeral=True)
+            return
+        if ctx.channel.id not in cfg("auth", "channel_list", []):
+            await ctx.send("這個頻道不能使用 /peek。", ephemeral=True)
+            return
+        await ctx.defer()
+        image_b64 = await fetch_obs_grid()
+        if image_b64 is None:
+            await ctx.send("看不到畫面耶…OBS peek 服務好像沒有開（peek_screen/obs_peek.py）。")
+            return
+        prompt = prompt.strip() or PEEK_DEFAULT_PROMPT
+        user_dict = UserDict(uid=ctx.author.id, name=ctx.author.name, preferred_name=ctx.author.display_name)
+        await self._run_persona_chat(ctx, user_dict, prompt, image_b64=image_b64, image_mime="image/jpeg",
+                                     stored_prompt=f"[畫面截圖] {prompt}")
 
 
 async def setup(bot: MyBot):
