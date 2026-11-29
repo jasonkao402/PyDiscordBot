@@ -603,6 +603,16 @@ class TestPromptLayoutAndRouting(unittest.IsolatedAsyncioTestCase):
             for key in ("provider_dream", "model_dream"):
                 config_loader.config_toml["memory"].pop(key, None)
 
+    def test_provider_without_url_is_rejected(self):
+        from helper_func.llm_agent_API import _ProviderPool  # noqa: PLC0415
+
+        config_loader.config_toml["api_token"]["nourl"] = {"keys": ["sk-x"]}
+        try:
+            with self.assertRaisesRegex(RuntimeError, "no url"):
+                _ProviderPool("nourl")
+        finally:
+            config_loader.config_toml["api_token"].pop("nourl")
+
     def test_volatile_placeholder_detection(self):
         from helper_func.prompt_preset import volatile_placeholders  # noqa: PLC0415
 

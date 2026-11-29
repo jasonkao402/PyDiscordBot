@@ -72,9 +72,12 @@ MEMORY_TOOLS: list[dict] = [
     },
 ]
 
+# "Search before saying you don't remember" matters most with reasoning disabled: in an A/B run on
+# deepseek-v4.1-flash (reasoning off) the softer wording skipped search_memory and missed 1 of 4 memory questions.
 DEFAULT_MEMORY_RULES = """<記憶使用規則>
 你有長期記憶工具：
-- search_memory：使用者提到過去的事、或你不確定自己記不記得時，先查再回答，不要瞎猜；查不到就換同義詞或具體名稱再查一次。
+- search_memory：問題涉及過去的事、別人的事，或你在上面的記憶裡找不到答案時，一定要先呼叫 search_memory 再回答；查不到就換同義詞或具體名稱再查一次。
+- 說「不記得」之前，一定要先查過。
 - remember：使用者要你記住某件事，或某件事明顯值得記住時，寫一則筆記。
 記憶中標註「未確認」的內容，提起時用不確定的語氣。
 </記憶使用規則>"""

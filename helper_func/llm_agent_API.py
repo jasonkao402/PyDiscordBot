@@ -52,6 +52,9 @@ class _ProviderPool:
             raise RuntimeError(msg)
         self.name = name
         self.url = token.get("url", "")
+        if not self.url:  # an empty base_url makes the OpenAI SDK silently call api.openai.com with this key
+            msg = f"[api_token.{name}] has no url"
+            raise RuntimeError(msg)
         self.clients = [AsyncOpenAI(api_key=key, base_url=self.url) for key in keys]
         self.index = 0
         self.usage = 0
