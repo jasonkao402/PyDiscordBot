@@ -14,7 +14,6 @@ from cog_dev import moderation
 from cog_dev.moderation import PendingMessageManager
 from config_loader import config_toml, load_toml
 from helper_func.chat_context_manager import ChatContextManager
-from helper_func.llm_agent_API import shadowed_extra_body_warning
 from webui.app import build_server
 
 logging.basicConfig(level=logging.INFO)
@@ -25,14 +24,14 @@ os.chdir(BASE_DIR)
 
 def get_available_cogs() -> set[str]:
     """Return all .py files in the configured cog directory as 'cog.filename'."""
-    cog_dir = Path(config_toml.get("discord_bot", {}).get("directory", "./cog"))
+    cog_dir = Path(config_toml.get("discord_bot", {}).get("cog_directory", "./cog"))
     if not cog_dir.exists():
         return set()
     return {f"{cog_dir.name}.{f.stem}" for f in cog_dir.glob("*.py") if not f.name.startswith("_")}
 
 def ext_name(name: str) -> str:
     """Normalize 'askAI' -> 'cog.askAI'."""
-    cog_pkg = Path(config_toml.get("discord_bot", {}).get("directory", "./cog")).name
+    cog_pkg = Path(config_toml.get("discord_bot", {}).get("cog_directory", "./cog")).name
     return name if "." in name else f"{cog_pkg}.{name}"
 
 class MyBot(commands.Bot):
@@ -179,8 +178,8 @@ def register_admin_commands(client: MyBot):
     async def reload_toml(ctx: commands.Context) -> None:
         load_toml()
         llm_cfg = json.dumps(config_toml.get("llm_model", {}), indent=2, ensure_ascii=False)
-        warning = shadowed_extra_body_warning(client.chat_state.llm_api.main_provider)
-        await ctx.send(f"`config.toml` reloaded.\n```json\n{llm_cfg}```" + (f"\n⚠️ {warning}" if warning else ""))
+        routing = client.chat_state.llm_api.routing_status()
+        await ctx.send(f"`config.toml` reloaded.\n```json\n{llm_cfg}```\n{routing}")
 
     @client.command(name="close")
     @commands.is_owner()

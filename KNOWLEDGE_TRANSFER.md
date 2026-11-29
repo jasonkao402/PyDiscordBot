@@ -1,6 +1,6 @@
 # Knowledge Transfer: PyDiscordBot memory overhaul
 
-_Last updated 2026-11-29 · branch `feat/finish-wip` (6 commits ahead of `master`, not pushed)_
+_Last updated 2026-11-30 · branch `master`; the provider/model routing change is uncommitted_
 
 ## 1. Project snapshot
 - **Goal:** a Discord persona chat bot whose personas remember people over long periods without the prompt growing without bound.
@@ -10,7 +10,8 @@ _Last updated 2026-11-29 · branch `feat/finish-wip` (6 commits ahead of `master
   - Phase 1, the long-term memory hierarchy, is done: tools, dreaming, Jev hints, usage counters, cache-friendly prompt layout, multi-provider routing.
   - Phase 2, OBS `/peek`, is done.
   - Also done: the `backfill_memory_pages.py` history tool, README rewrite, cost experiments on OpenRouter.
-  - Tests: 101 offline unit tests (`db_unittest.py`, `memory_unittest.py`), all passing.
+  - Config format change (2026-11-30): model ids moved into `[api_token.<name>] model`.
+  - Tests: 125 offline unit tests (`db_unittest.py`, `memory_unittest.py`, `webui_unittest.py`) pass, apart from one timing flake (section 5).
 
 ## 2. Team and roles
 | Who | Role | Strengths / boundaries |
@@ -43,13 +44,19 @@ _Last updated 2026-11-29 · branch `feat/finish-wip` (6 commits ahead of `master
   - BM25 + grep, fused with RRF; OpenCC t2s is applied only for matching, so jieba segments Traditional Chinese correctly.
   - Names (people, the persona) only boost a hit, they never qualify it.
   - The tool description tells the model about the vocabulary-mismatch weakness so it expands queries itself ("樂器" → "吉他").
-  - Embeddings were deferred, not rejected; `model_embed` is reserved for a third RRF list.
+  - Embeddings were deferred, not rejected. They would be a third RRF list, with the model taken from a provider section like every other model.
 - **Session memory is shared per persona** (owner's choice: a persona is a channel member). Because of that, `/bonk` and `/goback` are limited to the persona owner and admins.
 - **The prompt layout is designed for prefix caching** (SillyTavern-style):
   - The system prompt holds only stable text: main → before_char → card → after_char → memory index.
   - Time, speaker, the speaker's page and fallback search hits go into a depth-0 block merged into the latest user message. It is not a trailing system message, because some Gemini-compatible gateways move system messages to the front. It is never stored in history.
   - The session window is trimmed in chunks (`window_chunk`, 14→21→14) instead of sliding one turn at a time.
-- **Routing (owner):**
+- **The model follows the provider (owner, 2026-11-30):** the owner switches providers often, and a new provider almost always means a new model id, while picking another model never changes the provider. So no config key names a model apart from its provider.
+  - Chat: `provider_llm` + that section's `model`. `/selectmodel` picks another model on the same provider until restart.
+  - Dreaming: `provider_dream` + that section's `model`, unaffected by `/selectmodel`. Empty `provider_dream` means whatever chat uses, `/selectmodel` included.
+  - `model_dream` was removed on purpose. For another model on the same service, add a second provider section.
+  - No fallbacks (owner chose a hard cut): a chat provider without `model` stops startup; a dream provider without one fails the dream rather than billing the chat provider. Old keys and `[llm_model.extra_body]` are not read.
+  - Chat provider/model changes need a restart (owner's choice); `/toml` shows what is in use and what the file says.
+- **Routing choice (owner, 2026-11-29):**
   - Chat runs on OpenRouter `deepseek/deepseek-v4.1-flash-1017`, pinned to `wafer/mxfp4`. Wafer was chosen for latency and throughput; it is not the cheapest.
   - Dreaming and backfill run on a per-request-billed Gemini proxy (`抗截断-pg-gemini-4-hydrogen`, 200 free requests a day). Few but large requests fit that billing; many small cacheable requests fit token billing.
 - **Reasoning is off for chat, and the memory rules are strict.** Measured: reasoning tokens made up about half of the output, and output about 70% of the cost. With reasoning off, the old soft rule skipped `search_memory`. The strict rule "說不記得之前一定要先查過" fixed it (see section 7).
@@ -83,7 +90,7 @@ _Last updated 2026-11-29 · branch `feat/finish-wip` (6 commits ahead of `master
   - `/memo`
 
   There is a per-persona lock plus a retry backoff.
-- **Providers and cost:** `_ProviderPool` per `[api_token.<name>]`, which must have a url. `extra_body` is per provider. A usage hook records every request into `llm_usage`; see it with `/usage` and `[usage.daily_limits]`.
+- **Providers and cost:** `_ProviderPool` per `[api_token.<name>]`, which must have a url. `model` and `extra_body` are per provider (`provider_model()`, `LLMAPI.model_for()`, `ChatContextManager.dream_route()`). A usage hook records every request into `llm_usage`; see it with `/usage` and `[usage.daily_limits]`.
 - **Backfill:** `backfill_memory_pages.py`. It replays transcripts that have `is_memorized=1 AND consolidated_at IS NULL`, oldest first, can be resumed, and is quota-aware.
 - **Test data:** `seed_test_persona.py` creates the persona 小橘（測試）, 3 users and fake October history, and refuses to touch DBs that contain non-test personas. `headless_runner.py` runs the whole stack in a terminal.
 
@@ -105,24 +112,25 @@ _Last updated 2026-11-29 · branch `feat/finish-wip` (6 commits ahead of `master
 
 **Not done / known issues:**
 - Moderation HOLD has no timeout, so a held reply waits forever, and the web UI has no auth.
-- `prompt_template.reply_format` (affection system), `cog_dev/response_parsing.py`, `model_debug` and `model_embed` are unused.
+- `cog_dev/response_parsing.py` is unused.
+- `db_unittest.py::test_list_visible_for_user` is flaky: it expects the first public persona to be listed first, but the query sorts by `updated_at DESC` (millisecond timestamps), so it fails when the inserts straddle a millisecond.
 - `ruff check .` with the repo's strict config reports many pre-existing style findings, mostly unittest-style assertions in the test files.
 - Dashboard (`webui/`): built in phases (1a moderation move done; next: page shell + `webui_dev.py`, then LLM, chat activity, read-only memory). Plan: `~/.claude/plans/commit-glittery-hanrahan-of-465e2fd0-ecca-4245-bae7-37e6061f768e.md`. The moderation queue lives in `cog_dev.moderation.pending_manager`, read through `get_pending_manager()`.
 
 ## 6. Open questions and next steps
-1. **Owner:** update `config/config.toml` as described in README "Models and cost". The OpenRouter section currently has only `keys` and needs `url` and `extra_body`. Then set the provider switch, `provider_dream`/`model_dream`, `[usage.daily_limits]`, and move `reasoning_effort` under `[api_token.ggchan.extra_body]` if dreams should use it.
+1. **Owner:** migrate `config/config.toml`; the bot does not start until the chat provider has a `model`. Add `model` to each provider in use (above its `.extra_body` header), rename `[discord_bot] directory` to `cog_directory`, and delete `model_main`, `model_dream`, `model_jev`, `model_debug`, `model_embed` and `reply_format`. Also set `[usage.daily_limits]`.
 2. **Owner:** back up the real DB, start the bot (the migration runs), then run `backfill_memory_pages.py` first as a dry run and then for real. About 1,271 turns, roughly 32 requests at 40 per batch.
 3. **Owner:** judge persona voice with reasoning off. If it's worse, measure reasoning on or a low effort setting; budget is left on the $0.1 OpenRouter test key.
-4. **Owner:** review, merge and push `feat/finish-wip`. `README.md`, `KNOWLEDGE_TRANSFER.md` and `config/config_example.toml` may be uncommitted.
+4. **Owner:** review and commit the routing change. `headless_runner.py` and `.vscode/settings.json` have separate, unrelated uncommitted edits.
 5. **Agent:** if the owner wants it, the moderation track: HOLD timeout, a token for the web UI, and making `TIME_WINDOW` configurable.
 6. **Agent:** if lexical misses persist, an evaluation harness ("probe": memory on vs off) and an embedding ranker as a third RRF list.
 
 ## 7. Gotchas
-- **Never open, copy or test against the real persona DB**, including the Windows copy of the project. It holds private conversations. Use `seed_test_persona.py` data. The WSL repo's `llm_character_cards.db` is seeded test data.
+- `seed_test_persona.py` is the only source of database for testing.
 - **Paid API calls need the owner's OK.** Test with the free hydrogen model (200 requests a day). The OpenRouter test key has a hard $0.1 limit, with about $0.0103 used.
 - On Python 3.14, typesafe-sdk zstd-compresses request bodies and the local Jev server answers 415. `JevAPI` therefore sends `compression=False` unless the provider config sets it.
 - Jev and typesafe urls are base urls; the SDK appends `/v1/systemone` itself.
-- `[llm_model.extra_body]` only applies to the main provider when it has no `[api_token.<name>.extra_body]`.
+- In `config.toml`, `model` must come before any `[api_token.<name>.extra_body]` header. After it, TOML reads it as `extra_body.model`.
 - An empty provider `url` used to make the OpenAI SDK send that key to api.openai.com. It now raises; keep that check.
 - Depth 0 must stay out of stored history, and the system prompt must stay byte-identical between turns. `memory_unittest.py::test_prefix_is_stable_across_turns_and_speakers` guards this.
 - `memory_unittest.py` sets `config_loader.config_toml` before importing modules that read config at import time. Keep that order.

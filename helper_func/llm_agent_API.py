@@ -38,17 +38,9 @@ def session_window() -> tuple[int, int]:
     return int(cfg("llm_model", "detail_memory_range", 14)), max(0, int(cfg("memory", "window_chunk", 7)))
 
 
-def shadowed_extra_body_warning(main_provider: str) -> str | None:
-    """Warn when [api_token.<main>.extra_body] replaces [llm_model.extra_body] (see LLMAPI.extra_body_for).
-
-    The two are not merged, so the shared section is dropped without a word, e.g. its reasoning_effort.
-    """
-    shared = cfg("llm_model", "extra_body")
-    per_provider = config_toml.get("api_token", {}).get(main_provider, {}).get("extra_body")
-    if not shared or per_provider is None:
-        return None
-    return (f"[llm_model.extra_body] keys {sorted(shared)} are ignored: [api_token.{main_provider}.extra_body] "
-            f"replaces it (they are not merged). Move them into [api_token.{main_provider}.extra_body].")
+def provider_model(name: str) -> str:
+    """[api_token.<name>] model. Providers name the same model differently, so the id lives with the provider."""
+    return str(config_toml.get("api_token", {}).get(name, {}).get("model") or "")
 
 
 class _ProviderPool:
@@ -132,7 +124,12 @@ def _accumulate_usage(total: dict[str, float], usage: Any) -> None:
 
 class LLMAPI:
     def __init__(self, _debug_mode: bool = False) -> None:
-        self.main_model: str = config_toml["llm_model"].get("model_main", "NOT_FOUND")
+        main = _ProviderPool(provider_llm)  # first, so a missing section / keys / url is what gets reported
+        self.main_model: str = provider_model(provider_llm)  # /selectmodel changes it until the next restart
+        if not self.main_model:
+            msg = (f"[api_token.{provider_llm}] has no model "
+                   f"(put it above any [api_token.{provider_llm}.extra_body] header)")
+            raise RuntimeError(msg)
         self.available_models: list[str] = []  # Cache for available models
         self.max_tokens = config_toml["llm_model"].get("max_tokens", 5120)
         self.round_robin_quota = round_robin_quota
@@ -141,13 +138,10 @@ class LLMAPI:
         # called once per completion request: (model, kind, usage_numbers, error). Set by ChatContextManager.
         self.usage_hook: UsageHook | None = None
         self.main_provider = provider_llm
-        self._pools: dict[str, _ProviderPool] = {provider_llm: _ProviderPool(provider_llm)}
+        self._pools: dict[str, _ProviderPool] = {provider_llm: main}
         # no maxlen: trimmed in chunks by _append_session (see session_window)
         self.persona_session_memory: defaultdict[int, deque[ChatInteraction]] = defaultdict(deque)
-        main = self._pools[provider_llm]
         print(f"Loaded LLM API with model = {self.main_model}, created {len(main.clients)} clients @ {main.url}.")
-        if warning := shadowed_extra_body_warning(provider_llm):
-            print(f"[config] warning: {warning}")
 
     def pool(self, provider: str | None = None) -> _ProviderPool:
         """Client pool for a provider (created on first use); None = the main chat provider."""
@@ -165,12 +159,26 @@ class LLMAPI:
         self.pool().clients = clients
 
     def extra_body_for(self, provider: str | None = None) -> dict:
-        """Extra request fields: [api_token.<provider>.extra_body], else [llm_model.extra_body] for the main provider."""
+        """Extra request fields: [api_token.<provider>.extra_body]."""
         name = provider or self.main_provider
-        per_provider = config_toml.get("api_token", {}).get(name, {}).get("extra_body")
-        if per_provider is not None:
-            return dict(per_provider)
-        return dict(cfg("llm_model", "extra_body", {}) or {}) if name == self.main_provider else {}
+        return dict(config_toml.get("api_token", {}).get(name, {}).get("extra_body") or {})
+
+    def model_for(self, provider: str | None = None) -> str:
+        """Default model of a request: the chat model on the chat provider, else that provider's own `model`."""
+        if not provider or provider == self.main_provider:
+            return self.main_model
+        return provider_model(provider)
+
+    def routing_status(self) -> str:
+        """The chat model in use, plus what config.toml says if that differs.
+        Posted to Discord, so provider and model names only: never anything else from [api_token]."""
+        status = f"chat: `{self.main_model}` @ `{self.main_provider}`"
+        file_provider = str(cfg("llm_model", "provider_llm", ""))
+        file_model = provider_model(file_provider)
+        if (file_provider, file_model) != (self.main_provider, self.main_model):
+            status += (f"\n⚠️ config.toml has `{file_model or '(no model)'}` @ `{file_provider}`, "
+                       "which applies after a restart")
+        return status
 
     @property
     def extra_body(self) -> dict:
@@ -313,7 +321,7 @@ class LLMAPI:
 
         while True:
             kwargs: dict[str, Any] = {
-                "model": model or self.main_model,
+                "model": model or self.model_for(provider),
                 "messages": message_list,
                 "max_tokens": max_tokens or self.max_tokens,
                 "extra_body": self.extra_body_for(provider),

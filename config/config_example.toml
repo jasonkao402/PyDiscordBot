@@ -2,7 +2,7 @@
 debug_channel_id = -1
 debug_guild_id = -1
 activity = "正在殺蟲...(debugging...)"
-directory = "./cog"
+cog_directory = "./cog"
 preload = [
     "mainbot",
     "latex_render",
@@ -20,11 +20,7 @@ port = 8070
 
 [llm_model]
 provider_llm = "openrouter"                        # which [api_token.<name>] chat uses (any OpenAI-compatible API)
-model_main = "deepseek/deepseek-v4.1-flash-1017"   # model id on that provider
 provider_jev = "jev_local"                         # optional Jev scorer; see [memory] use_jev
-model_jev = "jev-latest"
-model_debug = "deepseek/deepseek-v4.1-flash-1017"  # (unused)
-model_embed = "shaw/dmeta-embedding-zh"            # (unused, reserved for embedding search)
 max_tokens = 5120
 detail_memory_range = 14     # turns kept in session memory (and rehydrated after a restart)
 summary_memory_range = 14    # auto-dream once this many turns are unconsolidated
@@ -42,8 +38,7 @@ dream_idle_minutes = 60       # also dream personas idle this long that have pen
 dream_retry_minutes = 60      # back-off after a failed dream
 dream_batch_turns = 40
 dream_batch_notes = 10
-model_dream = ""              # empty = model_main
-provider_dream = ""           # another [api_token.<name>] for dreaming (needs model_dream), e.g. a per-request-billed
+provider_dream = "openrouter" # another [api_token.<name>] for dreaming (needs model_dream), e.g. a per-request-billed
                               # provider: dreams are few but large
 dream_max_tokens = 16000      # rewriting several pages (+ reasoning) needs more than max_tokens
 page_chars = 1500             # target size of one memory page
@@ -85,51 +80,48 @@ timeout = 3
 # and helper_func/long_term_memory.py (dream, placeholders: {persona} {today} {page_chars}).
 # memory_rules = """..."""
 # dream = """..."""
-reply_format = """
-<回答格式> 使用json格式，每次回覆使用者一定要記錄到下列 key & value，並且嚴格遵守格式。
-"what_to_reply" : 要回答的實際內容(string)
-"delta_affection" : 對使用者的好感度變化，範圍從 -3 到 +3(int)
-</回答格式>
-"""
 
 [stablediffusion]
 promptNeg = "(lowres:1.2), EasyNegative, badhandv4, negative_hand-neg, (worst quality:1.4), (low quality:1.4), (bad anatomy:1.4), bad hands, multiple views, comic, jpeg artifacts, bad feet, text, error, missing fingers, extra digits, fewer digits, cropped, signature, watermark, username, blurry"
 
 [auth]
 admin_list = [
+    -1,
 ]
 channel_list = [
+    -1,
 ]
 ban_list = [
+    -1,
 ]
 
 [api_token]
 discord = "EXAMPLE_DISCORD_TOKEN"
+
 [api_token.deepseek]
+model = "EXAMPLE_MODEL_deepseek-v4.1-flash-1017"
 url = "https://api.deepseek.com"
-keys = [
-    "EXAMPLE_DEEPSEEK_API_KEY",
-]
+keys = ["EXAMPLE_DEEPSEEK_API_KEY"]
+
 [api_token.openrouter]
+model = "EXAMPLE_MODEL_deepseek-v4.1-flash-1017"
 url = "https://openrouter.ai/api/v1"
-keys = [
-    "EXAMPLE_OPENROUTER_API_KEY",
-]
+keys = ["EXAMPLE_OPENROUTER_API_KEY"]
 # Per-provider request fields. Reasoning off makes chat about half as expensive (the strict default memory
 # rules keep tool use reliable); pinning one endpoint keeps the prefix cache hitting; usage returns the cost.
 [api_token.openrouter.extra_body]
 reasoning = { enabled = false }
 usage = { include = true }
 provider = { order = ["wafer/mxfp4"], allow_fallbacks = false }
+
 # Jev (typesafe-sdk) urls are base urls: the SDK appends /v1/systemone itself.
 [api_token.jev]
+model = "EXAMPLE_MODEL_jev-latest"
 url = "https://api.typesafe.ai"
-keys = [
-    "EXAMPLE_JEV_API_KEY",
-]
+keys = ["EXAMPLE_JEV_API_KEY"]
 compression = "zstd"   # request compression; omit / false for servers without zstd support (e.g. local Jev)
+
 [api_token.jev_local]
+model = "EXAMPLE_MODEL_jev-latest"
 url = "http://localhost:8017"
-keys = [
-    "EXAMPLE_JEV_LOCAL_API_KEY",
-]
+keys = ["EXAMPLE_JEV_LOCAL_API_KEY"]

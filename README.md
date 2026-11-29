@@ -49,7 +49,9 @@ Fill in at least these values in `config/config.toml`:
 | Key | What to put there |
 |---|---|
 | `[api_token] discord` | the bot token |
-| `[api_token.openrouter] keys` | your LLM API key (or set up another provider, see below) |
+| `[api_token.openrouter] keys` | your LLM API key (or set up another provider, see [Models and cost](#models-and-cost)) |
+| `[api_token.openrouter] model` | the model id exactly as this provider names it, for example `deepseek/deepseek-v4.1-flash-1017` |
+| `[memory] provider_dream` | keep `"openrouter"` if you use OpenRouter; otherwise set it to `""` so dreaming uses the same provider as chat |
 | `[auth] admin_list` | your Discord user ID; admins get the admin commands |
 | `[auth] channel_list` | IDs of the channels where the bot is allowed to chat |
 | `[discord_bot] debug_guild_id` | your server ID; slash commands show up there instantly instead of after a global sync |
@@ -116,10 +118,10 @@ There are two permission levels:
 | `/usage [day]` | admin | LLM requests, tokens, cache hits and cost per model for today (or the given day) |
 | `/chathistory <persona>` · `/memorypage <persona> [user]` | admin | Inspect a persona's current conversation · a memory page and its version history |
 | `/debugmode` | admin | Dry run: the bot stops calling the LLM and logs prompts instead |
-| `/selectmodel` · `/refreshmodels` | admin | Switch the chat model at runtime · reload the provider's model list |
+| `/selectmodel` · `/refreshmodels` | admin | Switch to another model on the chat provider (until restart) · reload that provider's model list |
 | `/clearcache` · `/testmodal` | admin | Clear the in-memory caches · test the modal UI |
 | `/peek [prompt]` | admin/owner | Let the persona look at your OBS screen (see [Optional extras](#optional-extras)) |
-| `/toml` | owner | Reload `config.toml` without restarting |
+| `/toml` | owner | Reload `config.toml` without restarting (a new chat provider or model still needs a restart) |
 | `/reload` · `/sync [guild]` · `%load` · `%unload` | owner | Reload cogs · sync slash commands · load or unload cogs (`-l` lists them, `-a` means all) |
 | `/clear [n]` · `%close` | owner | Delete the last n messages · shut the bot down |
 
@@ -175,17 +177,18 @@ chat logs ──► notes ──► memory pages ──► what the persona sees
 uv run python backfill_memory_pages.py                # plan and estimate, no LLM calls
 uv run python backfill_memory_pages.py --persona 21   # replay one persona's history, oldest first
 ```
-The backfill can be resumed, stops at `[usage.daily_limits]`, and can run while the bot is running. Back up the database first.
+The backfill can be resumed, stops at `[usage.daily_limits]`, and can run while the bot is running. Back up the database first. It uses the same provider and model as dreaming; for one run, `--provider <name>` switches provider (and takes its model), and `--model <id>` picks another model on the provider.
 
 More background is in [KNOWLEDGE_TRANSFER.md](KNOWLEDGE_TRANSFER.md).
 
 ---
 
 ## Models and cost
-- **Any OpenAI-compatible endpoint works.** Add an `[api_token.<name>]` section with `url` and `keys` (several keys rotate round-robin). Then point `[llm_model] provider_llm` and `model_main` at it.
+- **Any OpenAI-compatible endpoint works.** Add an `[api_token.<name>]` section with `url`, `keys` (several keys rotate round-robin) and `model`. Then point `[llm_model] provider_llm` at it.
+- **The model follows the provider.** Providers often name the same model differently, so each section holds its own `model`. Switching the chat provider means changing only `provider_llm`, then restarting. Write `model` above any `[api_token.<name>.extra_body]` header, or TOML makes it part of `extra_body`.
 - **Tool calling** is what lets the persona search and take notes. If your model or endpoint doesn't support it, set `[memory] agent_tools = false`: the bot then searches on the persona's behalf and adds the results to the prompt.
 - **Per-provider request options** go in `[api_token.<name>.extra_body]`, for example OpenRouter's `reasoning = { enabled = false }` or `provider = { order = [...] }`.
-- **Dreaming can use a different provider**: set `[memory] provider_dream` and `model_dream`. Dreams are rare but large, so a provider that bills per request, or a free daily quota, fits them well.
+- **Dreaming can use a different provider**: set `[memory] provider_dream`, and dreaming uses that section's `model`. With `""`, it uses the same provider and model as chat. For a different dream model on the same service, add a second section (such as `[api_token.openrouter_dream]`) with the same `url` and `keys`. Dreams are rare but large, so a provider that bills per request, or a free daily quota, fits them well.
 - **Watch spending** with `/usage`. Set `[usage.daily_limits]` to get warnings in the debug channel at 90% and 100% of a model's daily limit.
 
 Measured on test data: `deepseek/deepseek-v4.1-flash-1017` on OpenRouter, with reasoning disabled and the default prompt layout, cost about **$0.00007 per chat turn**, with roughly 70% of the prompt served from the provider's cache. With reasoning on, it cost about 2–3× as much.
@@ -198,7 +201,7 @@ Measured on test data: `deepseek/deepseek-v4.1-flash-1017` on OpenRouter, with r
 http://localhost:8070 shows every reply while it waits in the queue. Admins can send it immediately, hold it, edit it, or reject it; rejected replies are never posted or remembered. The page has **no login**, so keep `[webui] host = "localhost"`. It only answers requests addressed to `localhost` / `127.0.0.1` and refuses requests from other websites. To change the 6-second wait, edit `TIME_WINDOW` in `cog_dev/moderation.py`.
 
 ### Jev scorer
-An optional local classifier (it uses the `typesafe-sdk` package) that scores each turn for intent, topic and how memorable it is. Its scores are only hints for dreaming. Configure it with `[llm_model] provider_jev` and the matching `[api_token.jev_local]` section, whose `url` is the server's base URL. If you don't run Jev, set `[memory] use_jev = false`.
+An optional local classifier (it uses the `typesafe-sdk` package) that scores each turn for intent, topic and how memorable it is. Its scores are only hints for dreaming. Configure it with `[llm_model] provider_jev` and the matching `[api_token.jev_local]` section: `url` is the server's base URL and `model` is the Jev model id (such as `jev-latest`). If you don't run Jev, set `[memory] use_jev = false`.
 
 ### OBS screen peek (`/peek`)
 ```sh
@@ -235,7 +238,9 @@ Besides chatting, you can type these commands:
 | `PrivilegedIntentsRequired` | Turn on the three intents in the Developer Portal (Quick start, step 3). |
 | `ExtensionNotFound` | Names in `[discord_bot] preload` must match the file names in `cog/` exactly (case-sensitive on Linux). |
 | `[api_token.x] has no url` / `Unknown LLM provider` | Every provider section needs `url` and `keys`. |
-| `404 Model not found` | The model id has to match the provider's list exactly. `/refreshmodels` shows it. |
+| `[api_token.x] has no model` / `is missing or has no model` | Add `model` to that section, above any `.extra_body` header. The old `model_main`, `model_dream` and `model_jev` keys are no longer read. |
+| A custom cog folder is ignored after an upgrade | `[discord_bot] directory` is now `cog_directory` (the default is still `./cog`). |
+| `404 Model not found` | The section's `model` has to match the provider's list exactly. `/refreshmodels` shows the chat provider's list. |
 | `[Jev] disabled` / `Jev analyze_turn skipped` | Harmless if you don't use Jev; set `use_jev = false`. A `415` error from a local Jev server means request compression: leave `compression` unset for local servers. |
 | Replies feel slow | That's the 6-second moderation wait (see [Moderation](#moderation-web-page)). |
 | A persona "forgot" something | Check `/mymemory` or `/memorypage`, run `/memo`, and look at the dream report in the debug channel. |

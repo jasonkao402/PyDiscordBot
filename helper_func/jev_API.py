@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-provider_jev = config_toml["llm_model"].get("provider_jev", "local_jev")  # Default to "local_jev" if not specified
+provider_jev = config_toml["llm_model"].get("provider_jev", "jev_local")  # Default to "jev_local" if not specified
 
 
 class JevAPI:
@@ -33,7 +33,10 @@ class JevAPI:
     }
 
     def __init__(self) -> None:
-        self.jev_model = config_toml["llm_model"].get("model_jev", "")
+        self.jev_model = config_toml["api_token"][provider_jev].get("model", "")
+        if not self.jev_model:  # fail here, so Jev is reported as disabled instead of failing on every turn
+            msg = f"[api_token.{provider_jev}] has no model"
+            raise RuntimeError(msg)
         self.jev_url = config_toml["api_token"][provider_jev].get("url", "")
         self.jev_key = (config_toml["api_token"][provider_jev].get("keys") or [""])[0]
         # typesafe-sdk zstd-compresses request bodies whenever zstd is importable (stdlib since Python 3.14);

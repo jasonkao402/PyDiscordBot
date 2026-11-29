@@ -5,6 +5,7 @@ Runs offline: an in-memory DB, a fake OpenAI client, and an in-memory config.
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import sqlite3
@@ -23,6 +24,7 @@ from cog_dev import moderation  # noqa: E402
 from cog_dev.moderation import ActionState, PendingMessageManager  # noqa: E402
 from helper_func import long_term_memory as ltm  # noqa: E402
 from helper_func.chat_context_manager import ChatContextManager  # noqa: E402
+from helper_func.jev_API import JevAPI  # noqa: E402
 from helper_func.llm_agent_API import LLMAPI, _attach_image, usage_numbers  # noqa: E402
 from helper_func.utilFunc import UserDict  # noqa: E402
 from persona_db.DatabaseModels import (  # noqa: E402
@@ -522,7 +524,7 @@ class TestUsageCounter(unittest.IsolatedAsyncioTestCase):
 class TestPromptLayoutAndRouting(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         _install_moderation()
-        self._saved = {k: dict(v) for k, v in config_loader.config_toml.items() if isinstance(v, dict)}
+        self._saved = {k: copy.deepcopy(v) for k, v in config_loader.config_toml.items() if isinstance(v, dict)}
         config_loader.config_toml["prompt_preset"] = {"main": "【主提示】", "before_char": "【世界觀】", "after_char": "【回答規則】"}
         self.state = ChatContextManager(db_path=":memory:")
         db = self.state.db
@@ -573,27 +575,105 @@ class TestPromptLayoutAndRouting(unittest.IsolatedAsyncioTestCase):
         api._append_session(1, ChatInteraction(99, 5, 1, user_prompt="p", main_content="r"))
         self.assertEqual(len(api.inspect_memory(1)), 3)
 
+    @staticmethod
+    def _add_provider(name: str = "other", **fields: object) -> None:
+        config_loader.config_toml["api_token"][name] = {"url": "http://127.0.0.1:9", "keys": ["sk-o"], **fields}
+
     async def test_dream_routes_to_its_own_provider(self):
-        config_loader.config_toml["api_token"]["other"] = {"url": "http://127.0.0.1:9", "keys": ["sk-o"],
-                                                          "extra_body": {"thinking": "on"}}
-        config_loader.config_toml["memory"].update(provider_dream="other", model_dream="dream-model")
-        try:
-            chat_fake = FakeClient([_resp(content="好")])
-            self.state.llm_api.llm_apis = [chat_fake]
-            await self.state.chat(self.persona, self.ming, "嗨")
-            dream_fake = FakeClient([_resp(content='{"pages": [], "notes": []}')])
-            self.state.llm_api.pool("other").clients = [dream_fake]
-            result = await self.state.dream(self.persona)
-            self.assertTrue(result.ok, result.message)
-            self.assertEqual(len(chat_fake.completions.calls), 1)
-            self.assertEqual(dream_fake.completions.calls[0]["model"], "dream-model")
-            self.assertEqual(dream_fake.completions.calls[0]["extra_body"], {"thinking": "on"})
-            rows = {(r.model, r.kind) for r in self.state.db.list_llm_usage(self.state.usage_day())}
-            self.assertIn(("dream-model", "dream"), rows)
-        finally:
-            config_loader.config_toml["api_token"].pop("other", None)
-            for key in ("provider_dream", "model_dream"):
-                config_loader.config_toml["memory"].pop(key, None)
+        self._add_provider(model="other-model", extra_body={"thinking": "on"})
+        config_loader.config_toml["memory"]["provider_dream"] = "other"  # the model comes with the provider
+        chat_fake = FakeClient([_resp(content="好")])
+        self.state.llm_api.llm_apis = [chat_fake]
+        await self.state.chat(self.persona, self.ming, "嗨")
+        dream_fake = FakeClient([_resp(content='{"pages": [], "notes": []}')])
+        self.state.llm_api.pool("other").clients = [dream_fake]
+        result = await self.state.dream(self.persona)
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(len(chat_fake.completions.calls), 1)
+        self.assertEqual(dream_fake.completions.calls[0]["model"], "other-model")
+        self.assertEqual(dream_fake.completions.calls[0]["extra_body"], {"thinking": "on"})
+        rows = {(r.model, r.kind) for r in self.state.db.list_llm_usage(self.state.usage_day())}
+        self.assertIn(("other-model", "dream"), rows)
+
+    async def test_request_to_another_provider_defaults_to_its_model(self):
+        self._add_provider(model="other-model")
+        fake = FakeClient([_resp(content="好")])
+        self.state.llm_api.pool("other").clients = [fake]
+        await self.state.llm_api.complete("system", "prompt", provider="other")
+        self.assertEqual(fake.completions.calls[0]["model"], "other-model")
+
+    def test_dream_route_follows_the_provider(self):
+        memory = config_loader.config_toml["memory"]
+        self._add_provider(model="other-model")
+        self.state.llm_api.main_model = "picked-model"  # /selectmodel
+        self.assertEqual(self.state.dream_route(), ("fake", "picked-model"))  # no provider_dream: same as chat
+        self.assertEqual(self.state.dream_route(model="m2"), ("fake", "m2"))
+        memory["provider_dream"] = "fake"  # named explicitly, even if it is the chat provider: the config's model
+        self.assertEqual(self.state.dream_route(), ("fake", "fake-model"))
+        memory["provider_dream"] = "other"
+        self.assertEqual(self.state.dream_route(), ("other", "other-model"))
+        self.assertEqual(self.state.dream_route(model="m2"), ("other", "m2"))  # --model keeps the provider
+        self.assertEqual(self.state.dream_route(provider="fake"), ("fake", "fake-model"))  # --provider
+        memory["model_dream"] = "stale-model"  # leftover key from the old format
+        self.assertEqual(self.state.dream_route(), ("other", "other-model"))
+
+    async def test_dream_provider_without_model_fails_instead_of_using_chat(self):
+        chat_fake = FakeClient([_resp(content="好")])
+        self.state.llm_api.llm_apis = [chat_fake]
+        await self.state.chat(self.persona, self.ming, "嗨")
+        self._add_provider()
+        for name in ("other", "typo"):
+            config_loader.config_toml["memory"]["provider_dream"] = name
+            result = await self.state._consolidate(
+                self.persona, self.state.db.list_unconsolidated_interactions(self.persona.uid), [], kind="dream")
+            self.assertFalse(result.ok)
+            self.assertIn(f"[api_token.{name}] is missing or has no model", result.message)
+        self.assertFalse((await self.state.dream(self.persona)).ok)
+        self.assertEqual(len(chat_fake.completions.calls), 1)  # only the chat turn: no fallback
+        self.assertEqual(self.state.db.count_unconsolidated_interactions(self.persona.uid), 1)
+
+    async def test_backfill_uses_the_given_route(self):
+        self._add_provider(model="other-model")
+        self.state.db.save_chat_interaction(ChatInteraction(300, 5, self.persona.uid, user_prompt="舊", main_content="嗯"))
+        fake = FakeClient([_resp(content='{"pages": [], "notes": []}')])
+        self.state.llm_api.pool("other").clients = [fake]
+        result = await self.state.backfill_batch(
+            self.persona, self.state.db.list_unconsolidated_interactions(self.persona.uid), ("other", "m2"))
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(fake.completions.calls[0]["model"], "m2")
+
+    def test_chat_provider_without_model_is_rejected(self):
+        del config_loader.config_toml["api_token"]["fake"]["model"]
+        config_loader.config_toml["llm_model"]["model_main"] = "old-format-model"  # no fallback to old keys
+        with self.assertRaisesRegex(RuntimeError, r"\[api_token\.fake\] has no model"):
+            LLMAPI()
+
+    def test_extra_body_comes_only_from_the_provider_section(self):
+        config_loader.config_toml["llm_model"]["extra_body"] = {"reasoning_effort": "medium"}  # old shared section
+        self.assertEqual(self.state.llm_api.extra_body_for(), {})
+        config_loader.config_toml["api_token"]["fake"]["extra_body"] = {"usage": {"include": True}}
+        self.assertEqual(self.state.llm_api.extra_body_for(), {"usage": {"include": True}})
+
+    async def test_jev_model_comes_from_its_provider(self):
+        self._add_provider("nojev")  # fake_config's provider_jev
+        with self.assertRaisesRegex(RuntimeError, r"\[api_token\.nojev\] has no model"):
+            JevAPI()
+        config_loader.config_toml["api_token"]["nojev"]["model"] = "jev-test"
+        jev = JevAPI()
+        self.assertEqual(jev.jev_model, "jev-test")
+        await jev.cleanup()
+
+    def test_routing_status_reports_pending_changes_without_secrets(self):
+        api = self.state.llm_api
+        self.assertEqual(api.routing_status(), "chat: `fake-model` @ `fake`")
+        self._add_provider(model="other-model")
+        config_loader.config_toml["llm_model"]["provider_llm"] = "other"
+        status = api.routing_status()
+        self.assertIn("`fake-model` @ `fake`", status)  # still in use until a restart
+        self.assertIn("`other-model` @ `other`", status)
+        self.assertIn("restart", status)
+        for secret in ("sk-test", "sk-o", "127.0.0.1"):
+            self.assertNotIn(secret, status)
 
     def test_provider_without_url_is_rejected(self):
         from helper_func.llm_agent_API import _ProviderPool  # noqa: PLC0415
@@ -604,22 +684,6 @@ class TestPromptLayoutAndRouting(unittest.IsolatedAsyncioTestCase):
                 _ProviderPool("nourl")
         finally:
             config_loader.config_toml["api_token"].pop("nourl")
-
-    def test_shadowed_extra_body_warning(self):
-        from helper_func.llm_agent_API import shadowed_extra_body_warning  # noqa: PLC0415
-
-        llm, fake = config_loader.config_toml["llm_model"], config_loader.config_toml["api_token"]["fake"]
-        try:
-            self.assertIsNone(shadowed_extra_body_warning("fake"))  # neither section set
-            llm["extra_body"] = {"reasoning_effort": "medium"}
-            self.assertIsNone(shadowed_extra_body_warning("fake"))  # shared section is the one used
-            fake["extra_body"] = {"usage": {"include": True}}
-            self.assertIn("reasoning_effort", shadowed_extra_body_warning("fake") or "")
-            # what the warning is about: the per-provider section replaces the shared one
-            self.assertEqual(self.state.llm_api.extra_body_for("fake"), {"usage": {"include": True}})
-        finally:
-            llm.pop("extra_body", None)
-            fake.pop("extra_body", None)
 
     def test_volatile_placeholder_detection(self):
         from helper_func.prompt_preset import volatile_placeholders  # noqa: PLC0415

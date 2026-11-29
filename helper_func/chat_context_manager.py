@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from config_loader import cfg
 from helper_func.jev_API import JevAPI
-from helper_func.llm_agent_API import LLMAPI
+from helper_func.llm_agent_API import LLMAPI, provider_model
 from helper_func.long_term_memory import (
     DEFAULT_DREAM_SYSTEM,
     MemoryRetriever,
@@ -517,18 +517,37 @@ class ChatContextManager:
             return DreamResult(ok=True, message="沒有需要整理的內容。")
         return await self._consolidate(persona, turns, notes, kind="dream")
 
-    async def backfill_batch(self, persona: Persona, turns: list[ChatInteraction]) -> DreamResult:
+    def dream_route(self, provider: str | None = None, model: str | None = None) -> tuple[str, str]:
+        """(provider, model) for dreaming. The arguments override the config (backfill's --provider / --model).
+
+        The model follows the provider ([api_token.<provider>] model); `model` picks another one on that provider.
+        Without [memory] provider_dream, dreaming uses whatever chat uses, /selectmodel included.
+        The model is "" if the provider has none. Callers must fail then, not fall back: the chat provider
+        may bill differently.
+        """
+        provider = provider or mem_cfg("provider_dream", "")
+        if not provider:
+            return self.llm_api.main_provider, model or self.llm_api.main_model
+        return provider, model or provider_model(provider)
+
+    async def backfill_batch(
+        self, persona: Persona, turns: list[ChatInteraction], route: tuple[str, str] | None = None
+    ) -> DreamResult:
         """Consolidate one batch of never-dreamed history into pages (backfill_memory_pages.py).
         Shares the persona's dream lock; page writes are additionally version-checked across processes."""
         lock = self._dream_locks.setdefault(persona.uid, asyncio.Lock())
         async with lock:
-            return await self._consolidate(persona, turns, [], kind="backfill")
+            return await self._consolidate(persona, turns, [], kind="backfill", route=route)
 
     async def _consolidate(
-        self, persona: Persona, turns: list[ChatInteraction], notes: list, *, kind: str
+        self, persona: Persona, turns: list[ChatInteraction], notes: list, *, kind: str,
+        route: tuple[str, str] | None = None,
     ) -> DreamResult:
         """One dreaming pass over `turns` + `notes`: rewrite pages, rule on notes, mark turns consolidated."""
         pid = persona.uid
+        provider, model = route or self.dream_route()
+        if not model:
+            return DreamResult(ok=False, message=f"整理失敗（未寫入任何資料）：[api_token.{provider}] is missing or has no model")
 
         # Which pages may be rewritten: every page we show the model in full, so it never overwrites unseen text.
         user_uids = list(dict.fromkeys([*(t.user_uid for t in turns), *(n.user_uid for n in notes if n.user_uid)]))
@@ -563,15 +582,10 @@ class ChatContextManager:
             jev_hint_memorable=float(mem_cfg("jev_hint_memorable", 0.55)) if use_hints else None,
             jev_hint_impact=float(mem_cfg("jev_hint_impact", 1.70)) if use_hints else None,
         )
-        dream_model = mem_cfg("model_dream", "") or None
-        dream_provider = mem_cfg("provider_dream", "") or None
-        if dream_provider and not dream_model:
-            print(f"[dream] provider_dream={dream_provider!r} needs model_dream; using the main provider instead")
-            dream_provider = None
         response = await self.llm_api.complete(
             system, prompt,
-            model=dream_model,
-            provider=dream_provider,
+            model=model,
+            provider=provider,
             max_tokens=int(mem_cfg("dream_max_tokens", 16000)),  # page rewrites + reasoning need headroom
             kind=kind,
         )

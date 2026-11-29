@@ -1,4 +1,8 @@
 {
     "python.analysis.autoImportCompletions": true,
-    "python-envs.defaultEnvManager": "ms-python.python:venv"
+    "python-envs.defaultEnvManager": "ms-python.python:venv",
+    "workbench.localHistory.exclude": {
+        "**/config/config.toml": true,
+        "**/secrets.toml": true
+    }
 }

@@ -11,8 +11,9 @@ oldest first, batch by batch, so every persona gets pages built from what was ac
 * Resumable: each batch marks its turns (consolidated_at), so a rerun continues where it stopped.
 * Quota-aware: stops before exceeding [usage.daily_limits] for the dream model.
 * Safe next to a running bot: page writes are version-checked; a conflicting batch is retried once.
-* Uses [memory] provider_dream / model_dream (or --provider / --model). Pending notes are left to
-  normal dreaming. Back up the database first.
+* Uses the dream provider ([memory] provider_dream, else the chat provider) and its [api_token.<name>] model.
+  --provider picks another provider (its model comes with it); --model picks another model on the provider.
+* Pending notes are left to normal dreaming. Back up the database first.
 """
 from __future__ import annotations
 
@@ -21,7 +22,7 @@ import asyncio
 import sys
 import time
 
-from config_loader import cfg, config_toml
+from config_loader import cfg
 from helper_func.chat_context_manager import ChatContextManager
 from persona_db.PersonaDatabase import DB_DEFAULT_PATH
 
@@ -68,13 +69,11 @@ def _quota_left(state: ChatContextManager, model: str) -> int | None:
 
 
 async def _run(args: argparse.Namespace) -> int:
-    if args.provider or args.model:
-        if not (args.provider and args.model):
-            sys.exit("--provider and --model go together")
-        config_toml.setdefault("memory", {}).update(provider_dream=args.provider, model_dream=args.model)
     state = ChatContextManager(db_path=args.db)
-    model = cfg("memory", "model_dream", "") or state.llm_api.main_model
-    provider = cfg("memory", "provider_dream", "") or state.llm_api.main_provider
+    provider, model = state.dream_route(args.provider, args.model)
+    if not model:
+        await state.cleanup()
+        sys.exit(f"[api_token.{provider}] is missing or has no model (add one there or pass --model)")
 
     if not (args.persona or args.all):
         args.dry_run = True  # no scope given: only show the plan
@@ -110,10 +109,10 @@ async def _run(args: argparse.Namespace) -> int:
             if not turns:
                 break
             started = time.time()
-            result = await state.backfill_batch(persona, turns)
+            result = await state.backfill_batch(persona, turns, (provider, model))
             if result.conflict:  # the bot dreamed this persona meanwhile: reread pages and retry once
                 turns = state.db.list_legacy_interactions(persona.uid, limit=args.batch)
-                result = await state.backfill_batch(persona, turns)
+                result = await state.backfill_batch(persona, turns, (provider, model))
             usage = result.token_usage
             span = f"{turns[0].created_at[:10]} → {turns[-1].created_at[:10]}"
             print(f"[#{persona.uid} {persona.persona_name}] batch {n}/{row['batches']} · {len(turns)} turns ({span}) · "
@@ -138,8 +137,8 @@ def main() -> None:
     parser.add_argument("--db", default=cfg("database", "path", DB_DEFAULT_PATH))
     parser.add_argument("--batch", type=int, default=int(cfg("memory", "dream_batch_turns", 40)), help="turns per request")
     parser.add_argument("--max-batches", type=int, default=0, help="stop after this many requests (0 = no limit)")
-    parser.add_argument("--provider", help="override [memory] provider_dream")
-    parser.add_argument("--model", help="override [memory] model_dream")
+    parser.add_argument("--provider", help="use another [api_token.<name>] (and its model) for this run")
+    parser.add_argument("--model", help="use another model on the dream provider for this run")
     parser.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     sys.exit(asyncio.run(_run(parser.parse_args())))
 

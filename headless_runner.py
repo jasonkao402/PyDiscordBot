@@ -13,8 +13,11 @@ Env: HEADLESS_PERSONA_ID, HEADLESS_USER_ID, HEADLESS_DB (defaults: 1, first admi
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
+import sys
+import threading
 
 from cog_dev import moderation
 from cog_dev.moderation import PendingMessageManager
@@ -29,6 +32,52 @@ logging.basicConfig(level=logging.INFO)
 
 debug_persona_id = int(os.environ.get("HEADLESS_PERSONA_ID", "1"))
 debug_user_id = int(os.environ.get("HEADLESS_USER_ID", "0")) or cfg("auth", "admin_list", [0])[0]
+
+
+class StdinLines:
+    """Terminal lines for the chat loop, without ever holding up Ctrl+C.
+
+    Not `asyncio.to_thread(input)`: that thread belongs to the loop's default executor, which asyncio.run() and the
+    interpreter's exit both wait for, so the process hung until Enter. Not input() in a daemon thread either: it
+    reads through C stdio and holds the stdin FILE lock while waiting, and glibc's exit() takes every FILE lock, so
+    exit deadlocks. os.read holds no lock, and a daemon thread blocked in it is simply dropped at exit.
+    """
+
+    def __init__(self) -> None:
+        self.loop = asyncio.get_running_loop()
+        self.lines: asyncio.Queue[str | None] = asyncio.Queue()  # None = end of input
+        self.encoding = sys.stdin.encoding or "utf-8"
+        if os.name != "nt":  # Windows keeps plain input(): see readline()
+            threading.Thread(target=self._read_forever, name="stdin-reader", daemon=True).start()
+
+    def _read_forever(self) -> None:
+        pending = b""
+        while True:
+            try:
+                chunk = os.read(sys.stdin.fileno(), 4096)
+            except OSError:
+                chunk = b""
+            if not chunk:  # Ctrl+D at the start of a line, or stdin closed
+                self._put(None)
+                return
+            pending += chunk
+            while b"\n" in pending:
+                line, pending = pending.split(b"\n", 1)
+                self._put(line.decode(self.encoding, errors="replace").rstrip("\r"))
+
+    def _put(self, item: str | None) -> None:
+        with contextlib.suppress(RuntimeError):  # the loop is already closed: we are exiting anyway
+            self.loop.call_soon_threadsafe(self.lines.put_nowait, item)
+
+    async def readline(self, prompt: str) -> str:
+        """The next line, without its newline. Raises EOFError on Ctrl+D."""
+        if os.name == "nt":  # os.read on a Windows console returns code-page bytes; the glibc lock issue is Linux-only
+            return await asyncio.to_thread(input, prompt)
+        print(prompt, end="", flush=True)
+        line = await self.lines.get()
+        if line is None:
+            raise EOFError
+        return line
 
 
 async def fake_cog_chatbot(state: ChatContextManager):
@@ -50,9 +99,15 @@ async def fake_cog_chatbot(state: ChatContextManager):
     print(f"Using user: {user_dict.effective_name}\nFull info:\n{user_dict}")
     print(f"Rehydrated {state.ensure_session(_persona.uid)} turns of session memory.")
 
+    stdin = StdinLines()
     while True:
         # example message: 哈基亞，你今天的日程計劃如何?
-        user_prompt = (await asyncio.to_thread(input, f"{user_dict.effective_name}: ")).strip()
+        try:
+            user_prompt = (await stdin.readline(f"{user_dict.effective_name}: ")).strip()
+            # user_prompt = input(f"{user_dict.effective_name}: ").strip()
+        except EOFError:  # Ctrl+D
+            print()
+            break
         command, _, arg = user_prompt.partition(" ")
         command = command.lower()
         if command in {"exit", "quit"}:
@@ -95,8 +150,6 @@ async def fake_cog_chatbot(state: ChatContextManager):
                 print("Auto-dream threshold reached, dreaming...")
                 print((await state.dream(_persona)).summary())
 
-    await state.cleanup()
-
 
 async def main():
     pending_manager = PendingMessageManager()
@@ -111,15 +164,25 @@ async def main():
     api_task = asyncio.create_task(server.serve())
 
     try:
-        # Wait until the user quits the chatbot
-        await bot_task
+        done, _ = await asyncio.wait(
+            {bot_task, api_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        # Re-raise if either task failed with an unexpected exception
+        for task in done:
+            task.result()
     except asyncio.CancelledError:
         pass
     finally:
-        # Gracefully shut down the web server
+        if not bot_task.done():
+            bot_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await bot_task
+
         print("\nShutting down web server...")
         server.should_exit = True
         await api_task
+        await state.cleanup()
 
 
 if __name__ == "__main__":
