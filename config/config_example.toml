@@ -19,25 +19,22 @@ host = "localhost"
 port = 8070
 
 [llm_model]
-provider_llm = "deepseek"
-provider_jev = "jev_local"
-model_main = "deepseek/deepseek-v4.1-flash-1017"
-model_debug = "deepseek/deepseek-v4.1-flash-1017"
+provider_llm = "openrouter"                        # which [api_token.<name>] chat uses (any OpenAI-compatible API)
+model_main = "deepseek/deepseek-v4.1-flash-1017"   # model id on that provider
+provider_jev = "jev_local"                         # optional Jev scorer; see [memory] use_jev
 model_jev = "jev-latest"
-model_embed = "shaw/dmeta-embedding-zh"
+model_debug = "deepseek/deepseek-v4.1-flash-1017"  # (unused)
+model_embed = "shaw/dmeta-embedding-zh"            # (unused, reserved for embedding search)
 max_tokens = 5120
 detail_memory_range = 14     # turns kept in session memory (and rehydrated after a restart)
 summary_memory_range = 14    # auto-dream once this many turns are unconsolidated
 retrieval_memory_range = 3   # results returned by search_memory
 round_robin_quota = 50 # Number of requests before switching to the next API key
 
-# Extra fields sent with every chat completion request (provider specific).
-[llm_model.extra_body]
-reasoning_effort = "medium"
-# OpenRouter only: provider routing preferences
-# [llm_model.extra_body.provider]
-# order = ["coreweave/fp8", "deepinfra/fp8"]
-# sort = "throughput"
+# Extra request fields for provider_llm, used only when [api_token.<provider_llm>.extra_body] is absent.
+# Prefer per-provider extra_body (see [api_token.openrouter.extra_body] below).
+# [llm_model.extra_body]
+# reasoning_effort = "medium"
 
 # Long-term memory hierarchy: transcripts -> notes -> pages -> injected context, consolidated by "dreaming".
 [memory]
@@ -71,7 +68,7 @@ jev_timeout = 10
 tz_offset_hours = 8
 # Optional per-model daily request limits: warns in the debug channel at 90% and 100%.
 [usage.daily_limits]
-"抗截断-pg-gemini-4-hydrogen" = 200
+# "some-free-tier-model" = 200
 
 # SillyTavern-style layout, most stable first (system prompt = main → before_char → persona card → after_char →
 # memory index). Keep per-request values out of these so provider prefix caches hit; they belong in depth0,
@@ -123,21 +120,21 @@ url = "https://openrouter.ai/api/v1"
 keys = [
     "EXAMPLE_OPENROUTER_API_KEY",
 ]
-# Per-provider request fields (override [llm_model.extra_body], which only applies to provider_llm).
-# Example: pin one OpenRouter endpoint so the prefix cache keeps hitting, skip reasoning tokens for chat
-# (cheaper; the strict default memory rules keep tool use reliable), and return cost in usage.
-# [api_token.openrouter.extra_body]
+# Per-provider request fields. Reasoning off makes chat about half as expensive (the strict default memory
+# rules keep tool use reliable); pinning one endpoint keeps the prefix cache hitting; usage returns the cost.
+[api_token.openrouter.extra_body]
+reasoning = { enabled = false }
+usage = { include = true }
 # provider = { order = ["wafer/mxfp4"], allow_fallbacks = false }
-# reasoning = { enabled = false }
-# usage = { include = true }
+# Jev (typesafe-sdk) urls are base urls: the SDK appends /v1/systemone itself.
 [api_token.jev]
-url = "https://api.typesafe.ai/v1/systemone"
+url = "https://api.typesafe.ai"
 keys = [
     "EXAMPLE_JEV_API_KEY",
 ]
 compression = "zstd"   # request compression; omit / false for servers without zstd support (e.g. local Jev)
 [api_token.jev_local]
-url = "http://localhost/v1/systemone"
+url = "http://localhost:8017"
 keys = [
     "EXAMPLE_JEV_LOCAL_API_KEY",
 ]

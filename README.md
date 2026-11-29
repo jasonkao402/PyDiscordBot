@@ -1,65 +1,264 @@
-# PyDiscord_chat_bot
+# PyDiscordBot
 
-A Discord persona chat bot with a long-term memory hierarchy.
+A Discord bot that lets your server chat with **personas**: character cards anyone can create. Mention the bot in an allowed channel and it replies in character as the persona you selected.
 
-## Environment setup
+Personas **remember people across days**. They take notes during chats, search older conversations when someone brings up the past, and periodically "dream": an offline pass that tidies everything they learned into one memory page per person.
+
+Also included: LaTeX rendering, a moderation web page where admins can hold, edit or reject replies before they're sent, request/cost counters, and an optional "look at my screen" command for OBS.
+
+- [Quick start](#quick-start)
+- [Using the bot](#using-the-bot)
+- [Admin commands](#admin-and-owner-commands)
+- [Writing a persona card](#writing-a-persona-card)
+- [How memory works](#how-memory-works)
+- [Models and cost](#models-and-cost)
+- [Optional extras](#optional-extras)
+- [Troubleshooting](#troubleshooting)
+- [Development](#development)
+
+---
+
+## Quick start
+
+### 1. What you need
+- **Python 3.12+** and [uv](https://docs.astral.sh/uv/).
+- A **Discord application** with a bot token.
+- An API key for any **OpenAI-compatible LLM API**. The example config uses [OpenRouter](https://openrouter.ai); DeepSeek's own API and others work too. The model should support tool calling (see [Models and cost](#models-and-cost)).
+
+### 2. Install
 ```sh
-uv sync                    # runtime deps (Python >= 3.12)
-uv sync --extra obs        # + OBS screen peek service (opencv)
-uv sync --extra analysis   # + jev_scoring.py / jev_postprocess.py (pandas, plotly, tqdm)
+git clone <your fork> && cd PyDiscordBot
+uv sync
 ```
-`pip install -r requirements.txt` also works for the runtime deps.
 
-## Configure
-Copy `config/config_example.toml` to `config/config.toml` and fill in the tokens.
-Notable sections:
-- `[llm_model]`: provider, model, and memory window sizes. `[llm_model.extra_body]` holds provider-specific request fields (e.g. OpenRouter `provider` routing).
-- `[memory]`: long-term memory switches (agent tools, dreaming cadence, injection budgets, Jev hints).
-- `[obs_peek]`: enables `/peek`.
-- `[database] path`: SQLite file (default `llm_character_cards.db`). The schema migrates itself on start; back up the file before the first run of a new version.
+### 3. Create the Discord bot
+1. Go to the [Discord Developer Portal](https://discord.com/developers/applications) and create an application. Under **Bot**, copy the **token**.
+2. Still on the **Bot** page, turn on all three **Privileged Gateway Intents**: Presence, Server Members and Message Content. The bot uses `Intents.all()` and won't connect without them.
+3. Go to **OAuth2 → URL Generator**:
+   - Scopes: `bot` and `applications.commands`.
+   - Permissions: Send Messages, Read Message History, Embed Links, Attach Files, and Manage Messages (only needed for `/clear`).
+4. Open the generated URL and invite the bot to your server.
+5. In Discord, turn on **Settings → Advanced → Developer Mode**. You can now right-click any server, channel or user and choose **Copy ID**. You'll need these IDs in the next step.
 
-## Run
+### 4. Configure
 ```sh
-uv run python setup_bot.py        # Discord bot + moderation web UI (http://localhost:8070)
-uv run python headless_runner.py  # chat in the terminal (HEADLESS_PERSONA_ID / HEADLESS_USER_ID / HEADLESS_DB)
+cp config/config_example.toml config/config.toml
 ```
+Fill in at least these values in `config/config.toml`:
 
-## Long-term memory
-The layout follows Anthropic's [The components of agent memory](https://www.anthropic.com/research/components-of-agent-memory):
+| Key | What to put there |
+|---|---|
+| `[api_token] discord` | the bot token |
+| `[api_token.openrouter] keys` | your LLM API key (or set up another provider, see below) |
+| `[auth] admin_list` | your Discord user ID; admins get the admin commands |
+| `[auth] channel_list` | IDs of the channels where the bot is allowed to chat |
+| `[discord_bot] debug_guild_id` | your server ID; slash commands show up there instantly instead of after a global sync |
+| `[discord_bot] debug_channel_id` | optional: a private channel for debug output (token usage, tool calls, dream reports, Jev scores) |
+| `[memory] use_jev` | set to `false` unless you run a Jev scorer (see [Optional extras](#optional-extras)) |
 
-| Layer | Where | Written by |
+Every other option is commented in the example file. The config file is git-ignored; never commit your tokens.
+
+### 5. Run
+```sh
+uv run python setup_bot.py
+```
+The console prints `Bot is online as …`, and the moderation page opens at http://localhost:8070. The SQLite database (`llm_character_cards.db`) is created on first start. It migrates itself in later versions, so back it up before upgrading.
+
+### 6. Say hi
+In one of the allowed channels:
+1. Run `/createpersona` and fill in the form: a name, the character card (see [Writing a persona card](#writing-a-persona-card)) and visibility.
+2. Run `/selectpersona` and pick the persona from the list.
+3. Send `@YourBot hello!`
+
+> Want to try it without Discord first? `uv run python seed_test_persona.py` creates a made-up persona with some fake chat history. Then `uv run python headless_runner.py` lets you chat with it in the terminal. It still needs the LLM settings in your config.
+
+---
+
+## Using the bot
+
+**Talking:** @mention the bot in an allowed channel. It answers as **your** selected persona. Attach an image to the message and the persona can see it.
+
+Two things that surprise people:
+- Replies **wait about 6 seconds in the moderation queue** before they're posted. Admins can send, hold, edit or reject them during that time (see [Moderation](#moderation-web-page)).
+- **A persona's chat memory is shared by the whole channel.** Everyone who talks to the same persona is part of one conversation, and the persona knows who said what.
+
+### Persona commands
+| Command | What it does |
+|---|---|
+| `/createpersona` | Create a persona (max 5 per user). *Public* personas can be used by everyone. *Private* ones only by you and members of the *Allowed Roles*: comma-separated role IDs; those members can also edit the persona's name and card. |
+| `/editpersona <id>` | Edit a persona you own, or one your role allows. |
+| `/selectpersona <id>` | Choose the persona the bot uses when *you* talk to it. Autocompletes, also works as `%selectpersona <id>`. |
+| `/listpersonas` · `/currentpersona` | Show the personas you can use · show the one you selected. |
+| `/setname` | Set what personas call you, plus a short self-introduction they get to see. |
+| `/scoreboard` | Who talks to the bots the most. |
+
+### Memory commands
+| Command | What it does |
+|---|---|
+| `/mymemory` | Privately shows what your selected persona remembers about you. |
+| `/forgetme` | Deletes the persona's memory page and notes about you (raw chat logs are kept). |
+| `/memo` | Makes the persona "dream" now, i.e. consolidate recent chats into its memory pages. This also happens on its own. |
+| `/bonk` | Wipe the persona's current conversation (persona owner or admins only). |
+| `/goback` | Undo the persona's last exchange (persona owner or admins only). |
+
+### Other commands
+`/latex <formula>` renders LaTeX · `/hello` · `%ping` · `%sel a b c` picks one at random. The prefix for text commands is `%`.
+
+---
+
+## Admin and owner commands
+There are two permission levels:
+- **Admin**: anyone listed in `[auth] admin_list`.
+- **Owner**: the Discord application's owner, as set in the Developer Portal.
+
+| Command | Who | What it does |
 |---|---|---|
-| Transcripts | `chat_interactions` | every successful turn |
-| Notes | `memory_notes` | the persona's `remember` tool (and migrated legacy `/memo` summaries) |
-| Pages (wiki) | `memory_pages` (+ `memory_page_history`) | dreaming only; one page per user + one `shared` page per persona |
-| Injected context | built per turn | persona index + the current speaker's page, size-capped |
+| `/usage [day]` | admin | LLM requests, tokens, cache hits and cost per model for today (or the given day) |
+| `/chathistory <persona>` · `/memorypage <persona> [user]` | admin | Inspect a persona's current conversation · a memory page and its version history |
+| `/debugmode` | admin | Dry run: the bot stops calling the LLM and logs prompts instead |
+| `/selectmodel` · `/refreshmodels` | admin | Switch the chat model at runtime · reload the provider's model list |
+| `/clearcache` · `/testmodal` | admin | Clear the in-memory caches · test the modal UI |
+| `/peek [prompt]` | admin/owner | Let the persona look at your OBS screen (see [Optional extras](#optional-extras)) |
+| `/toml` | owner | Reload `config.toml` without restarting |
+| `/reload` · `/sync [guild]` · `%load` · `%unload` | owner | Reload cogs · sync slash commands · load or unload cogs (`-l` lists them, `-a` means all) |
+| `/clear [n]` · `%close` | owner | Delete the last n messages · shut the bot down |
 
-- **Read path:** the persona calls `search_memory`. It searches pages, pending notes and older transcripts with BM25 + grep, fused with Reciprocal Rank Fusion; text is normalized with OpenCC t2s only for matching. With `agent_tools = false`, the top-k results are injected automatically instead.
-- **Dreaming:** an offline consolidation pass (`/memo`, auto after `summary_memory_range` turns, or when idle). It rewrites pages with dates, sources and 已確認/未確認 tags. It rejects notes that contradict the transcripts and writes nothing if the model output is unusable.
-- **Prompt layout:** a SillyTavern-style `[prompt_preset]` (main → before_char → persona card → after_char → memory index) forms a stable system prompt. Time, the speaker and the speaker's page go into a *depth 0* block in front of the latest message, and the session window is trimmed in chunks (`window_chunk`), so provider prefix caches keep hitting.
-- **Providers:** `provider_dream` / `model_dream` can send dreaming (few, large requests) to a different, e.g. per-request-billed, provider. `/usage` shows requests, tokens and cache hits per model per day.
-- **Jev:** analyzes each turn in the background. Its scores are hints for dreaming, never a filter.
-- **User commands:** `/mymemory`, `/forgetme`. Admin: `/memorypage`, `/chathistory`.
+---
 
-### Backfilling old history into pages
-History from before the memory hierarchy is marked consolidated by the migration, but no pages are built from it. To build them:
-```sh
-uv run python backfill_memory_pages.py                 # plan + estimate (no LLM calls)
-uv run python backfill_memory_pages.py --persona 21    # replay one persona's history, oldest first
-uv run python backfill_memory_pages.py --all --yes --max-batches 20
+## Writing a persona card
+The card is the character's system prompt. Write it in the language the persona should speak. For example:
+
+```text
+你是{{char}}，一隻在巷口咖啡廳當店長的橘貓，說話活潑、愛撒嬌，會叫客人的名字，句尾偶爾加「喵」。
 ```
-The tool can be resumed, stops at `[usage.daily_limits]`, and can run next to the bot (page writes are version-checked). Back up the DB first.
 
-## OBS screen peek (`/peek`, admin only)
+**Placeholders:**
+
+| Placeholder | Becomes | Notes |
+|---|---|---|
+| `{{char}}` | the persona's name | |
+| `{{date}}` | today's date | |
+| `{{user}}` | the current speaker's name | changes per request |
+| `{{descr}}` | the speaker's `/setname` self-introduction | changes per request |
+| `{{time}}` | the current time | changes per request |
+
+Write `\{{x}}` to keep the braces literally.
+
+**Tip:** you don't need `{{time}}`, `{{user}}` or `{{descr}}` in a card. The bot already adds the current time, the speaker and their self-introduction right before every message. Leaving those three placeholders out also keeps the card identical between requests, so the provider can cache it, which makes chats cheaper and faster (see [Models and cost](#models-and-cost)). The bot prints a warning when a card uses them.
+
+**Shared instructions for all personas** go in `[prompt_preset]`, ordered like a SillyTavern preset:
+- `main`: the system prompt
+- `before_char`: world info
+- the persona card itself
+- `after_char`: reply rules and formatting
+- `depth0`: text placed right before the user's message
+
+---
+
+## How memory works
+The design follows Anthropic's [The components of agent memory](https://www.anthropic.com/research/components-of-agent-memory):
+
+```
+chat logs ──► notes ──► memory pages ──► what the persona sees every turn
+(every turn)  (remember tool) (built by "dreaming")  (index + the current speaker's page)
+```
+
+- **During a chat**, the persona has two tools:
+  - `search_memory`: searches its memory pages, notes and older chats by keyword.
+  - `remember`: writes a note.
+- **Dreaming** is a separate LLM pass. It runs after `summary_memory_range` new turns, when the persona has been idle for `dream_idle_minutes`, or on `/memo`. It checks notes against what was actually said, rejects wrong ones, and rewrites the pages. Every fact gets a date and is tagged 已確認 (confirmed) or 未確認 (unconfirmed).
+- **Each turn**, the persona sees a short index of everyone it knows plus the current speaker's page. Older details are found through `search_memory`.
+- **After a restart**, the persona reloads its recent conversation from the database.
+
+**Upgrading from an older version?** Chats from before the memory system don't have pages yet. Build them with:
 ```sh
+uv run python backfill_memory_pages.py                # plan and estimate, no LLM calls
+uv run python backfill_memory_pages.py --persona 21   # replay one persona's history, oldest first
+```
+The backfill can be resumed, stops at `[usage.daily_limits]`, and can run while the bot is running. Back up the database first.
+
+More background is in [KNOWLEDGE_TRANSFER.md](KNOWLEDGE_TRANSFER.md).
+
+---
+
+## Models and cost
+- **Any OpenAI-compatible endpoint works.** Add an `[api_token.<name>]` section with `url` and `keys` (several keys rotate round-robin). Then point `[llm_model] provider_llm` and `model_main` at it.
+- **Tool calling** is what lets the persona search and take notes. If your model or endpoint doesn't support it, set `[memory] agent_tools = false`: the bot then searches on the persona's behalf and adds the results to the prompt.
+- **Per-provider request options** go in `[api_token.<name>.extra_body]`, for example OpenRouter's `reasoning = { enabled = false }` or `provider = { order = [...] }`.
+- **Dreaming can use a different provider**: set `[memory] provider_dream` and `model_dream`. Dreams are rare but large, so a provider that bills per request, or a free daily quota, fits them well.
+- **Watch spending** with `/usage`. Set `[usage.daily_limits]` to get warnings in the debug channel at 90% and 100% of a model's daily limit.
+
+Measured on test data: `deepseek/deepseek-v4.1-flash-1017` on OpenRouter, with reasoning disabled and the default prompt layout, cost about **$0.00007 per chat turn**, with roughly 70% of the prompt served from the provider's cache. With reasoning on, it cost about 2–3× as much.
+
+---
+
+## Optional extras
+
+### Moderation web page
+http://localhost:8070 shows every reply while it waits in the queue. Admins can send it immediately, hold it, edit it, or reject it; rejected replies are never posted or remembered. The page has **no login**, so keep `[webui] host = "localhost"`. To change the 6-second wait, edit `TIME_WINDOW` in `cog_dev/moderation.py`.
+
+### Jev scorer
+An optional local classifier (it uses the `typesafe-sdk` package) that scores each turn for intent, topic and how memorable it is. Its scores are only hints for dreaming. Configure it with `[llm_model] provider_jev` and the matching `[api_token.jev_local]` section, whose `url` is the server's base URL. If you don't run Jev, set `[memory] use_jev = false`.
+
+### OBS screen peek (`/peek`)
+```sh
+uv sync --extra obs
 uv run python peek_screen/obs_debug.py   # find the camera index of the OBS virtual camera
-uv run python peek_screen/obs_peek.py    # serves http://127.0.0.1:8900/grid
+uv run python peek_screen/obs_peek.py    # serves a grid of recent frames on http://127.0.0.1:8900/grid
 ```
-Then set `[obs_peek] enabled = true`. Session memory stores only `[畫面截圖] <prompt>`, never the image itself.
+Then set `[obs_peek] enabled = true`. `/peek` sends the frame grid to the selected persona. Only the text `[畫面截圖] <prompt>` is remembered, never the image.
 
-## Tests
+### Terminal chat (`headless_runner.py`)
+This runs the whole memory stack without Discord. It uses these environment variables:
+- `HEADLESS_DB`: the database file.
+- `HEADLESS_PERSONA_ID`: defaults to 1.
+- `HEADLESS_USER_ID`: defaults to the first admin.
+
+Besides chatting, you can type these commands:
+
+| Command | What it does |
+|---|---|
+| `dream` | Run a dreaming pass now |
+| `recall <query>` | Search memory and show the ranked results |
+| `page [uid\|shared]` | Show a memory page |
+| `notes` | List pending notes |
+| `history` | Show the current conversation |
+| `usage` | Show today's requests and cost |
+
+---
+
+## Troubleshooting
+| Symptom | Fix |
+|---|---|
+| Bot ignores @mentions | Check that the channel is in `[auth] channel_list` and that you ran `/selectpersona`. The console prints `Ignored message from … in channel …` for channels that aren't allowed. |
+| Slash commands don't show up | Set `debug_guild_id` (instant), or wait for the global sync, which can take up to an hour. `/sync` re-syncs. |
+| `PrivilegedIntentsRequired` | Turn on the three intents in the Developer Portal (Quick start, step 3). |
+| `ExtensionNotFound` | Names in `[discord_bot] preload` must match the file names in `cog/` exactly (case-sensitive on Linux). |
+| `[api_token.x] has no url` / `Unknown LLM provider` | Every provider section needs `url` and `keys`. |
+| `404 Model not found` | The model id has to match the provider's list exactly. `/refreshmodels` shows it. |
+| `[Jev] disabled` / `Jev analyze_turn skipped` | Harmless if you don't use Jev; set `use_jev = false`. A `415` error from a local Jev server means request compression: leave `compression` unset for local servers. |
+| Replies feel slow | That's the 6-second moderation wait (see [Moderation](#moderation-web-page)). |
+| A persona "forgot" something | Check `/mymemory` or `/memorypage`, run `/memo`, and look at the dream report in the debug channel. |
+
+---
+
+## Development
 ```sh
-uv run python -m unittest db_unittest memory_unittest
-uv run python seed_test_persona.py   # synthetic persona「小橘（測試）」+ fake history for trying remember / search_memory
+uv run python -m unittest db_unittest memory_unittest   # offline: in-memory DB, fake LLM client
+uv run ruff check .
 ```
-The seed script refuses to write into a database that has any non-test persona; see its docstring for test prompts.
+
+| Path | What's inside |
+|---|---|
+| `setup_bot.py` | Entry point: the bot, owner commands, the moderation web server |
+| `cog/` | Discord commands. `llm_chat.py`: chatting and memory commands. `llm_debug.py`: admin commands. `persona_manager.py`: persona commands. `archive/`: old, unused cogs |
+| `helper_func/chat_context_manager.py` | Shared state, one chat turn, dreaming, usage counters |
+| `helper_func/llm_agent_API.py` | OpenAI-compatible client pools, the tool-call loop, the session window |
+| `helper_func/long_term_memory.py` | Search (BM25 + grep, combined with RRF), the dream prompt and its parser |
+| `helper_func/prompt_preset.py` | Prompt layout (cache-friendly order, depth 0) |
+| `persona_db/` | SQLite repositories and schema migrations (`DDL.txt` documents the schema) |
+| `cog_dev/` | Moderation queue and web page |
+| `peek_screen/` | OBS frame-grid service |
+| `seed_test_persona.py` · `backfill_memory_pages.py` · `jev_scoring.py` | Test data · history backfill · Jev analysis scripts |
+
+Test with made-up data (`seed_test_persona.py`), not real users' chats.
