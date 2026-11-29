@@ -106,7 +106,8 @@ _Last updated 2026-11-29 · branch `feat/finish-wip` (6 commits ahead of `master
 **Not done / known issues:**
 - Moderation HOLD has no timeout, so a held reply waits forever, and the web UI has no auth.
 - `prompt_template.reply_format` (affection system), `cog_dev/response_parsing.py`, `model_debug` and `model_embed` are unused.
-- `ruff check .` with the repo's strict config reports many pre-existing style findings. The `pending_manager` "undefined name" in `cog_dev/web_api.py` is a pre-existing pattern and works at runtime.
+- `ruff check .` with the repo's strict config reports many pre-existing style findings, mostly unittest-style assertions in the test files.
+- Dashboard (`webui/`): built in phases (1a moderation move done; next: page shell + `webui_dev.py`, then LLM, chat activity, read-only memory). Plan: `~/.claude/plans/commit-glittery-hanrahan-of-465e2fd0-ecca-4245-bae7-37e6061f768e.md`. The moderation queue lives in `cog_dev.moderation.pending_manager`, read through `get_pending_manager()`.
 
 ## 6. Open questions and next steps
 1. **Owner:** update `config/config.toml` as described in README "Models and cost". The OpenRouter section currently has only `keys` and needs `url` and `extra_body`. Then set the provider switch, `provider_dream`/`model_dream`, `[usage.daily_limits]`, and move `reasoning_effort` under `[api_token.ggchan.extra_body]` if dreams should use it.

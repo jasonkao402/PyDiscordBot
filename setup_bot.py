@@ -8,14 +8,14 @@ import traceback
 from pathlib import Path
 
 import discord
-import uvicorn
 from discord.ext import commands
 
-from cog_dev import web_api
+from cog_dev import moderation
 from cog_dev.moderation import PendingMessageManager
 from config_loader import config_toml, load_toml
 from helper_func.chat_context_manager import ChatContextManager
 from helper_func.llm_agent_API import shadowed_extra_body_warning
+from webui.app import build_server
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("setup_bot")
@@ -48,6 +48,10 @@ class MyBot(commands.Bot):
         if self._chat_state is None:
             msg = "bot.chat_state is not ready yet: it is created in setup_hook, load cogs there or later"
             raise RuntimeError(msg)
+        return self._chat_state
+
+    def chat_state_or_none(self) -> ChatContextManager | None:
+        """For the dashboard, which starts before setup_hook has created the state."""
         return self._chat_state
 
     @property
@@ -193,17 +197,16 @@ async def run_discord():
         msg = "Missing [api_token].discord in config.toml"
         raise RuntimeError(msg)
 
-    pending_manager = PendingMessageManager(update_callback=web_api.push_update)
-    web_api.pending_manager = pending_manager  # Export to web_api so that UI can get it
+    # The queue exists before the bot logs in, so moderation works while the chat state is still being built.
+    pending_manager = PendingMessageManager()
+    moderation.pending_manager = pending_manager
     # start bot
     bot_task = asyncio.create_task(client.start(token))
 
-    # Run web API in background
+    # Run the dashboard in the same event loop
     host = config_toml.get("webui", {}).get("host", "localhost")
     port = config_toml.get("webui", {}).get("port", 8070)
-    uvicorn_config = uvicorn.Config("cog_dev.web_api:app", host=host, port=port, log_level="info")
-    server = uvicorn.Server(uvicorn_config)
-    # start the web API
+    server = build_server(pending_manager, client.chat_state_or_none, host=host, port=port)
     api_task = asyncio.create_task(server.serve())
 
     try:

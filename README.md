@@ -195,7 +195,7 @@ Measured on test data: `deepseek/deepseek-v4.1-flash-1017` on OpenRouter, with r
 ## Optional extras
 
 ### Moderation web page
-http://localhost:8070 shows every reply while it waits in the queue. Admins can send it immediately, hold it, edit it, or reject it; rejected replies are never posted or remembered. The page has **no login**, so keep `[webui] host = "localhost"`. To change the 6-second wait, edit `TIME_WINDOW` in `cog_dev/moderation.py`.
+http://localhost:8070 shows every reply while it waits in the queue. Admins can send it immediately, hold it, edit it, or reject it; rejected replies are never posted or remembered. The page has **no login**, so keep `[webui] host = "localhost"`. It only answers requests addressed to `localhost` / `127.0.0.1` and refuses requests from other websites. To change the 6-second wait, edit `TIME_WINDOW` in `cog_dev/moderation.py`.
 
 ### Jev scorer
 An optional local classifier (it uses the `typesafe-sdk` package) that scores each turn for intent, topic and how memorable it is. Its scores are only hints for dreaming. Configure it with `[llm_model] provider_jev` and the matching `[api_token.jev_local]` section, whose `url` is the server's base URL. If you don't run Jev, set `[memory] use_jev = false`.
@@ -244,20 +244,22 @@ Besides chatting, you can type these commands:
 
 ## Development
 ```sh
-uv run python -m unittest db_unittest memory_unittest   # offline: in-memory DB, fake LLM client
+uv run python -m unittest db_unittest memory_unittest webui_unittest   # offline: in-memory DB, fake LLM client
 uv run ruff check .
 ```
 
 | Path | What's inside |
 |---|---|
-| `setup_bot.py` | Entry point: the bot, owner commands, the moderation web server |
+| `setup_bot.py` | Entry point: the bot, owner commands, the dashboard web server |
 | `cog/` | Discord commands. `llm_chat.py`: chatting and memory commands. `llm_debug.py`: admin commands. `persona_manager.py`: persona commands. `archive/`: old, unused cogs |
 | `helper_func/chat_context_manager.py` | Shared state, one chat turn, dreaming, usage counters |
 | `helper_func/llm_agent_API.py` | OpenAI-compatible client pools, the tool-call loop, the session window |
 | `helper_func/long_term_memory.py` | Search (BM25 + grep, combined with RRF), the dream prompt and its parser |
 | `helper_func/prompt_preset.py` | Prompt layout (cache-friendly order, depth 0) |
 | `persona_db/` | SQLite repositories and schema migrations (`DDL.txt` documents the schema) |
-| `cog_dev/` | Moderation queue and web page |
+| `cog_dev/` | Moderation queue (`moderation.py`) |
+| `webui/` | Dashboard: FastAPI app (`app.py`), moderation routes, static page (`static/`, no build step) |
+| `fake_config.py` | Offline config (fake LLM provider) shared by the tests |
 | `peek_screen/` | OBS frame-grid service |
 | `seed_test_persona.py` · `backfill_memory_pages.py` · `jev_scoring.py` | Test data · history backfill · Jev analysis scripts |
 

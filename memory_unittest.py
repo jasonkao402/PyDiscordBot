@@ -14,20 +14,12 @@ import unittest
 from types import SimpleNamespace
 
 import config_loader
+import fake_config
 
 # Must be set before importing modules that read config at import time.
-config_loader.config_toml.clear()
-config_loader.config_toml.update({
-    "llm_model": {
-        "provider_llm": "fake", "provider_jev": "nojev", "model_main": "fake-model",
-        "detail_memory_range": 14, "summary_memory_range": 3, "retrieval_memory_range": 3,
-    },
-    "api_token": {"fake": {"url": "http://127.0.0.1:9", "keys": ["sk-test"]}},
-    "memory": {"use_jev": False, "max_tool_rounds": 2, "agent_tools": True},
-    "auth": {"admin_list": [1]},
-})
+fake_config.install()
 
-from cog_dev import web_api  # noqa: E402
+from cog_dev import moderation  # noqa: E402
 from cog_dev.moderation import ActionState, PendingMessageManager  # noqa: E402
 from helper_func import long_term_memory as ltm  # noqa: E402
 from helper_func.chat_context_manager import ChatContextManager  # noqa: E402
@@ -84,7 +76,7 @@ def _install_moderation(reject: bool = False) -> None:
             msg._action_state = ActionState.REJECTED
             return msg
         manager.moderate = moderate  # type: ignore[method-assign]
-    web_api.pending_manager = manager
+    moderation.pending_manager = manager
 
 
 def _persona(db: PersonaDatabase, name="哈基亞"):

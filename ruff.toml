@@ -89,6 +89,8 @@ ignore = [
 "test_*.py" = ["ALL"]
 "test.py" = ["ALL"]
 "restart.py" = ["print", "subprocess-popen-with-shell-equals-true", "suspicious-subprocess-import", "subprocess-without-shell-equals-true"]
+# FastAPI runs plain `def` handlers/dependencies in a threadpool; ours touch event-loop state, so they stay async.
+"webui/*.py" = ["unused-async"]
 
 [lint.flake8-type-checking]
 quote-annotations = true
@@ -99,6 +101,11 @@ runtime-evaluated-base-classes = [
 runtime-evaluated-decorators = [
   "discord.ext.commands.command",
   "discord.app_commands.command",
+  # FastAPI reads route signatures at runtime (dependencies, query/body types): keep those imports real.
+  "fastapi.APIRouter.get",
+  "fastapi.APIRouter.post",
+  "fastapi.APIRouter.websocket",
+  "fastapi.FastAPI.get",
 ]
 
 [lint.mccabe]

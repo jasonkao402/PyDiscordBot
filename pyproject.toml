@@ -15,7 +15,7 @@ dependencies = [
     "pydantic",
     "toml",
     "typesafe-sdk>=0.7.5",
-    "uvicorn",
+    "uvicorn[standard]",  # websockets for the dashboard's /ws
     "wcwidth",
 ]
 

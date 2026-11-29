@@ -1,0 +1,186 @@
+"""Tests for the admin dashboard (webui/). Offline: fake config, no Discord, no LLM, no real database.
+    python -m unittest webui_unittest
+"""
+from __future__ import annotations
+
+import asyncio
+import re
+import unittest
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import fake_config
+
+fake_config.install()  # before anything imports helper_func.llm_agent_API
+
+import httpx  # ruff: ignore[module-import-not-at-top-of-file]
+from fastapi.testclient import TestClient  # ruff: ignore[module-import-not-at-top-of-file]
+from starlette.testclient import WebSocketDenialResponse  # ruff: ignore[module-import-not-at-top-of-file]
+from starlette.websockets import WebSocketDisconnect  # ruff: ignore[module-import-not-at-top-of-file]
+
+from cog_dev.moderation import ActionState, PendingMessage, PendingMessageManager  # ruff: ignore[module-import-not-at-top-of-file]
+from webui.app import STATIC_DIR, create_app  # ruff: ignore[module-import-not-at-top-of-file]
+from webui.runtime import LOCAL_HOSTS, ModerationHub, WebRuntime, allowed_hosts_for  # ruff: ignore[module-import-not-at-top-of-file]
+
+if TYPE_CHECKING:
+    from fastapi import FastAPI
+
+    from helper_func.chat_context_manager import ChatContextManager
+
+BASE = "http://localhost"
+WS_URL = "ws://localhost/ws"  # absolute: TestClient.websocket_connect ignores base_url and defaults to "testserver"
+EVIL = {"origin": "http://evil.example"}
+XSS_NAME = "<img src=x onerror=alert(1)>"
+
+
+def _app(state: ChatContextManager | None = None, window: float = 60.0) -> tuple[FastAPI, WebRuntime]:
+    pending = PendingMessageManager()
+    pending.window = window
+    runtime = WebRuntime(pending=pending, get_state=lambda: state)
+    return create_app(runtime), runtime
+
+
+class TestPageAndSecurity(unittest.TestCase):
+    def setUp(self):
+        self.app, self.runtime = _app()
+        self.client = TestClient(self.app, base_url=BASE)
+
+    def test_index_is_served_with_csp(self):
+        r = self.client.get("/")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("/static/js/main.js", r.text)
+        self.assertIn("script-src 'self'", r.headers["content-security-policy"])
+
+    def test_js_is_served_as_javascript(self):
+        r = self.client.get("/static/js/main.js")
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.headers["content-type"].startswith("text/javascript"), r.headers["content-type"])
+
+    def test_foreign_host_header_is_refused(self):  # DNS rebinding
+        self.assertEqual(self.client.get("/", headers={"host": "evil.example"}).status_code, 400)
+
+    def test_status_before_the_bot_is_ready(self):
+        self.assertEqual(self.client.get("/api/status").json()["ready"], False)
+
+    def test_ws_sends_the_current_queue_on_connect(self):
+        with self.client.websocket_connect(WS_URL, headers={"origin": BASE}) as ws:
+            self.assertEqual(ws.receive_json(), [])
+            self.assertEqual(len(self.runtime.hub.sockets), 1)
+        self.assertEqual(len(self.runtime.hub.sockets), 0)
+
+    def test_cross_site_ws_is_refused(self):
+        # Host is fine here, so this exercises the Origin check, not TrustedHost
+        with self.assertRaises(WebSocketDisconnect) as cm, self.client.websocket_connect(WS_URL, headers=EVIL):
+            pass
+        self.assertNotIsInstance(cm.exception, WebSocketDenialResponse)  # that subclass would mean TrustedHost
+        self.assertEqual(cm.exception.code, 1008)
+        self.assertEqual(len(self.runtime.hub.sockets), 0)
+
+    def test_foreign_host_ws_is_refused(self):
+        with self.assertRaises(WebSocketDenialResponse), self.client.websocket_connect("ws://evil.example/ws"):
+            pass
+
+    def test_cross_site_action_is_refused(self):
+        self.assertEqual(self.client.post("/action/reject", params={"msg_id": "x"}, headers=EVIL).status_code, 403)
+        # same-origin and Origin-less (curl) requests pass
+        self.assertEqual(self.client.post("/action/reject", params={"msg_id": "x"}, headers={"origin": BASE}).status_code, 200)
+        self.assertEqual(self.client.post("/action/reject", params={"msg_id": "x"}).status_code, 200)
+
+    def test_allowed_hosts(self):
+        self.assertEqual(allowed_hosts_for("0.0.0.0"), LOCAL_HOSTS)  # ruff: ignore[hardcoded-bind-all-interfaces]
+        self.assertEqual(allowed_hosts_for("localhost"), LOCAL_HOSTS)
+        self.assertEqual(allowed_hosts_for("mybox.lan"), (*LOCAL_HOSTS, "mybox.lan"))
+
+
+class TestNoHtmlParsingInFrontend(unittest.TestCase):
+    """Every LLM / Discord string must reach the page through textContent (see static/js/dom.js)."""
+
+    SINKS = re.compile(r"\.innerHTML\b|\.outerHTML\b|insertAdjacentHTML|document\.write|\bon[a-z]+\s*=\s*[\"']")
+
+    def test_static_files_have_no_html_sinks_or_inline_handlers(self):
+        files = [p for p in Path(STATIC_DIR).rglob("*") if p.suffix in {".js", ".html"} and "vendor" not in p.parts]
+        self.assertTrue(files)
+        offenders = [f"{p.relative_to(STATIC_DIR)}: {m.group(0)}"
+                     for p in files for m in self.SINKS.finditer(p.read_text(encoding="utf-8"))]
+        self.assertEqual(offenders, [])
+
+    def test_index_has_no_inline_script_or_style(self):
+        html = (Path(STATIC_DIR) / "index.html").read_text(encoding="utf-8")
+        self.assertIsNone(re.search(r"<script(?![^>]*\bsrc=)[^>]*>|<style\b|\sstyle=", html))
+
+
+class TestModerationActions(unittest.IsolatedAsyncioTestCase):
+    """/action/* through ASGITransport, so the app runs on this test's event loop like it does in the bot."""
+
+    async def asyncSetUp(self):
+        self.app, self.runtime = _app(window=60.0)
+        self.pending = self.runtime.pending
+        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url=BASE)
+
+    async def asyncTearDown(self):
+        await self.client.aclose()
+
+    async def _enqueue(self, uid: str = "m1") -> asyncio.Task:
+        msg = PendingMessage(uid=uid, user_id=2**60 + 1, user_display_name=XSS_NAME, input_msg="q", content="原文")
+        task = asyncio.create_task(self.pending.moderate(msg))
+        for _ in range(20):  # let moderate() take the lock and enqueue
+            if self.pending.get_all():
+                break
+            await asyncio.sleep(0)
+        self.assertEqual(len(self.pending.get_all()), 1)
+        return task
+
+    async def test_send_now(self):
+        task = await self._enqueue()
+        r = await self.client.post("/action/send", params={"msg_id": "m1"}, headers={"origin": BASE})
+        self.assertEqual(r.json(), {"ok": True})
+        msg = await asyncio.wait_for(task, 1)
+        self.assertEqual(msg._action_state, ActionState.COMPLETED)
+        self.assertEqual(self.pending.get_all(), [])
+
+    async def test_hold_edit_then_send(self):
+        task = await self._enqueue()
+        await self.client.post("/action/hold", params={"msg_id": "m1"})
+        self.assertEqual(self.pending.get_all()[0]._action_state, ActionState.HOLD)
+        self.assertFalse(task.done())
+        r = await self.client.post("/action/submit_edit", json={"msg_id": "m1", "new_content": "改過"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.pending.get_all()[0]._action_state, ActionState.DEFAULT)  # countdown restarted
+        await self.client.post("/action/send", params={"msg_id": "m1"})
+        self.assertEqual((await asyncio.wait_for(task, 1)).content, "改過")
+
+    async def test_reject(self):
+        task = await self._enqueue()
+        await self.client.post("/action/reject", params={"msg_id": "m1"})
+        self.assertEqual((await asyncio.wait_for(task, 1))._action_state, ActionState.REJECTED)
+
+    async def test_snapshot_shape(self):
+        task = await self._enqueue()
+        [item] = self.runtime.hub.snapshot()
+        self.assertEqual(item["user_id"], str(2**60 + 1))  # string: JS numbers would round it
+        self.assertEqual(item["user_display_name"], XSS_NAME)  # raw; the page renders it as text
+        self.assertTrue(0 < item["remaining"] <= 60)
+        task.cancel()
+
+    async def test_dead_socket_does_not_break_the_queue(self):
+        class Socket:
+            def __init__(self, *, dead: bool):
+                self.dead, self.sent = dead, []
+
+            async def send_text(self, text: str) -> None:
+                if self.dead:
+                    msg = "gone"
+                    raise RuntimeError(msg)
+                self.sent.append(text)
+
+        hub: ModerationHub = self.runtime.hub
+        alive, dead = Socket(dead=False), Socket(dead=True)
+        hub.sockets.update({alive, dead})
+        task = await self._enqueue()  # moderate() pushes through update_callback
+        self.assertEqual(hub.sockets, {alive})
+        self.assertIn("原文", alive.sent[-1])
+        task.cancel()
+
+
+if __name__ == "__main__":
+    unittest.main()

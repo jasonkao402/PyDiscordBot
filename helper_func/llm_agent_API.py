@@ -10,7 +10,7 @@ from uuid import uuid4
 import openai
 from openai import AsyncOpenAI
 
-from cog_dev import web_api
+from cog_dev import moderation
 from cog_dev.moderation import ActionState, PendingMessage, TrimedResponse
 from config_loader import cfg, config_toml
 from helper_func.utilFunc import PlaceholderReplacer, UserDict, wcformat
@@ -391,7 +391,7 @@ class LLMAPI:
         if moderate:
             last_content = moderation_input if moderation_input is not None else (
                 messages[-1].get("content", "") if messages else "")
-            final_msg = await web_api.pending_manager.moderate(
+            final_msg = await moderation.get_pending_manager().moderate(
                 PendingMessage(
                     uid=str(uuid4()),
                     user_id=user_dict.uid,

@@ -16,15 +16,14 @@ import asyncio
 import logging
 import os
 
-import uvicorn
-
-from cog_dev import web_api
+from cog_dev import moderation
 from cog_dev.moderation import PendingMessageManager
 from config_loader import cfg
 from helper_func.chat_context_manager import ChatContextManager
 from helper_func.utilFunc import UserDict
 from persona_db.DatabaseModels import SHARED_SUBJECT, user_subject
 from persona_db.PersonaDatabase import DiscordUser, Persona
+from webui.app import build_server
 
 logging.basicConfig(level=logging.INFO)
 
@@ -32,8 +31,7 @@ debug_persona_id = int(os.environ.get("HEADLESS_PERSONA_ID", "1"))
 debug_user_id = int(os.environ.get("HEADLESS_USER_ID", "0")) or cfg("auth", "admin_list", [0])[0]
 
 
-async def fake_cog_chatbot():
-    state = ChatContextManager(db_path=os.environ.get("HEADLESS_DB") or None)
+async def fake_cog_chatbot(state: ChatContextManager):
     db = state.db
     models = await state.llm_api.get_available_models()
     print("Available models:")
@@ -101,16 +99,15 @@ async def fake_cog_chatbot():
 
 
 async def main():
-    pending_manager = PendingMessageManager(update_callback=web_api.push_update)
-    web_api.pending_manager = pending_manager
+    pending_manager = PendingMessageManager()
+    moderation.pending_manager = pending_manager
+    state = ChatContextManager(db_path=os.environ.get("HEADLESS_DB") or None)
 
-    bot_task = asyncio.create_task(fake_cog_chatbot())
+    bot_task = asyncio.create_task(fake_cog_chatbot(state))
 
-    # Run web API in background
-    host = cfg("webui", "host", "localhost")
-    port = cfg("webui", "port", 8070)
-    uvicorn_config = uvicorn.Config("cog_dev.web_api:app", host=host, port=port, log_level="info")
-    server = uvicorn.Server(uvicorn_config)
+    # Run the dashboard in the same event loop
+    server = build_server(pending_manager, lambda: state, host=cfg("webui", "host", "localhost"),
+                          port=cfg("webui", "port", 8070))
     api_task = asyncio.create_task(server.serve())
 
     try:

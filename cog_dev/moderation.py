@@ -54,7 +54,7 @@ class PendingMessage:
     def to_dict(self):
         return {
             "uid": self.uid,
-            "user_id": self.user_id,
+            "user_id": str(self.user_id),  # Discord ids exceed 2^53: JS numbers would round them
             "user_display_name": self.user_display_name,
             "input_msg": self.input_msg,
             "content": self.content,
@@ -163,3 +163,15 @@ class PendingMessageManager:
     def get_all(self) -> list[PendingMessage]:
         # For webUI – return a snapshot (no lock needed for reads if only appending/removing)
         return list(self.queue)
+
+
+# The process-wide queue. The entry point (setup_bot / headless_runner / webui_dev) installs it at startup;
+# the chat path reads it through get_pending_manager() at call time, so it never captures a stale None.
+pending_manager: PendingMessageManager | None = None
+
+
+def get_pending_manager() -> PendingMessageManager:
+    if pending_manager is None:
+        msg = "No moderation queue installed: set cog_dev.moderation.pending_manager at startup"
+        raise RuntimeError(msg)
+    return pending_manager
