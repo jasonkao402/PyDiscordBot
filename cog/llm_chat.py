@@ -79,7 +79,8 @@ class LLMChatCog(commands.Cog):
         """Selected persona for a slash-command user (loads selection from the DB after a restart)."""
         user = interaction.user
         user_dict = UserDict(uid=user.id, name=user.name, preferred_name=user.display_name)
-        await self.handle_cache(user_dict, interaction.channel)  # type: ignore[arg-type]
+        ch = interaction.channel
+        await self.handle_cache(user_dict, ch if isinstance(ch, discord.abc.Messageable) else None)
         return self._selected_persona(user.id)
 
     def _can_manage(self, persona: Persona, user_id: int) -> bool:
@@ -94,7 +95,7 @@ class LLMChatCog(commands.Cog):
         print(f"[debug] {title}\n{text}" if title else f"[debug] {text}")
         return None
 
-    async def handle_cache(self, _user_dict: UserDict, _ch: Messageable) -> None:
+    async def handle_cache(self, _user_dict: UserDict, _ch: Messageable | None) -> None:
         _user_id = _user_dict.uid
         if _user_id not in self.discord_user_cache:
             user_fromDB = self.db.get_discord_user(_user_id)
@@ -120,8 +121,10 @@ class LLMChatCog(commands.Cog):
             db_persona = self.db.get_persona_no_check(persona_id)
             if db_persona:
                 self.persona_cache[db_persona.uid] = db_persona
-            else:
+            elif _ch is not None:
                 await _ch.send("Selected persona not found in database.\nPlease select another persona using /selectpersona.")
+            else:
+                print(f"Selected persona {persona_id} of user {_user_id} not found in database.")
 
     async def _run_persona_chat(
         self,
