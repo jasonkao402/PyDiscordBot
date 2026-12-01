@@ -9,13 +9,14 @@ Everything here is pure / DB-read-only so it can be unit tested without Discord 
 """
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import math
 import re
 import unicodedata
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import TYPE_CHECKING
 
@@ -79,6 +80,31 @@ def tokenize(text: str) -> list[str]:
     return list(_tokenize_normalized(normalize(text)))
 
 
+# Words that turn a known fact into news (simplified: matched after normalize()). 不 and 没 are stopwords, so
+# without this "不喜歡漢堡了" would look exactly like "喜歡吃漢堡".
+CHANGE_MARKERS = ("不", "没", "别", "无", "未", "非", "再", "已经", "改", "换", "戒", "停")
+
+
+def note_coverage(note: str, reference: str, names: Iterable[str] = ()) -> float:
+    """How much of a new note `reference` already says: the share of the note's content words found in it (0–1).
+
+    Names don't count as content ("石蓮喜歡漢堡" vs "喜歡吃漢堡" is 1.0). A change/negation word in the note that the
+    reference doesn't have in the same place ("不喜" vs only "喜歡") makes it 0: an update is never a duplicate.
+    """
+    note_n, ref_n = normalize(note), normalize(reference)
+    for marker in CHANGE_MARKERS:
+        start = 0
+        while (i := note_n.find(marker, start)) != -1:
+            if note_n[i:i + len(marker) + 1] not in ref_n:
+                return 0.0
+            start = i + 1
+    name_set = {normalize(n).strip() for n in names if n} - {""}
+    words = {t for t in _tokenize_normalized(note_n) if not any(t in n or n in t for n in name_set)}
+    if not words:
+        return 0.0
+    return len(words & set(_tokenize_normalized(ref_n))) / len(words)
+
+
 @dataclass(frozen=True)
 class MemoryDoc:
     doc_id: str  # "page:<page_uid>:<n>" | "note:<note_uid>" | "msg:<msg_uid>"
@@ -88,6 +114,8 @@ class MemoryDoc:
     label: str  # human readable source, e.g. "石蓮的記憶頁"
     topic: str | None = None
     who: str | None = None  # person the doc is about/by (page owner, transcript speaker); a name, not content
+    # the doc's own content when `text` also carries context (a page entry's heading); None = same as text
+    body: str | None = None
 
 
 class BM25Index:
@@ -186,13 +214,12 @@ def rrf_fuse(rankings: Sequence[Sequence[str]], k: int = 60) -> list[tuple[str, 
 
 # ---------------------------------------------------------------------- corpus building
 
-def split_page_entries(content: str) -> list[str]:
-    """Split a markdown page into searchable entries.
+def page_entries(content: str) -> list[tuple[str, str]]:
+    """Split a markdown page into (nearest heading, entry) pairs.
 
     Each bullet (with its continuation lines) is one entry; plain paragraphs are entries too.
-    The nearest heading is prefixed so an entry keeps its context ("## 喜好 / 喜歡拉麵").
     """
-    entries: list[str] = []
+    entries: list[tuple[str, str]] = []
     heading = ""
     current: list[str] = []
 
@@ -200,7 +227,7 @@ def split_page_entries(content: str) -> list[str]:
         if current:
             body = " ".join(line.strip() for line in current).strip()
             if body:
-                entries.append(f"{heading} / {body}" if heading else body)
+                entries.append((heading, body))
             current.clear()
 
     for line in content.splitlines():
@@ -221,14 +248,25 @@ def split_page_entries(content: str) -> list[str]:
     return entries
 
 
+def _with_heading(heading: str, body: str) -> str:
+    return f"{heading} / {body}" if heading else body
+
+
+def split_page_entries(content: str) -> list[str]:
+    """Searchable entries of a page, each prefixed with its nearest heading so it keeps its context
+    ("## 喜好 / 喜歡拉麵")."""
+    return list(itertools.starmap(_with_heading, page_entries(content)))
+
+
 def _date_of(iso: str | None) -> str:
     return (iso or "")[:10]
 
 
 def docs_from_page(page: MemoryPage, label: str, who: str | None = None) -> list[MemoryDoc]:
     return [
-        MemoryDoc(f"page:{page.page_uid}:{n}", "page", entry, _date_of(page.updated_at), label, who=who)
-        for n, entry in enumerate(split_page_entries(page.content))
+        MemoryDoc(f"page:{page.page_uid}:{n}", "page", _with_heading(heading, body), _date_of(page.updated_at), label,
+                  who=who, body=body)
+        for n, (heading, body) in enumerate(page_entries(page.content))
     ]
 
 
@@ -295,6 +333,10 @@ class MemoryRetriever:
         rankings = [
             bm25_rank(docs, query),
             grep_rank(docs, grep_keywords(query, [speaker_name] if speaker_name else [])),
+            # Content-only ranking: a page's heading is prefixed to every entry, so a query word in the heading
+            # ("石蓮：連接 Discord 的作者") matches all of them equally. Entries whose own text matches rank higher;
+            # heading-only matches still qualify ("## 飲食禁忌" keeps working), just below.
+            bm25_rank([replace(d, text=d.body) if d.body is not None else d for d in docs], query),
         ]
         if topic:
             rankings.append(topic_rank(docs, topic))

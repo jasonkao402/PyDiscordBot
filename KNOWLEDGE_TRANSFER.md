@@ -13,7 +13,8 @@ _Last updated 2026-12-01 · branch `master`; the dashboard turn debugger (phases
   - Config format change (2026-11-30): model ids moved into `[api_token.<name>] model`.
   - Dashboard as a developer monitor (2026-12-01): turn debugger, billing-aware health strip, docked moderation rail, `webui_dev.py`.
   - Fewer requests per tool turn (2026-12-02): `[api_token.<name>] parallel_tool_calls` (sent only next to `tools`) and `[memory] remember_inline` (reply text + only `remember` = 1 request). Read-only Memory page in the dashboard.
-  - Tests: 154 offline unit tests (`db_unittest.py`, `memory_unittest.py`, `webui_unittest.py`) pass, apart from one timing flake (section 5).
+  - Duplicate notes + search crowding (2026-12-02, found by the owner with the Memory page's search probe): the `/setname` self-introduction sits in every depth 0 and the model noted it again each turn, with no check on write; duplicate pending notes then filled the search top-k. Fixed with a labelled self-intro + a rule line, and `ChatContextManager.already_known()` (word coverage ≥ `[memory] note_dedupe_threshold` 0.7 against the self-intro, this turn's notes, pending notes, the speaker's and shared page entries; a change/negation word the source lacks, e.g. 「不喜」, always counts as news). Search: page entries carry their heading, so a title word matched every entry; a content-only BM25 list now ranks real matches first. Decided: the self-intro stays a per-turn profile, not memory (it is user-editable; a copy in pages would go stale).
+  - Tests: 160 offline unit tests (`db_unittest.py`, `memory_unittest.py`, `webui_unittest.py`) pass, apart from one timing flake (section 5).
 
 ## 2. Team and roles
 | Who | Role | Strengths / boundaries |

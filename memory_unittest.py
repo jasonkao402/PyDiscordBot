@@ -38,6 +38,7 @@ from persona_db.DatabaseModels import (  # noqa: E402
     NOTE_REJECTED,
     SHARED_SUBJECT,
     MemoryNote,
+    MemoryPage,
     user_subject,
 )
 from persona_db.PersonaDatabase import ChatInteraction, PersonaDatabase  # noqa: E402
@@ -117,6 +118,30 @@ class TestRetrieval(unittest.TestCase):
         page = "# 石蓮：資工系學生\n## 近況\n- 下週三期中考\n  考微積分\n- 最近熬夜\n\n## 喜好\n喜歡拉麵"
         entries = ltm.split_page_entries(page)
         self.assertEqual(entries, ["近況 / 下週三期中考 考微積分", "近況 / 最近熬夜", "喜好 / 喜歡拉麵"])
+
+    def test_heading_only_matches_rank_below_content_matches(self):
+        # Seen live: the page title is prefixed to every entry, so "discord" matched 喜歡吃漢堡 as well as the real hit
+        page = MemoryPage(1, 1, "user:5", "# 石蓮：連接 Discord 的作者\n- 喜歡吃漢堡\n"
+                          "- 是將小橘連接到 Discord 的開發者\n- 平時常喝咖啡", updated_at="2026-12-02")
+        docs = ltm.docs_from_page(page, "石蓮的記憶頁", who="石蓮")
+        docs.append(ltm.MemoryDoc("msg:9", "transcript", "阿華：我也想把 bot 接上 Discord\n小橘：問石蓮喵",
+                                  "2026-11-30", "對話紀錄", who="阿華"))
+        hits = ltm.MemoryRetriever(db=None).search(docs, "discord", top_k=3)  # type: ignore[arg-type]
+        self.assertEqual([h.doc.doc_id for h in hits[:2]], ["page:1:1", "msg:9"])  # content matches first
+        self.assertEqual(hits[2].doc.doc_id, "page:1:0")  # a heading-only match still qualifies, below them
+        self.assertEqual(docs[0].text, "石蓮：連接 Discord 的作者 / 喜歡吃漢堡")  # the hit text keeps its context
+        self.assertEqual(docs[0].body, "喜歡吃漢堡")
+
+    def test_note_coverage(self):
+        intro = "我是資工系大三學生，養了一隻叫麻糬的貓，平常喜歡吃漢堡，不吃香菜"
+        names = ("石蓮", "小橘")
+        for known in ("石蓮喜歡吃漢堡", "石蓮養了一隻貓叫麻糬", "石蓮不吃香菜", "石蓮是資工系大三學生"):
+            self.assertGreaterEqual(ltm.note_coverage(known, intro, names), 0.7, known)
+        for news in ("石蓮的貓麻糬生病了，在看獸醫", "石蓮最近在研究 parallel tool call"):
+            self.assertLess(ltm.note_coverage(news, intro, names), 0.7, news)
+        # 不 / 没 are stopwords: without the change-word check these would look like the facts they reverse
+        for update in ("石蓮不喜歡吃漢堡了", "石蓮不是學生了", "石蓮已經畢業了", "石蓮沒有養貓了"):
+            self.assertEqual(ltm.note_coverage(update, intro, names), 0.0, update)
 
 
 # ---------------------------------------------------------------------- dreaming helpers
@@ -761,6 +786,60 @@ class TestRequestsPerTurn(unittest.IsolatedAsyncioTestCase):
         await self.state.dream(self.persona)
         self.assertEqual(len(dream_client.completions.calls), 1)
         self.assertNotIn("parallel_tool_calls", dream_client.completions.calls[0])  # a dream request has no tools
+
+
+class TestNoteDedupe(unittest.IsolatedAsyncioTestCase):
+    """Seen live: the /setname self-introduction sits in every depth 0, and the model noted it again every turn."""
+
+    INTRO = "我是資工系大三學生，養了一隻叫麻糬的貓，平常喜歡吃漢堡"
+
+    async def asyncSetUp(self):
+        _install_moderation()
+        self._saved = copy.deepcopy(config_loader.config_toml)
+        self.state = ChatContextManager(db_path=":memory:")
+        self.persona = _persona(self.state.db)
+        self.user = UserDict(uid=5, name="shilian", preferred_name="石蓮", descr=self.INTRO)
+
+    async def asyncTearDown(self):
+        config_loader.config_toml.clear()
+        config_loader.config_toml.update(self._saved)
+
+    async def _remember(self, *contents: str) -> list[str]:
+        """One turn whose reply notes `contents`; returns what the tool answered for each."""
+        calls = [_tool_call(f"c{i}", "remember", {"content": c}) for i, c in enumerate(contents)]
+        self.state.llm_api.llm_apis = [FakeClient([_resp(content="好～", tool_calls=calls)])]
+        await self.state.chat(self.persona, self.user, "嗨")
+        trace = self.state.traces.get(self.state.traces.headers()[0]["trace_id"])
+        return [t.result for t in trace.tool_calls]
+
+    def _notes(self) -> list[str]:
+        return [n.content for n in self.state.db.list_memory_notes(self.persona.uid)]
+
+    async def test_the_self_introduction_is_labelled_and_not_noted_again(self):
+        depth0 = self.state.build_prompt_layout(self.persona, self.user).depth0
+        self.assertIn("石蓮 的自我介紹（本人設定，每輪都會附上，不用記成筆記）：" + self.INTRO, depth0)
+        for _ in range(3):  # what happened live: the same intro, every turn
+            [result] = await self._remember("石蓮是資工系大三學生，養了一隻叫麻糬的貓")
+            self.assertEqual(result, "不用再記：這件事已經在自我介紹（每輪都會附上）裡了。")
+        self.assertEqual(self._notes(), [])
+
+    async def test_known_notes_pages_and_this_turn_count(self):
+        results = await self._remember("石蓮下週三要考微積分", "石蓮下週三要考微積分")  # twice in one reply
+        self.assertEqual(results[1], "不用再記：這件事已經在這輪已經記下的筆記裡了。")
+        self.assertIn("已經在待整理的筆記裡", (await self._remember("石蓮下週三考微積分"))[0])
+        self.state.db.commit_dream(self.persona.uid, [(user_subject(5), "# 石蓮：學生\n- 正在學吉他，F 和弦卡關")], [], [])
+        self.assertIn("已經在石蓮的記憶頁裡", (await self._remember("石蓮在學吉他，F 和弦一直卡關"))[0])
+        self.assertEqual(self._notes(), ["石蓮下週三要考微積分"])
+
+    async def test_updates_and_news_are_kept(self):
+        results = await self._remember("石蓮不喜歡吃漢堡了", "石蓮的貓麻糬生病了，在看獸醫")
+        self.assertEqual(results, ["已記下，之後整理記憶時會納入。"] * 2)
+        self.assertEqual(self._notes(), ["石蓮不喜歡吃漢堡了", "石蓮的貓麻糬生病了，在看獸醫"])
+
+    async def test_dedupe_can_be_turned_off(self):
+        config_loader.config_toml["memory"]["note_dedupe_threshold"] = 0
+        await self._remember("石蓮喜歡吃漢堡", "石蓮喜歡吃漢堡")
+        self.assertEqual(self._notes(), ["石蓮喜歡吃漢堡", "石蓮喜歡吃漢堡"])
 
 
 class TestPromptLayoutAndRouting(unittest.IsolatedAsyncioTestCase):

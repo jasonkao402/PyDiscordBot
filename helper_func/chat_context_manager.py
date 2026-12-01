@@ -22,8 +22,10 @@ from helper_func.long_term_memory import (
     SearchHit,
     build_dream_prompt,
     format_hits,
+    note_coverage,
     parse_dream_output,
     render_template,
+    split_page_entries,
 )
 from helper_func.prompt_preset import PromptLayout, build_layout, volatile_placeholders
 from helper_func.turn_trace import TraceRecorder, outcome
@@ -32,7 +34,7 @@ from persona_db.DatabaseModels import NOTE_PENDING, SHARED_SUBJECT, user_subject
 from persona_db.PersonaDatabase import DB_DEFAULT_PATH, PageConflictError, PersonaDatabase
 
 if TYPE_CHECKING:
-    from collections.abc import Coroutine
+    from collections.abc import Coroutine, Sequence
 
     from cog_dev.moderation import TrimedResponse
     from helper_func.turn_trace import TurnTrace
@@ -83,6 +85,7 @@ DEFAULT_MEMORY_RULES = """<記憶使用規則>
 - remember：使用者要你記住某件事，或某件事明顯值得記住時，寫一則筆記。
 - 需要用到多個工具時（例如查記憶，同時又要記筆記），在同一次回覆裡一起呼叫，不要分成好幾次。
 - remember 不需要等結果：如果這次只是記筆記、不用查記憶，就在同一則回覆裡直接把話說完。
+- <當下> 裡的時間、說話的人和自我介紹每輪都會附上，不要記成筆記；已經在記憶裡、也沒有變化的事，不用再記。
 記憶中標註「未確認」的內容，提起時用不確定的語氣。
 </記憶使用規則>"""
 # Tools whose result the model never needs: with reply text next to them, the turn ends without another request.
@@ -147,6 +150,8 @@ class _ToolSession:
             content = str(args.get("content", "")).strip()[:500]
             if not content:
                 return "（沒有內容可以記）"
+            if known_in := self.ctx.already_known(self.persona, self.user_dict, content, self.notes):
+                return f"不用再記：這件事已經在{known_in}裡了。"
             self.notes.append(content)
             return "已記下，之後整理記憶時會納入。"
         return f"（未知的工具：{name}）"
@@ -383,6 +388,30 @@ class ChatContextManager:
             return ""
         budget = int(mem_cfg("inject_user_chars", 1500))
         return f"<關於{user_dict.effective_name}的記憶>\n{_truncate(page.content, budget, self._search_hint())}\n</關於{user_dict.effective_name}的記憶>"
+
+    def already_known(self, persona: Persona, user_dict: UserDict, note: str, buffered: Sequence[str] = ()) -> str | None:
+        """Where a new `remember` note is already known, or None if it adds something.
+
+        The speaker's /setname self-introduction is in every request's depth 0, so the model kept noting it again on
+        every turn. Compared against: that self-introduction, notes already taken this turn, the persona's pending
+        notes, and the entries of the speaker's page and the shared page. [memory] note_dedupe_threshold = 0 turns
+        this off.
+        """
+        threshold = float(mem_cfg("note_dedupe_threshold", 0.7))
+        if threshold <= 0:
+            return None
+        sources: list[tuple[str, str]] = []
+        if user_dict.descr:
+            sources.append(("自我介紹（每輪都會附上）", user_dict.descr))
+        sources += [("這輪已經記下的筆記", n) for n in buffered]
+        sources += [("待整理的筆記", n.content) for n in self.db.list_memory_notes(persona.uid, status=NOTE_PENDING)]
+        for subject, label in ((user_subject(user_dict.uid), f"{user_dict.effective_name}的記憶頁"),
+                               (SHARED_SUBJECT, "共用記憶頁")):
+            page = self.db.get_memory_page(persona.uid, subject)
+            if page:
+                sources += [(label, entry) for entry in split_page_entries(page.content)]
+        names = (user_dict.effective_name, persona.persona_name)
+        return next((label for label, text in sources if note_coverage(note, text, names) >= threshold), None)
 
     def build_memory_context(self, persona: Persona, user_dict: UserDict) -> str:
         """Everything memory-related that one request sees (for debugging / tests)."""

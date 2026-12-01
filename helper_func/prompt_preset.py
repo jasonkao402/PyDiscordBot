@@ -37,8 +37,8 @@ class PromptLayout:
 
 def default_depth0(user_dict: UserDict) -> str:
     lines = [f"現在時間：{datetime.now(TWTZ).strftime('%Y/%m/%d %H:%M %a')}", f"正在說話的人：{user_dict.effective_name}"]
-    if user_dict.descr:
-        lines.append(f"{user_dict.effective_name} 的自我介紹：{user_dict.descr}")
+    if user_dict.descr:  # labelled, or the model notes it again every turn as if it were news
+        lines.append(f"{user_dict.effective_name} 的自我介紹（本人設定，每輪都會附上，不用記成筆記）：{user_dict.descr}")
     return "\n".join(lines)
 
 

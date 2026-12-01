@@ -166,8 +166,8 @@ chat logs ──► notes ──► memory pages ──► what the persona sees
 ```
 
 - **During a chat**, the persona has two tools:
-  - `search_memory`: searches its memory pages, notes and older chats by keyword.
-  - `remember`: writes a note.
+  - `search_memory`: searches its memory pages, notes and older chats by keyword. An entry whose own text matches ranks above one that matches only through its page or section heading.
+  - `remember`: writes a note. A note the persona already has is skipped, and the tool tells the model so. That covers the speaker's `/setname` self-introduction (sent every turn), notes taken earlier and not yet dreamed, and entries on the speaker's page or the shared page. Changes still get through (「不喜歡漢堡了」 isn't a copy of 「喜歡吃漢堡」). Tune it with `[memory] note_dedupe_threshold`; `0` turns it off.
 - **Dreaming** is a separate LLM pass. It runs after `summary_memory_range` new turns, when the persona has been idle for `dream_idle_minutes`, or on `/memo`. It checks notes against what was actually said, rejects wrong ones, and rewrites the pages. Every fact gets a date and is tagged 已確認 (confirmed) or 未確認 (unconfirmed).
 - **Each turn**, the persona sees a short index of everyone it knows plus the current speaker's page. Older details are found through `search_memory`.
 - **After a restart**, the persona reloads its recent conversation from the database.
