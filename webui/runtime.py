@@ -1,12 +1,14 @@
-"""What the dashboard needs from the running bot, plus the moderation websocket fan-out."""
+"""What the dashboard needs from the running bot, plus the live websocket fan-out."""
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from cog_dev.moderation import ActionState
+from helper_func.turn_trace import TraceRecorder
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -28,12 +30,25 @@ def allowed_hosts_for(bind_host: str) -> tuple[str, ...]:
     return (*LOCAL_HOSTS, bind_host)
 
 
-class ModerationHub:
-    """Pushes the pending-reply list to every open moderation websocket. Lives on the bot's event loop."""
+def envelope(kind: str, data: Any) -> str:
+    return json.dumps({"type": kind, "data": data}, ensure_ascii=False)
 
-    def __init__(self, pending: PendingMessageManager) -> None:
+
+class LiveHub:
+    """Pushes live updates to every open dashboard websocket. Lives on the bot's event loop.
+
+    Messages are {"type": ..., "data": ...}:
+      pending   the moderation queue (full list) on every change
+      inflight  the chat turns still running (full list) when one starts, changes phase or ends
+      trace     the header of a turn that just finished (details: GET /api/traces/{trace_id})
+    """
+
+    def __init__(self, pending: PendingMessageManager, traces: TraceRecorder) -> None:
         self.pending = pending
+        self.traces = traces
         self.sockets: set[WebSocket] = set()
+        self._send_lock = asyncio.Lock()  # FIFO: snapshots reach every socket in the order they were taken
+        self._tasks: set[asyncio.Task] = set()
 
     def snapshot(self) -> list[dict]:
         now = time.monotonic()
@@ -45,20 +60,38 @@ class ModerationHub:
             data.append(d)
         return data
 
-    async def send_snapshot(self, websocket: WebSocket) -> None:
-        await websocket.send_text(json.dumps(self.snapshot(), ensure_ascii=False))
+    async def send_hello(self, websocket: WebSocket) -> None:
+        """What a newly connected page needs right away; finished turns it loads from /api/traces."""
+        await websocket.send_text(envelope("pending", self.snapshot()))
+        await websocket.send_text(envelope("inflight", self.traces.in_flight()))
 
     async def push_snapshot(self) -> None:
         """PendingMessageManager.update_callback: called on every queue change, on the chat path."""
+        await self.broadcast("pending", self.snapshot())
+
+    def on_trace_change(self, kind: str, payload: Any) -> None:
+        """TraceRecorder.on_change. Synchronous and on the chat path, so it only schedules the push."""
         if not self.sockets:
             return
-        payload = json.dumps(self.snapshot(), ensure_ascii=False)
-        for websocket in list(self.sockets):
-            try:
-                await websocket.send_text(payload)
-            except Exception as e:  # a dead socket must never break moderation (this runs on the chat path)
-                print(f"[webui] dropping dead websocket: {e!r}")
-                self.sockets.discard(websocket)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self.broadcast(kind, payload))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def broadcast(self, kind: str, data: Any) -> None:
+        if not self.sockets:
+            return
+        payload = envelope(kind, data)
+        async with self._send_lock:
+            for websocket in list(self.sockets):
+                try:
+                    await websocket.send_text(payload)
+                except Exception as e:  # a dead socket must never break moderation or a chat turn
+                    print(f"[webui] dropping dead websocket: {e!r}")
+                    self.sockets.discard(websocket)
 
 
 @dataclass
@@ -66,8 +99,9 @@ class WebRuntime:
     pending: PendingMessageManager
     get_state: Callable[[], ChatContextManager | None]  # None while the bot is still starting
     allowed_hosts: tuple[str, ...] = LOCAL_HOSTS
+    traces: TraceRecorder = field(default_factory=TraceRecorder)  # shared with ChatContextManager(traces=...)
     started_at: float = field(default_factory=time.time)
-    hub: ModerationHub = field(init=False)
+    hub: LiveHub = field(init=False)
 
     def __post_init__(self) -> None:
-        self.hub = ModerationHub(self.pending)
+        self.hub = LiveHub(self.pending, self.traces)

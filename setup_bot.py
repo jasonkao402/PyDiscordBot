@@ -12,8 +12,9 @@ from discord.ext import commands
 
 from cog_dev import moderation
 from cog_dev.moderation import PendingMessageManager
-from config_loader import config_toml, load_toml
+from config_loader import cfg, config_toml, load_toml
 from helper_func.chat_context_manager import ChatContextManager
+from helper_func.turn_trace import TraceRecorder
 from webui.app import build_server
 
 logging.basicConfig(level=logging.INFO)
@@ -38,6 +39,8 @@ class MyBot(commands.Bot):
     def __init__(self):
         super().__init__(command_prefix="%", intents=discord.Intents.all())
         self._chat_state: ChatContextManager | None = None
+        # Created before the chat state, like the moderation queue: the dashboard starts first and reads it.
+        self.traces = TraceRecorder(limit=int(cfg("webui", "trace_limit", 200)))
         self.debug_guild_cache: discord.Guild | None = None
         self.debug_channel_cache: discord.PartialMessageable | None = None
 
@@ -83,7 +86,7 @@ class MyBot(commands.Bot):
 
     async def setup_hook(self):
         # 1. Attach shared state singleton
-        self._chat_state = ChatContextManager()
+        self._chat_state = ChatContextManager(traces=self.traces)
 
         # 2. Load preload cogs from config.toml
         for cog in self.bot_config.get("preload", []):
@@ -205,7 +208,7 @@ async def run_discord():
     # Run the dashboard in the same event loop
     host = config_toml.get("webui", {}).get("host", "localhost")
     port = config_toml.get("webui", {}).get("port", 8070)
-    server = build_server(pending_manager, client.chat_state_or_none, host=host, port=port)
+    server = build_server(pending_manager, client.chat_state_or_none, traces=client.traces, host=host, port=port)
     api_task = asyncio.create_task(server.serve())
 
     try:

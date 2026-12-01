@@ -25,3 +25,21 @@ export function el(tag, props = {}, ...children) {
     }
     return node;
 }
+
+/** Epoch seconds -> "14:03:27" in the browser's time zone. */
+export function fmtClock(epochSeconds) {
+    return new Date(epochSeconds * 1000).toLocaleTimeString('zh-TW', { hour12: false });
+}
+
+export function fmtSeconds(s) {
+    return s < 10 ? `${s.toFixed(1)} s` : `${Math.round(s)} s`;
+}
+
+/** 0.873 -> "87%"; null / undefined -> "–" (no data, e.g. no successful request yet). */
+export function fmtPercent(x) {
+    return x === null || x === undefined ? '–' : `${Math.round(x * 100)}%`;
+}
+
+export function fmtInt(n) {
+    return Number(n).toLocaleString('en-US');
+}

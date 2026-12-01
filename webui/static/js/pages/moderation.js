@@ -1,30 +1,21 @@
-// Moderation queue: live list over /ws, with send / hold & edit / reject. Ported from cog_dev/templates/index.html.
+// Moderation queue (the docked rail): send / hold & edit / reject. The list arrives as "pending" messages on the
+// page's websocket (main.js). Ported from cog_dev/templates/index.html.
 import { el } from '../dom.js';
 
 const ActionState = { DEFAULT: 0, COMPLETED: 1, HOLD: 2, REJECTED: 3 };
 
 /**
  * @param {HTMLElement} root
- * @param {{onStatus?: (live: boolean) => void, onCount?: (n: number) => void}} hooks
+ * @param {{onCount?: (n: number) => void}} hooks
+ * @returns {{render: (messages: object[]) => void}}
  */
-export function mountModeration(root, { onStatus = () => {}, onCount = () => {} } = {}) {
+export function mountModeration(root, { onCount = () => {} } = {}) {
     const empty = el('p', { class: 'muted', text: '目前沒有待審的回覆。' });
     const queue = el('div', { class: 'queue' });
     root.append(empty, queue);
 
     const cards = new Map();   // uid -> card element
     const timers = new Map();  // uid -> { start, duration, state } for the visual countdown
-
-    function connect() {
-        const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-        const ws = new WebSocket(`${proto}://${location.host}/ws`);
-        ws.addEventListener('open', () => onStatus(true));
-        ws.addEventListener('message', (event) => render(JSON.parse(event.data)));
-        ws.addEventListener('close', () => {
-            onStatus(false);
-            setTimeout(connect, 2000);
-        });
-    }
 
     function render(messages) {
         const live = new Set(messages.map((m) => m.uid));
@@ -148,6 +139,6 @@ export function mountModeration(root, { onStatus = () => {}, onCount = () => {} 
         }
     }
 
-    connect();
     requestAnimationFrame(tick);
+    return { render };
 }

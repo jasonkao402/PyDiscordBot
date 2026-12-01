@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
     from cog_dev.moderation import PendingMessageManager
     from helper_func.chat_context_manager import ChatContextManager
+    from helper_func.turn_trace import TraceRecorder
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -50,6 +51,7 @@ def create_app(runtime: WebRuntime) -> FastAPI:
     app = FastAPI(title="Hachia dashboard", redoc_url=None)
     app.state.runtime = runtime
     runtime.pending.update_callback = runtime.hub.push_snapshot
+    runtime.traces.on_change = runtime.hub.on_trace_change
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(runtime.allowed_hosts))
     app.include_router(moderation.router)
     app.include_router(status_router)
@@ -66,11 +68,16 @@ def build_server(
     pending: PendingMessageManager,
     get_state: Callable[[], ChatContextManager | None],
     *,
+    traces: TraceRecorder,
     host: str,
     port: int,
 ) -> uvicorn.Server:
-    """The uvicorn server every entry point runs. Pass the app object: an import string would re-import modules."""
+    """The uvicorn server every entry point runs. Pass the app object: an import string would re-import modules.
+
+    `traces` must be the recorder the ChatContextManager writes to (it is created first, like `pending`, because
+    the server starts before the chat state exists).
+    """
     if host not in LOCAL_HOSTS:
         print(f"[webui] warning: host={host!r} exposes the dashboard, which has no login, beyond this machine")
-    runtime = WebRuntime(pending=pending, get_state=get_state, allowed_hosts=allowed_hosts_for(host))
+    runtime = WebRuntime(pending=pending, get_state=get_state, allowed_hosts=allowed_hosts_for(host), traces=traces)
     return uvicorn.Server(uvicorn.Config(create_app(runtime), host=host, port=port, log_level="info"))

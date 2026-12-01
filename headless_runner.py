@@ -23,6 +23,7 @@ from cog_dev import moderation
 from cog_dev.moderation import PendingMessageManager
 from config_loader import cfg
 from helper_func.chat_context_manager import ChatContextManager
+from helper_func.turn_trace import TraceRecorder
 from helper_func.utilFunc import UserDict
 from persona_db.DatabaseModels import SHARED_SUBJECT, user_subject
 from persona_db.PersonaDatabase import DiscordUser, Persona
@@ -154,12 +155,13 @@ async def fake_cog_chatbot(state: ChatContextManager):
 async def main():
     pending_manager = PendingMessageManager()
     moderation.pending_manager = pending_manager
-    state = ChatContextManager(db_path=os.environ.get("HEADLESS_DB") or None)
+    traces = TraceRecorder(limit=int(cfg("webui", "trace_limit", 200)))
+    state = ChatContextManager(db_path=os.environ.get("HEADLESS_DB") or None, traces=traces)
 
     bot_task = asyncio.create_task(fake_cog_chatbot(state))
 
     # Run the dashboard in the same event loop
-    server = build_server(pending_manager, lambda: state, host=cfg("webui", "host", "localhost"),
+    server = build_server(pending_manager, lambda: state, traces=traces, host=cfg("webui", "host", "localhost"),
                           port=cfg("webui", "port", 8070))
     api_task = asyncio.create_task(server.serve())
 

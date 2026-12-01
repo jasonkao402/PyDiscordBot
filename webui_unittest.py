@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import unittest
 from pathlib import Path
@@ -19,8 +20,9 @@ from starlette.testclient import WebSocketDenialResponse  # ruff: ignore[module-
 from starlette.websockets import WebSocketDisconnect  # ruff: ignore[module-import-not-at-top-of-file]
 
 from cog_dev.moderation import ActionState, PendingMessage, PendingMessageManager  # ruff: ignore[module-import-not-at-top-of-file]
+from helper_func.turn_trace import TraceRecorder  # ruff: ignore[module-import-not-at-top-of-file]
 from webui.app import STATIC_DIR, create_app  # ruff: ignore[module-import-not-at-top-of-file]
-from webui.runtime import LOCAL_HOSTS, ModerationHub, WebRuntime, allowed_hosts_for  # ruff: ignore[module-import-not-at-top-of-file]
+from webui.runtime import LOCAL_HOSTS, LiveHub, WebRuntime, allowed_hosts_for  # ruff: ignore[module-import-not-at-top-of-file]
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -33,11 +35,28 @@ EVIL = {"origin": "http://evil.example"}
 XSS_NAME = "<img src=x onerror=alert(1)>"
 
 
-def _app(state: ChatContextManager | None = None, window: float = 60.0) -> tuple[FastAPI, WebRuntime]:
+def _app(state: ChatContextManager | None = None, window: float = 60.0,
+         traces: TraceRecorder | None = None) -> tuple[FastAPI, WebRuntime]:
     pending = PendingMessageManager()
     pending.window = window
-    runtime = WebRuntime(pending=pending, get_state=lambda: state)
+    runtime = WebRuntime(pending=pending, get_state=lambda: state, traces=traces or TraceRecorder())
     return create_app(runtime), runtime
+
+
+class _Socket:
+    """Stands in for a websocket in hub tests."""
+
+    def __init__(self, *, dead: bool = False) -> None:
+        self.dead, self.sent = dead, []
+
+    async def send_text(self, text: str) -> None:
+        if self.dead:
+            msg = "gone"
+            raise RuntimeError(msg)
+        self.sent.append(text)
+
+    def messages(self) -> list[dict]:
+        return [json.loads(text) for text in self.sent]
 
 
 class TestPageAndSecurity(unittest.TestCase):
@@ -62,9 +81,10 @@ class TestPageAndSecurity(unittest.TestCase):
     def test_status_before_the_bot_is_ready(self):
         self.assertEqual(self.client.get("/api/status").json()["ready"], False)
 
-    def test_ws_sends_the_current_queue_on_connect(self):
+    def test_ws_sends_the_current_state_on_connect(self):
         with self.client.websocket_connect(WS_URL, headers={"origin": BASE}) as ws:
-            self.assertEqual(ws.receive_json(), [])
+            self.assertEqual(ws.receive_json(), {"type": "pending", "data": []})
+            self.assertEqual(ws.receive_json(), {"type": "inflight", "data": []})
             self.assertEqual(len(self.runtime.hub.sockets), 1)
         self.assertEqual(len(self.runtime.hub.sockets), 0)
 
@@ -163,23 +183,58 @@ class TestModerationActions(unittest.IsolatedAsyncioTestCase):
         task.cancel()
 
     async def test_dead_socket_does_not_break_the_queue(self):
-        class Socket:
-            def __init__(self, *, dead: bool):
-                self.dead, self.sent = dead, []
-
-            async def send_text(self, text: str) -> None:
-                if self.dead:
-                    msg = "gone"
-                    raise RuntimeError(msg)
-                self.sent.append(text)
-
-        hub: ModerationHub = self.runtime.hub
-        alive, dead = Socket(dead=False), Socket(dead=True)
+        hub: LiveHub = self.runtime.hub
+        alive, dead = _Socket(), _Socket(dead=True)
         hub.sockets.update({alive, dead})
         task = await self._enqueue()  # moderate() pushes through update_callback
         self.assertEqual(hub.sockets, {alive})
-        self.assertIn("原文", alive.sent[-1])
+        [message] = alive.messages()
+        self.assertEqual(message["type"], "pending")
+        self.assertEqual(message["data"][0]["content"], "原文")
         task.cancel()
+
+
+class TestLiveTraces(unittest.IsolatedAsyncioTestCase):
+    """Turn traces reach open pages in order: running list, then the finished header, then the empty running list."""
+
+    async def asyncSetUp(self):
+        self.app, self.runtime = _app()
+        self.hub: LiveHub = self.runtime.hub
+        self.traces = self.runtime.traces
+
+    async def _drain(self) -> None:
+        while self.hub._tasks:
+            await asyncio.gather(*self.hub._tasks)
+
+    async def test_running_then_finished_turn_is_pushed_in_order(self):
+        page = _Socket()
+        self.hub.sockets.add(page)
+        trace = self.traces.start("1001", persona_uid=1, persona_name="小橘", user_uid=2**60 + 1, user_name=XSS_NAME,
+                                  message="hi")
+        trace.set_phase("LLM request 1")
+        self.traces.finish(trace, "ok", reply="喵")
+        await self._drain()
+        kinds = [(m["type"], len(m["data"]) if m["type"] == "inflight" else m["data"]["status"]) for m in page.messages()]
+        self.assertEqual(kinds, [("inflight", 1), ("inflight", 1), ("trace", "ok"), ("inflight", 0)])
+        running = page.messages()[1]["data"][0]
+        self.assertEqual((running["phase"], running["user_uid"], running["user_name"]),
+                         ("LLM request 1", str(2**60 + 1), XSS_NAME))
+
+    async def test_no_page_open_means_no_work_and_a_dead_page_is_dropped(self):
+        trace = self.traces.start("1", persona_uid=1, persona_name="p", user_uid=1, user_name="u", message="m")
+        self.assertEqual(self.hub._tasks, set())  # nobody listening: nothing scheduled
+        dead = _Socket(dead=True)
+        self.hub.sockets.add(dead)
+        self.traces.finish(trace, "ok")
+        await self._drain()
+        self.assertEqual(self.hub.sockets, set())
+
+    def test_ws_hello_includes_turns_in_flight(self):
+        self.traces.start("7", persona_uid=1, persona_name="p", user_uid=1, user_name="u", message="m")
+        with TestClient(self.app, base_url=BASE).websocket_connect(WS_URL) as ws:
+            ws.receive_json()  # pending
+            inflight = ws.receive_json()
+        self.assertEqual([t["trace_id"] for t in inflight["data"]], ["7"])
 
 
 if __name__ == "__main__":

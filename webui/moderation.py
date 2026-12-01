@@ -1,4 +1,5 @@
-"""Moderation queue: websocket push + send / hold / edit / reject actions. URLs are unchanged from cog_dev/web_api.py."""
+"""The live websocket (moderation queue + turns in flight) and the send / hold / edit / reject actions.
+Action URLs are unchanged from cog_dev/web_api.py."""
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect, status
@@ -16,7 +17,7 @@ class EditSubmit(BaseModel):
 
 
 @router.websocket("/ws")
-async def moderation_ws(websocket: WebSocket, runtime: RuntimeDep) -> None:
+async def live_ws(websocket: WebSocket, runtime: RuntimeDep) -> None:
     if not same_origin(websocket):
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)  # before accept: the handshake gets a 403
         return
@@ -24,7 +25,7 @@ async def moderation_ws(websocket: WebSocket, runtime: RuntimeDep) -> None:
     hub = runtime.hub
     hub.sockets.add(websocket)
     try:
-        await hub.send_snapshot(websocket)  # only the new socket needs the current list
+        await hub.send_hello(websocket)  # only the new socket needs the current state
         while True:
             await websocket.receive_text()  # keep-alive; updates are pushed by the hub
     except WebSocketDisconnect:
