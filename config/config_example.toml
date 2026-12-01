@@ -1,4 +1,5 @@
 [discord_bot]
+token = "EXAMPLE_DISCORD_TOKEN"
 debug_channel_id = -1
 debug_guild_id = -1
 activity = "正在殺蟲...(debugging...)"
@@ -95,18 +96,23 @@ ban_list = [
     -1,
 ]
 
-[api_token]
-discord = "EXAMPLE_DISCORD_TOKEN"
-
 [api_token.deepseek]
 model = "EXAMPLE_MODEL_deepseek-v4.1-flash-1017"
 url = "https://api.deepseek.com"
 keys = ["EXAMPLE_DEEPSEEK_API_KEY"]
+billing = "token"
+
+[api_token.some_relay]
+model = "claude-sonnet-4-6"
+url = "https://relay.example.com/v1"
+keys = ["EXAMPLE_RELAY_KEY"]
+billing = "request" # 依次計費（每次請求固定扣 1 次額度）
 
 [api_token.openrouter]
 model = "EXAMPLE_MODEL_deepseek-v4.1-flash-1017"
 url = "https://openrouter.ai/api/v1"
 keys = ["EXAMPLE_OPENROUTER_API_KEY"]
+billing = "token"
 # Per-provider request fields. Reasoning off makes chat about half as expensive (the strict default memory
 # rules keep tool use reliable); pinning one endpoint keeps the prefix cache hitting; usage returns the cost.
 [api_token.openrouter.extra_body]
@@ -119,9 +125,10 @@ provider = { order = ["wafer/mxfp4"], allow_fallbacks = false }
 model = "EXAMPLE_MODEL_jev-latest"
 url = "https://api.typesafe.ai"
 keys = ["EXAMPLE_JEV_API_KEY"]
-compression = "zstd"   # request compression; omit / false for servers without zstd support (e.g. local Jev)
+compression = "zstd"
 
 [api_token.jev_local]
 model = "EXAMPLE_MODEL_jev-latest"
 url = "http://localhost:8017"
 keys = ["EXAMPLE_JEV_LOCAL_API_KEY"]
+compression = "zstd"
