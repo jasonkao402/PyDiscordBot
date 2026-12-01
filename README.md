@@ -203,13 +203,19 @@ Measured on test data: `deepseek/deepseek-v4.1-flash-1017` on OpenRouter, with r
 ## Optional extras
 
 ### Dashboard (http://localhost:8070)
-A developer monitor for answering "why did she reply that?". It has three parts:
+A developer monitor for answering "why did she reply that?". It has four parts:
 
 - **Turns.** Every chat turn since the bot started, failed ones included, newest first. Turns still running show up as live lines (for example `tool search_memory · 3.4 s` or `moderation · 7.9 s`), so a hung API call is visible. Click a turn to see:
   - every LLM request: tokens, cached tokens and cache-hit rate, latency, cost, errors
   - every tool call with its full result (the Discord debug line only gets 120 characters)
   - the prompt: the depth-0 block, the memory that was injected, and whether the system prompt is byte-identical to the previous turn (✅). A ⚠️ means the provider's prefix cache misses, and a diff shows what changed.
 - **Health strip** (top bar). Today's requests per model against `[usage.daily_limits]`, plus the chat cache-hit rate over the last hour. Set `billing = "token"` or `"request"` on each `[api_token.<name>]`: request-billed models show count / limit, token-billed ones show $. A model with no `billing` gets a ⚠️ and shows both.
+- **Memory** (read-only). Pick a persona to see:
+  - where consolidation stands: unconsolidated turns vs. the dream threshold, pending notes, dreaming or backing off
+  - the memory index every request's system prompt carries
+  - each memory page with its version history and diffs
+  - the notes, filterable by status (pending, integrated, rejected, with the dream's reason)
+  - a search box that runs the persona's real `search_memory`, showing what the model would read. Use it to find out why a memory wasn't found.
 - **Moderation rail.** It appears on the right whenever a reply is waiting. Admins can send it immediately, hold it, edit it, or reject it; rejected replies are never posted or remembered. To change the 6-second wait, edit `TIME_WINDOW` in `cog_dev/moderation.py`.
 
 Traces live in memory only (`[webui] trace_limit`, default 200 turns) and are gone after a restart. Once you use the dashboard, `[discord_bot] turn_debug = false` stops the per-turn tool/token lines in the Discord debug channel. Quota alerts and the thinking link still post there.
@@ -282,7 +288,7 @@ uv run ruff check .
 | `helper_func/turn_trace.py` | Per-turn traces for the dashboard (in memory, since boot) |
 | `persona_db/` | SQLite repositories and schema migrations (`DDL.txt` documents the schema) |
 | `cog_dev/` | Moderation queue (`moderation.py`) |
-| `webui/` | Dashboard: FastAPI app (`app.py`), live websocket + moderation routes, `/api/traces`, `/api/health`, static page (`static/`, no build step) |
+| `webui/` | Dashboard: FastAPI app (`app.py`), live websocket + moderation routes, `/api/traces`, `/api/health`, `/api/memory` (read-only), static page (`static/`, no build step) |
 | `fake_config.py` · `fake_llm.py` | Offline config (fake LLM provider) and a scripted fake OpenAI client, shared by the tests |
 | `webui_dev.py` | Dashboard dev server on synthetic data (port 8071) |
 | `peek_screen/` | OBS frame-grid service |

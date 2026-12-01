@@ -108,6 +108,43 @@ table.requests th { color: var(--muted); font-weight: normal; }
 table.requests td.model, table.requests td.error, table.requests th:nth-child(3), table.requests th:last-child { text-align: left; }
 table.requests tr.failed td { color: var(--red); }
 
+/* ---- memory page */
+.btn-plain { background: var(--surface); color: var(--text); border: 1px solid var(--line); font-weight: normal; padding: 4px 12px; }
+.btn-plain:disabled { opacity: 0.5; cursor: wait; }
+.memory-layout { display: grid; grid-template-columns: minmax(200px, 260px) minmax(0, 1fr); gap: 20px; align-items: start; }
+@media (max-width: 800px) { .memory-layout { grid-template-columns: minmax(0, 1fr); } }
+.persona-list { display: flex; flex-direction: column; gap: 6px; }
+.persona-card {
+    display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border-radius: 6px;
+    background: var(--surface); color: var(--text); text-decoration: none; border-left: 3px solid transparent;
+}
+.persona-card:hover { background: var(--line); }
+.persona-card.active { border-left-color: var(--accent); }
+.persona-card .chip { align-self: flex-start; }
+.persona-counts { display: flex; flex-wrap: wrap; gap: 8px; font-size: 0.82em; }
+.persona-title { margin: 0 0 4px; color: var(--accent); }
+.pill-row { display: flex; flex-wrap: wrap; gap: 8px; font-size: 0.9em; }
+.memory-page { background: var(--surface); border-radius: 6px; padding: 10px 12px; margin-bottom: 10px; }
+.page-head { margin-bottom: 6px; }
+.memory-page .btn-plain { margin-top: 8px; }
+.page-version { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); }
+.note-list { display: flex; flex-direction: column; gap: 4px; }
+.note-row {
+    display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto; gap: 10px; align-items: baseline;
+    padding: 6px 10px; background: var(--surface); border-radius: 4px;
+}
+.note-content { word-break: break-word; }
+.chip.note-pending { background: var(--yellow); }
+.chip.note-integrated { background: var(--green); }
+.chip.note-rejected { background: var(--red); }
+.search-input { flex: 1; min-width: 200px; }
+.search-results { margin-top: 10px; }
+table.hits td.hit-text { text-align: left; white-space: pre-wrap; min-width: 240px; }
+@media (max-width: 700px) {
+    .note-row { grid-template-columns: auto minmax(0, 1fr); }
+    .note-content, .note-row .time { grid-column: 1 / -1; }
+}
+
 /* ---- health strip */
 .pill {
     padding: 2px 10px; border-radius: 10px; background: var(--surface); color: var(--text);

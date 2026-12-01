@@ -7,6 +7,7 @@ import asyncio
 import copy
 import json
 import re
+import tempfile
 import unittest
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -21,8 +22,10 @@ from fastapi.testclient import TestClient  # ruff: ignore[module-import-not-at-t
 from starlette.testclient import WebSocketDenialResponse  # ruff: ignore[module-import-not-at-top-of-file]
 from starlette.websockets import WebSocketDisconnect  # ruff: ignore[module-import-not-at-top-of-file]
 
+import seed_test_persona  # ruff: ignore[module-import-not-at-top-of-file]
 from cog_dev.moderation import ActionState, PendingMessage, PendingMessageManager  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.chat_context_manager import ChatContextManager  # ruff: ignore[module-import-not-at-top-of-file]
+from helper_func.long_term_memory import format_hits  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.turn_trace import TraceRecorder  # ruff: ignore[module-import-not-at-top-of-file]
 from webui.app import STATIC_DIR, create_app  # ruff: ignore[module-import-not-at-top-of-file]
 from webui.runtime import LOCAL_HOSTS, LiveHub, WebRuntime, allowed_hosts_for  # ruff: ignore[module-import-not-at-top-of-file]
@@ -301,6 +304,93 @@ class TestTraceAndHealthApi(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((models["mystery-model"]["billing"], models["mystery-model"]["cost"]), ("unknown", 0.0))
         self.assertEqual((models["quota-only"]["requests"], models["quota-only"]["limit"]), (0, 50))
         await state.cleanup()
+
+
+class TestMemoryApi(unittest.IsolatedAsyncioTestCase):
+    """The memory page's API on seed_test_persona's data (a temp file DB): read-only, plus the search probe."""
+
+    async def asyncSetUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        path = Path(self._tmp.name) / "seed.db"
+        self.pid, _admin = seed_test_persona.seed(path)
+        self.state = ChatContextManager(db_path=str(path))
+        seed_test_persona.add_memory_history(self.state.db, self.pid)
+        self.app, self.runtime = _app(state=self.state)
+        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url=BASE)
+
+    async def asyncTearDown(self):
+        await self.client.aclose()
+        await self.state.cleanup()
+        self.state.db._conn.close()
+        self._tmp.cleanup()
+
+    async def _get(self, path: str, **params: object) -> dict | list:
+        r = await self.client.get(path, params=params)
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()
+
+    async def test_waits_for_the_bot(self):
+        app, _ = _app()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE) as client:
+            self.assertEqual((await client.get("/api/memory/personas")).status_code, 503)
+
+    async def test_persona_list(self):
+        [persona] = await self._get("/api/memory/personas")
+        self.assertEqual((persona["uid"], persona["name"], persona["pages"]), (self.pid, "小橘（測試）", 2))
+        self.assertEqual(persona["notes"], {"pending": 1, "integrated": 1, "rejected": 1})
+        self.assertIsInstance(persona["owner_uid"], str)
+        self.assertEqual(set(persona["dream"]), {"unconsolidated", "threshold", "auto_dream", "dreaming", "backoff",
+                                                 "should_dream"})
+
+    async def test_persona_detail(self):
+        detail = await self._get(f"/api/memory/personas/{self.pid}")
+        self.assertEqual([p["label"] for p in detail["pages"]], ["共用（頻道）", "小明"])  # shared page first
+        ming = detail["pages"][1]
+        self.assertEqual((ming["user_uid"], ming["version"]), ("1001", 2))
+        self.assertIn("考完微積分期中考", ming["content"])
+        self.assertIn("我認識的人", detail["memory_index"])
+        self.assertEqual(detail["notes"][0]["content"], "小明最喜歡吃芒果冰")  # newest first
+        rejected = next(n for n in detail["notes"] if n["status"] == "rejected")
+        self.assertEqual((rejected["user_name"], rejected["user_uid"]), ("小明", "1001"))
+        self.assertIn("芒果過敏", rejected["reason"])
+        self.assertIn("小明", [s["name"] for s in detail["speakers"]])
+
+    async def test_page_history_newest_first_with_diffs(self):
+        detail = await self._get(f"/api/memory/personas/{self.pid}")
+        ming = detail["pages"][1]
+        history = await self._get(f"/api/memory/personas/{self.pid}/pages/{ming['page_uid']}/history")
+        self.assertEqual([(v["version"], v["current"]) for v in history], [(2, True), (1, False)])
+        self.assertIn("+- 2026-12-02（三）考完微積分期中考", history[0]["diff"])
+        self.assertIn("-- 2026-12-02（三）微積分期中考，最近都在準備", history[0]["diff"])
+        self.assertEqual(history[1]["diff"], "")  # the first version has nothing before it
+
+    async def test_search_probe_matches_the_tool(self):
+        result = await self._get(f"/api/memory/personas/{self.pid}/search", q="小明 芒果 過敏")
+        self.assertEqual(result["hits"][0]["kind"], "page")
+        self.assertIn("芒果", result["hits"][0]["text"])
+        persona = self.state.db.get_persona_no_check(self.pid)
+        self.assertEqual(result["formatted"], format_hits(self.state.search_memory(persona, "小明 芒果 過敏")))
+        self.assertLessEqual(len(result["hits"]), 3)  # production top-k (retrieval_memory_range) unless k is set
+        wider = await self._get(f"/api/memory/personas/{self.pid}/search", q="美式", k=10, speaker_uid="1001")
+        self.assertEqual(wider["speaker"], "小明")
+        self.assertGreater(len(wider["hits"]), 3)
+
+    async def test_bad_input(self):
+        search = f"/api/memory/personas/{self.pid}/search"
+        for params in ({"q": ""}, {"q": "x" * 201}, {"q": "x", "k": 0}, {"q": "x", "k": 21},
+                       {"q": "x", "speaker_uid": "abc"}):
+            self.assertEqual((await self.client.get(search, params=params)).status_code, 422, params)
+        self.assertEqual((await self.client.get("/api/memory/personas/999")).status_code, 404)
+        self.assertEqual((await self.client.get(f"/api/memory/personas/{self.pid}/pages/999/history")).status_code,
+                         404)
+
+    async def test_nothing_writes_to_the_database(self):
+        before = self.state.db._conn.total_changes
+        detail = await self._get(f"/api/memory/personas/{self.pid}")
+        await self._get("/api/memory/personas")
+        await self._get(f"/api/memory/personas/{self.pid}/pages/{detail['pages'][1]['page_uid']}/history")
+        await self._get(f"/api/memory/personas/{self.pid}/search", q="吉他")
+        self.assertEqual(self.state.db._conn.total_changes, before)
 
 
 if __name__ == "__main__":

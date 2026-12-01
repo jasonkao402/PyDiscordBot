@@ -108,6 +108,17 @@ class PersonaRepository(SQLiteRepository):
             row = cursor.fetchone()
             return _persona_from_row(row) if row else None
 
+    def list_all(self) -> list[Persona]:
+        """Every persona, no permission filter (the local admin dashboard), lowest uid first."""
+        with self.connection() as conn:
+            cursor = conn.execute("""
+                SELECT uid, persona_name, content, owner_uid, is_public, allowed_role_ids,
+                    created_at, updated_at, last_interaction_recv_at, interaction_count
+                FROM personas
+                ORDER BY uid
+            """)
+            return [_persona_from_row(row) for row in cursor.fetchall()]
+
     def list_visible_for_user(self, user_uid: int, user_role_ids: set[int] | None = None) -> list[Persona]:
         if user_role_ids is None:
             user_role_ids = set()

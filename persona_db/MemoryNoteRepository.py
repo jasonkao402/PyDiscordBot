@@ -66,19 +66,26 @@ class MemoryNoteRepository(SQLiteRepository):
             row = cursor.fetchone()
             return _note_from_row(row) if row else None
 
-    def list_by_persona(self, persona_uid: int, status: str | None = None, limit: int | None = None) -> list[MemoryNote]:
+    def list_by_persona(self, persona_uid: int, status: str | None = None, limit: int | None = None,
+                        *, newest_first: bool = False) -> list[MemoryNote]:
         query = f"SELECT {_COLUMNS} FROM memory_notes WHERE persona_uid = ?"
         params: list = [persona_uid]
         if status is not None:
             query += " AND status = ?"
             params.append(status)
-        query += " ORDER BY note_uid ASC"
+        query += " ORDER BY note_uid DESC" if newest_first else " ORDER BY note_uid ASC"
         if limit is not None:
             query += " LIMIT ?"
             params.append(limit)
         with self.connection() as conn:
             cursor = conn.execute(query, params)
             return [_note_from_row(row) for row in cursor.fetchall()]
+
+    def count_by_status(self, persona_uid: int) -> dict[str, int]:
+        with self.connection() as conn:
+            cursor = conn.execute(
+                "SELECT status, COUNT(*) FROM memory_notes WHERE persona_uid = ? GROUP BY status", (persona_uid,))
+            return dict(cursor.fetchall())
 
     def pending_personas(self) -> list[int]:
         with self.connection() as conn:

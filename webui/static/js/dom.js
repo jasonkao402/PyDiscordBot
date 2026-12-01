@@ -43,3 +43,17 @@ export function fmtPercent(x) {
 export function fmtInt(n) {
     return Number(n).toLocaleString('en-US');
 }
+
+/** A unified diff as a <pre>: added lines green, removed lines red (classes add / del). */
+export function diffPre(diff) {
+    return el('pre', { class: 'diff' }, ...diff.split('\n').map((line) => el('span', {
+        class: line.startsWith('+') && !line.startsWith('+++') ? 'add'
+            : line.startsWith('-') && !line.startsWith('---') ? 'del' : '',
+        text: `${line}\n`,
+    })));
+}
+
+/** "2026-12-02T14:03:27.123+08:00" -> "2026-12-02 14:03" (stored timestamps already carry their zone). */
+export function fmtStamp(iso) {
+    return iso ? iso.slice(0, 16).replace('T', ' ') : '–';
+}

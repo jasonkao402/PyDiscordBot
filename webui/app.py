@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from webui import health, moderation, traces
+from webui import health, memory, moderation, traces
 from webui.deps import RuntimeDep
 from webui.runtime import LOCAL_HOSTS, WebRuntime, allowed_hosts_for
 
@@ -57,6 +57,7 @@ def create_app(runtime: WebRuntime) -> FastAPI:
     app.include_router(status_router)
     app.include_router(traces.router)
     app.include_router(health.router)
+    app.include_router(memory.router)
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
     @app.get("/", include_in_schema=False)

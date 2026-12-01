@@ -11,7 +11,7 @@
 <body>
     <header id="strip">
         <span class="brand">Hachia dev monitor</span>
-        <nav id="nav"><a href="#turns" data-view="turns">Turns</a></nav>
+        <nav id="nav"><a href="#turns" data-view="turns">Turns</a><a href="#memory" data-view="memory">Memory</a></nav>
         <div id="health" class="health"></div>
         <div id="ws-status"><span class="status-dot"></span><span id="ws-text">Disconnected</span></div>
     </header>
@@ -19,6 +19,7 @@
     <div id="layout">
         <main id="views">
             <section id="turns" class="view"></section>
+            <section id="memory" class="view" hidden></section>
         </main>
         <aside id="rail" class="rail" hidden>
             <h3 class="rail-title">待審回覆 <span id="pending-count" class="count"></span></h3>

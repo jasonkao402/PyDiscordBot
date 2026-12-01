@@ -514,6 +514,17 @@ class ChatContextManager:
         threshold = int(cfg("llm_model", "summary_memory_range", 14))
         return self.db.count_unconsolidated_interactions(persona_uid) >= threshold
 
+    def dream_status(self, persona_uid: int) -> dict[str, Any]:
+        """Where a persona's consolidation stands (the dashboard's memory page)."""
+        return {
+            "unconsolidated": self.db.count_unconsolidated_interactions(persona_uid),
+            "threshold": int(cfg("llm_model", "summary_memory_range", 14)),
+            "auto_dream": bool(mem_cfg("auto_dream", True)),
+            "dreaming": self.is_dreaming(persona_uid),
+            "backoff": self._in_backoff(persona_uid),
+            "should_dream": self.should_dream(persona_uid),
+        }
+
     def is_dreaming(self, persona_uid: int) -> bool:
         lock = self._dream_locks.get(persona_uid)
         return bool(lock and lock.locked())

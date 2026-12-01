@@ -8,7 +8,9 @@ A fake LLM (no network) answers every turn: often a search_memory / remember rou
 cached tokens and now and then an API error. Turns go through the real ChatContextManager.chat() and the moderation
 queue, so the trace list, the in-flight lines and the moderation rail all move. One user is named
 `<img src=x onerror=alert(1)>`, which must show up as plain text. Before the 5th turn the persona card changes once,
-so that turn shows the prefix-changed diff. The DB is seed_test_persona's data in a temp dir, deleted on exit.
+so that turn shows the prefix-changed diff. A `remember` turn answers with text next to the call, so it costs 1
+request. The DB is seed_test_persona's data (plus `add_memory_history`: a second version of 小明's page and notes
+in every status, for the Memory view) in a temp dir, deleted on exit.
 """
 from __future__ import annotations
 
@@ -38,7 +40,7 @@ from fake_llm import resp, tool_call  # ruff: ignore[module-import-not-at-top-of
 from helper_func.chat_context_manager import ChatContextManager  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.turn_trace import TraceRecorder  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.utilFunc import UserDict  # ruff: ignore[module-import-not-at-top-of-file]
-from seed_test_persona import HUA, MING, seed  # ruff: ignore[module-import-not-at-top-of-file]
+from seed_test_persona import HUA, MING, add_memory_history, seed  # ruff: ignore[module-import-not-at-top-of-file]
 from webui.app import build_server  # ruff: ignore[module-import-not-at-top-of-file]
 
 XSS_USER = (2**60 + 7, "xss", "<img src=x onerror=alert(1)>")  # also past 2^53: must stay a string in JS
@@ -151,6 +153,7 @@ async def main(args: argparse.Namespace) -> None:
         plan: dict = {}
         state.llm_api.llm_apis = [DevClient(plan)]
         seed_usage(state)
+        add_memory_history(state.db, persona_uid)  # page history + notes in every status for the Memory view
         holder["state"] = state
         chat_task = asyncio.create_task(chat_forever(state, persona_uid, admin_uid, plan, args.every))
         done, _ = await asyncio.wait({api_task, chat_task}, return_when=asyncio.FIRST_COMPLETED)

@@ -12,7 +12,8 @@ _Last updated 2026-12-01 · branch `master`; the dashboard turn debugger (phases
   - Also done: the `backfill_memory_pages.py` history tool, README rewrite, cost experiments on OpenRouter.
   - Config format change (2026-11-30): model ids moved into `[api_token.<name>] model`.
   - Dashboard as a developer monitor (2026-12-01): turn debugger, billing-aware health strip, docked moderation rail, `webui_dev.py`.
-  - Tests: 140 offline unit tests (`db_unittest.py`, `memory_unittest.py`, `webui_unittest.py`) pass, apart from one timing flake (section 5).
+  - Fewer requests per tool turn (2026-12-02): `[api_token.<name>] parallel_tool_calls` (sent only next to `tools`) and `[memory] remember_inline` (reply text + only `remember` = 1 request). Read-only Memory page in the dashboard.
+  - Tests: 154 offline unit tests (`db_unittest.py`, `memory_unittest.py`, `webui_unittest.py`) pass, apart from one timing flake (section 5).
 
 ## 2. Team and roles
 | Who | Role | Strengths / boundaries |
@@ -72,6 +73,8 @@ _Last updated 2026-12-01 · branch `master`; the dashboard turn debugger (phases
 | Trailing system message for depth 0 | rejected | some gateways move it to the front |
 | One-by-one sliding window | rejected | defeats the prefix cache |
 | Moderation HOLD timeout and web-UI auth | deferred | owner did not pick that track |
+| Pre-retrieval into depth0 while keeping the tools | deferred (2026-12-02) | owner chose parallel tool calls + remember-inline first; revisit if search turns still cost too many requests |
+| Jev as a pre-reply screen ("預審") | deferred (2026-12-02) | typesafe-sdk has no free-text output (can't write queries); it would sit on every reply's critical path and send other users' names to Jev |
 
 ## 4. Architecture and key mechanics
 - **A chat turn:** `cog/llm_chat.py::_run_persona_chat` → `ChatContextManager.chat` (`helper_func/chat_context_manager.py`).
@@ -116,7 +119,7 @@ _Last updated 2026-12-01 · branch `master`; the dashboard turn debugger (phases
 - `cog_dev/response_parsing.py` is unused.
 - `db_unittest.py::test_list_visible_for_user` is flaky: it expects the first public persona to be listed first, but the query sorts by `updated_at DESC` (millisecond timestamps), so it fails when the inserts straddle a millisecond.
 - `ruff check .` with the repo's strict config reports many pre-existing style findings, mostly unittest-style assertions in the test files.
-- Dashboard (`webui/`): re-scoped on 2026-12-01 (grill-me session) as a *developer monitor*. Phases A–C are done: `helper_func/turn_trace.py` records every chat turn (requests, full tool results, prompt layout + "system prompt unchanged" check), kept in memory since boot. The page has a Turns view, a billing-aware health strip (`/api/health`) and a moderation rail. Plan with the agreed decisions: `~/.claude/plans/sleepy-humming-eagle-of-1d45aaed-aa4d-44ee-b8d6-a3c52b8bde43.md`. The old plan's LLM charts / chat activity / memory browser are deferred; re-grill before building them. One `TraceRecorder` is created by the entry point and shared by `ChatContextManager(traces=)` and `build_server(traces=)`. The moderation queue lives in `cog_dev.moderation.pending_manager`, read through `get_pending_manager()`.
+- Dashboard (`webui/`): re-scoped on 2026-12-01 (grill-me session) as a *developer monitor*. Phases A–C are done: `helper_func/turn_trace.py` records every chat turn (requests, full tool results, prompt layout + "system prompt unchanged" check), kept in memory since boot. The page has a Turns view, a billing-aware health strip (`/api/health`), a moderation rail, and (phase E, 2026-12-02) a read-only Memory view (`webui/memory.py`: pages + history diffs, notes, dream status, a search probe that runs the real `search_memory`; a test asserts the endpoints never write). Plan with the agreed decisions: `~/.claude/plans/sleepy-humming-eagle-of-1d45aaed-aa4d-44ee-b8d6-a3c52b8bde43.md`. The old plan's LLM charts / chat activity are deferred; re-grill before building them. One `TraceRecorder` is created by the entry point and shared by `ChatContextManager(traces=)` and `build_server(traces=)`. The moderation queue lives in `cog_dev.moderation.pending_manager`, read through `get_pending_manager()`.
 - `setup_bot.run_discord` reads the Discord token from `[api_token] discord`, but `config_example.toml` (a94b4dd) moved it to `[discord_bot] token`. A config that follows the example fails at startup with "Missing [api_token].discord". Not fixed yet.
 
 ## 6. Open questions and next steps

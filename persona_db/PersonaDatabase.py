@@ -183,6 +183,10 @@ class PersonaDatabase:
         """Get a persona without permission check, only for cache use"""
         return self.personas.fetch_by_uid(persona_uid)
 
+    def list_all_personas(self) -> list[Persona]:
+        """Every persona without a permission check: for the local admin dashboard only."""
+        return self.personas.list_all()
+
     def _get_allowed_fields_for_user(self, persona_uid: int, user_uid: int, user_role_ids: set[int]) -> set[str]:
         _persona = self.personas.fetch_by_uid(persona_uid)
         if not _persona:
@@ -389,8 +393,13 @@ class PersonaDatabase:
         with self.transaction():
             return self.memory_notes.create(persona_uid, user_uid, content, source_msg_uid)
 
-    def list_memory_notes(self, persona_uid: int, status: str | None = None, limit: int | None = None) -> list[MemoryNote]:
-        return self.memory_notes.list_by_persona(persona_uid, status=status, limit=limit)
+    def list_memory_notes(self, persona_uid: int, status: str | None = None, limit: int | None = None,
+                          *, newest_first: bool = False) -> list[MemoryNote]:
+        return self.memory_notes.list_by_persona(persona_uid, status=status, limit=limit, newest_first=newest_first)
+
+    def count_memory_notes(self, persona_uid: int) -> dict[str, int]:
+        """Notes per status, e.g. {"pending": 3, "integrated": 12}."""
+        return self.memory_notes.count_by_status(persona_uid)
 
     def personas_with_pending_notes(self) -> list[int]:
         return self.memory_notes.pending_personas()

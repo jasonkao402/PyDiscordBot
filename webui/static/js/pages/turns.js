@@ -3,7 +3,7 @@
 // turn. The list itself is loaded from /api/traces (on start and after every reconnect); a row expands into the
 // full trace from /api/traces/{id}: every LLM request, every tool call with its full result, and the prompt layout.
 import { getJSON } from '../api.js';
-import { el, fmtClock, fmtInt, fmtPercent, fmtSeconds } from '../dom.js';
+import { diffPre, el, fmtClock, fmtInt, fmtPercent, fmtSeconds } from '../dom.js';
 
 const MAX_ROWS = 500;
 const PREFIX = {
@@ -236,11 +236,7 @@ function promptBlock(p) {
     )];
     if (p.system_diff) {
         blocks.push(el('details', { open: true }, el('summary', { text: '系統提示詞 diff（上一輪 → 這輪）' }),
-            el('pre', { class: 'diff' }, ...p.system_diff.split('\n').map((line) => el('span', {
-                class: line.startsWith('+') && !line.startsWith('+++') ? 'add'
-                    : line.startsWith('-') && !line.startsWith('---') ? 'del' : '',
-                text: `${line}\n`,
-            })))));
+            diffPre(p.system_diff)));
     }
     for (const [label, text] of [['depth 0（放在使用者這句話前面）', p.depth0], ['記憶索引（在系統提示詞裡）', p.memory_index],
         ['說話者的記憶頁', p.speaker_memory], ['預先檢索的記憶', p.retrieved]]) {

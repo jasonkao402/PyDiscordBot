@@ -56,6 +56,28 @@ PAGE_SHARED = """# 小橘咖啡廳的日常
 - 店裡的招牌是美式咖啡和狗狗蛋糕（2026-10，已確認）"""
 
 
+PAGE_MING_V2 = PAGE_MING.replace(
+    "- 2026-12-02（三）微積分期中考，最近都在準備（2026-11-29，小明親口說，已確認）",
+    "- 2026-12-02（三）考完微積分期中考，覺得還不錯（2026-12-02，小明親口說，已確認）",
+)
+# (user, note, verdict): None = still pending; (integrated?, reason) = what a dream decided
+EXTRA_NOTES = [
+    (HUA, "阿華下週六要去看演唱會", None),
+    (MING, "小明說期中考考完了，覺得還不錯", (True, "對話中有提到，已更新小明的記憶頁")),
+    (MING, "小明最喜歡吃芒果冰", (False, "和記憶頁矛盾：小明對芒果過敏")),
+]
+
+
+def add_memory_history(db: PersonaDatabase, pid: int) -> None:
+    """For the dashboard's memory page: a second version of 小明's page and one note in each status."""
+    verdicts = []
+    for (uid, _name, _display), content, verdict in EXTRA_NOTES:
+        note_uid = db.create_memory_note(pid, uid, content)
+        if verdict is not None:
+            verdicts.append((note_uid, *verdict))
+    db.commit_dream(pid, [(user_subject(MING[0]), PAGE_MING_V2)], verdicts, [])
+
+
 def _ns(day: str, minute: int) -> int:
     dt = datetime.fromisoformat(f"{day}T20:00:00").replace(tzinfo=TWTZ)
     return int(dt.timestamp() * 1e9) + minute * 60_000_000_000
