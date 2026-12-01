@@ -55,10 +55,26 @@ SCENARIO: list[tuple[tuple[int, str, str] | None, str, tuple[str, str] | None]] 
 REPLIES = ["好的，馬上來～喵", "小橘記得喔！是芒果，要小心喵", "嗯嗯，交給小橘吧", "喵？讓小橘想想…\n（第二行不會出現在列表）"]
 CARD_CHANGE = "\n今天店裡在辦週年慶，小橘心情特別好。"
 
-# Billing / limits for the health strip: chat is request-billed (count vs limit), like a relay with a daily quota.
-DEV_CONFIG: dict[str, Any] = {
-    "usage": {"tz_offset_hours": 8, "daily_limits": {"fake-model": 200}},
-}
+
+def install_dev_config() -> None:
+    """Billing modes for the health strip: chat is request-billed (count vs. a daily limit, like a quota relay),
+    dreaming token-billed ($), and one provider leaves `billing` out (flagged ⚠️). Never reachable: 127.0.0.1:9."""
+    config = config_loader.config_toml
+    config["usage"] = {"tz_offset_hours": 8, "daily_limits": {"fake-model": 200}}
+    config["api_token"]["fake"]["billing"] = "request"
+    config["api_token"]["fake_dream"] = {"url": "http://127.0.0.1:9", "keys": ["sk-test"], "model": "fake-dream-model",
+                                         "billing": "token"}
+    config["api_token"]["fake_jev"] = {"url": "http://127.0.0.1:9", "keys": ["sk-test"], "model": "fake-jev-model"}
+
+
+def seed_usage(state: ChatContextManager) -> None:
+    """Today's usage of the models the dev loop doesn't call itself, so every strip pill has numbers."""
+    day = state.usage_day()
+    for _ in range(3):
+        state.db.record_llm_usage(day, "fake-dream-model", "dream", prompt_tokens=42_000, completion_tokens=3_100,
+                                  cached_tokens=30_000, cost=0.0041)
+    for _ in range(12):
+        state.db.record_llm_usage(day, "fake-jev-model", "jev", prompt_tokens=900, completion_tokens=40)
 
 
 class DevCompletions:
@@ -114,7 +130,7 @@ async def main(args: argparse.Namespace) -> None:
         with contextlib.suppress(NotImplementedError):  # Windows has no add_signal_handler
             # `kill` / a stopped VS Code task: cancel like Ctrl+C, so `finally` still deletes the temp dir
             asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, main_task.cancel)
-    config_loader.config_toml.update(DEV_CONFIG)
+    install_dev_config()
     tmp = Path(tempfile.mkdtemp(prefix="webui_dev_"))
     db_path = tmp / "dev.db"
     persona_uid, admin_uid = seed(db_path)
@@ -132,6 +148,7 @@ async def main(args: argparse.Namespace) -> None:
         state = ChatContextManager(db_path=str(db_path), traces=traces)
         plan: dict = {}
         state.llm_api.llm_apis = [DevClient(plan)]
+        seed_usage(state)
         holder["state"] = state
         chat_task = asyncio.create_task(chat_forever(state, persona_uid, admin_uid, plan, args.every))
         done, _ = await asyncio.wait({api_task, chat_task}, return_when=asyncio.FIRST_COMPLETED)

@@ -2,6 +2,7 @@
 import { getJSON } from './api.js';
 import { mountModeration } from './pages/moderation.js';
 import { mountTurns } from './pages/turns.js';
+import { mountStrip } from './strip.js';
 
 const wsStatus = document.getElementById('ws-status');
 const wsText = document.getElementById('ws-text');
@@ -21,11 +22,15 @@ const moderation = mountModeration(document.getElementById('moderation'), {
     },
 });
 const turns = mountTurns(document.getElementById('turns'));
+const strip = mountStrip(document.getElementById('health'));
 
 const handlers = new Map([
     ['pending', (data) => moderation.render(data)],
     ['inflight', (data) => turns.renderInflight(data)],
-    ['trace', (data) => turns.addTrace(data)],
+    ['trace', (data) => {
+        turns.addTrace(data);
+        strip.refreshSoon();
+    }],
 ]);
 
 function setLive(live) {
@@ -36,7 +41,10 @@ function setLive(live) {
 function connect() {
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
     const ws = new WebSocket(`${proto}://${location.host}/ws`);
-    ws.addEventListener('open', () => setLive(true));
+    ws.addEventListener('open', () => {
+        setLive(true);
+        turns.reload();  // turns that finished while disconnected (or a restarted server) only show up this way
+    });
     ws.addEventListener('message', (event) => {
         const msg = JSON.parse(event.data);
         const handler = handlers.get(msg.type);
@@ -53,7 +61,10 @@ async function pollStatus() {
     try {
         const status = await getJSON('/api/status');
         banner.hidden = status.ready;
-        if (status.ready) return;
+        if (status.ready) {
+            strip.refreshSoon();  // the strip showed "starting" until now
+            return;
+        }
     } catch (err) {
         console.error('status poll failed:', err);
     }

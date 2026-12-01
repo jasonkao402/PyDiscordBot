@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import re
 import unittest
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import config_loader
 import fake_config
 
 fake_config.install()  # before anything imports helper_func.llm_agent_API
@@ -20,14 +22,13 @@ from starlette.testclient import WebSocketDenialResponse  # ruff: ignore[module-
 from starlette.websockets import WebSocketDisconnect  # ruff: ignore[module-import-not-at-top-of-file]
 
 from cog_dev.moderation import ActionState, PendingMessage, PendingMessageManager  # ruff: ignore[module-import-not-at-top-of-file]
+from helper_func.chat_context_manager import ChatContextManager  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.turn_trace import TraceRecorder  # ruff: ignore[module-import-not-at-top-of-file]
 from webui.app import STATIC_DIR, create_app  # ruff: ignore[module-import-not-at-top-of-file]
 from webui.runtime import LOCAL_HOSTS, LiveHub, WebRuntime, allowed_hosts_for  # ruff: ignore[module-import-not-at-top-of-file]
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
-
-    from helper_func.chat_context_manager import ChatContextManager
 
 BASE = "http://localhost"
 WS_URL = "ws://localhost/ws"  # absolute: TestClient.websocket_connect ignores base_url and defaults to "testserver"
@@ -235,6 +236,71 @@ class TestLiveTraces(unittest.IsolatedAsyncioTestCase):
             ws.receive_json()  # pending
             inflight = ws.receive_json()
         self.assertEqual([t["trace_id"] for t in inflight["data"]], ["7"])
+
+
+class TestTraceAndHealthApi(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self._saved_config = copy.deepcopy(config_loader.config_toml)
+        self.app, self.runtime = _app()
+        self.traces = self.runtime.traces
+        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url=BASE)
+
+    async def asyncTearDown(self):
+        await self.client.aclose()
+        config_loader.config_toml.clear()  # same dict object: every module holds a reference to it
+        config_loader.config_toml.update(self._saved_config)
+
+    def _finish(self, trace_id: str, status: str = "ok", user_uid: int = 1) -> None:
+        trace = self.traces.start(trace_id, persona_uid=1, persona_name="小橘", user_uid=user_uid, user_name=XSS_NAME,
+                                  message="小明對什麼過敏？")
+        trace.add_request("chat", "fake", "fake-model", {"prompt_tokens": 100, "cached_tokens": 80}, 0.5)
+        trace.add_tool_call("search_memory", {"query": "芒果"}, "- 小明對芒果過敏")
+        self.traces.finish(trace, status, reply="喵")
+
+    async def test_traces_need_no_ready_bot_and_list_newest_first(self):
+        self.assertEqual((await self.client.get("/api/traces")).json()["traces"], [])
+        self._finish("1")
+        self._finish("2", status="api_error", user_uid=2**60 + 1)
+        data = (await self.client.get("/api/traces")).json()
+        self.assertEqual([t["trace_id"] for t in data["traces"]], ["2", "1"])
+        self.assertEqual(data["traces"][0]["user_uid"], str(2**60 + 1))
+        self.assertEqual(data["traces"][0]["user_name"], XSS_NAME)  # raw; the page renders it as text
+        detail = (await self.client.get("/api/traces/1")).json()
+        self.assertEqual(detail["tool_call_list"], [{"name": "search_memory", "args": {"query": "芒果"},
+                                                     "result": "- 小明對芒果過敏"}])
+        self.assertEqual(detail["request_list"][0]["cache_hit"], 0.8)
+        self.assertEqual((await self.client.get("/api/traces/404")).status_code, 404)
+
+    async def test_health_waits_for_the_bot(self):
+        self.assertEqual((await self.client.get("/api/health")).status_code, 503)
+
+    async def test_health_is_billing_aware(self):
+        config = config_loader.config_toml
+        config["usage"] = {"tz_offset_hours": 8, "daily_limits": {"fake-model": 200, "quota-only": 50}}
+        config["api_token"]["fake"]["billing"] = "request"
+        config["api_token"]["tok"] = {"model": "tok-model", "billing": "token"}
+        state = ChatContextManager(db_path=":memory:", traces=self.traces)
+        self.runtime.get_state = lambda: state
+        day = state.usage_day()
+        state.db.record_llm_usage(day, "fake-model", "chat", prompt_tokens=100, cached_tokens=50, cost=0.5)
+        state.db.record_llm_usage(day, "fake-model", "tool", error=True)
+        state.db.record_llm_usage(day, "tok-model", "dream", prompt_tokens=1000, cost=0.0123)
+        state.db.record_llm_usage(day, "mystery-model", "jev")
+        self._finish("1")
+
+        health = (await self.client.get("/api/health")).json()
+        self.assertEqual(health["day"], day)
+        self.assertAlmostEqual(health["chat_cache_hit_1h"], 0.8)
+        models = {m["model"]: m for m in health["models"]}
+        self.assertEqual(health["models"][0]["model"], "fake-model")  # most requests first
+        fake = models["fake-model"]
+        self.assertEqual((fake["billing"], fake["requests"], fake["errors"], fake["limit"], fake["cost"]),
+                         ("request", 2, 1, 200, None))  # request-billed: the count matters, not the cost
+        self.assertEqual(fake["cache_hit"], 0.5)
+        self.assertEqual((models["tok-model"]["billing"], models["tok-model"]["cost"]), ("token", 0.0123))
+        self.assertEqual((models["mystery-model"]["billing"], models["mystery-model"]["cost"]), ("unknown", 0.0))
+        self.assertEqual((models["quota-only"]["requests"], models["quota-only"]["limit"]), (0, 50))
+        await state.cleanup()
 
 
 if __name__ == "__main__":

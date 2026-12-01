@@ -1,6 +1,6 @@
 # Knowledge Transfer: PyDiscordBot memory overhaul
 
-_Last updated 2026-11-30 · branch `master`; the provider/model routing change is uncommitted_
+_Last updated 2026-12-01 · branch `master`; the dashboard turn debugger (phases A–C below) is uncommitted_
 
 ## 1. Project snapshot
 - **Goal:** a Discord persona chat bot whose personas remember people over long periods without the prompt growing without bound.
@@ -11,7 +11,8 @@ _Last updated 2026-11-30 · branch `master`; the provider/model routing change i
   - Phase 2, OBS `/peek`, is done.
   - Also done: the `backfill_memory_pages.py` history tool, README rewrite, cost experiments on OpenRouter.
   - Config format change (2026-11-30): model ids moved into `[api_token.<name>] model`.
-  - Tests: 125 offline unit tests (`db_unittest.py`, `memory_unittest.py`, `webui_unittest.py`) pass, apart from one timing flake (section 5).
+  - Dashboard as a developer monitor (2026-12-01): turn debugger, billing-aware health strip, docked moderation rail, `webui_dev.py`.
+  - Tests: 140 offline unit tests (`db_unittest.py`, `memory_unittest.py`, `webui_unittest.py`) pass, apart from one timing flake (section 5).
 
 ## 2. Team and roles
 | Who | Role | Strengths / boundaries |
@@ -115,7 +116,8 @@ _Last updated 2026-11-30 · branch `master`; the provider/model routing change i
 - `cog_dev/response_parsing.py` is unused.
 - `db_unittest.py::test_list_visible_for_user` is flaky: it expects the first public persona to be listed first, but the query sorts by `updated_at DESC` (millisecond timestamps), so it fails when the inserts straddle a millisecond.
 - `ruff check .` with the repo's strict config reports many pre-existing style findings, mostly unittest-style assertions in the test files.
-- Dashboard (`webui/`): built in phases (1a moderation move done; next: page shell + `webui_dev.py`, then LLM, chat activity, read-only memory). Plan: `~/.claude/plans/commit-glittery-hanrahan-of-465e2fd0-ecca-4245-bae7-37e6061f768e.md`. The moderation queue lives in `cog_dev.moderation.pending_manager`, read through `get_pending_manager()`.
+- Dashboard (`webui/`): re-scoped on 2026-12-01 (grill-me session) as a *developer monitor*. Phases A–C are done: `helper_func/turn_trace.py` records every chat turn (requests, full tool results, prompt layout + "system prompt unchanged" check), kept in memory since boot. The page has a Turns view, a billing-aware health strip (`/api/health`) and a moderation rail. Plan with the agreed decisions: `~/.claude/plans/sleepy-humming-eagle-of-1d45aaed-aa4d-44ee-b8d6-a3c52b8bde43.md`. The old plan's LLM charts / chat activity / memory browser are deferred; re-grill before building them. One `TraceRecorder` is created by the entry point and shared by `ChatContextManager(traces=)` and `build_server(traces=)`. The moderation queue lives in `cog_dev.moderation.pending_manager`, read through `get_pending_manager()`.
+- `setup_bot.run_discord` reads the Discord token from `[api_token] discord`, but `config_example.toml` (a94b4dd) moved it to `[discord_bot] token`. A config that follows the example fails at startup with "Missing [api_token].discord". Not fixed yet.
 
 ## 6. Open questions and next steps
 1. **Owner:** migrate `config/config.toml`; the bot does not start until the chat provider has a `model`. Add `model` to each provider in use (above its `.extra_body` header), rename `[discord_bot] directory` to `cog_directory`, and delete `model_main`, `model_dream`, `model_jev`, `model_debug`, `model_embed` and `reply_format`. Also set `[usage.daily_limits]`.
@@ -136,6 +138,9 @@ _Last updated 2026-11-30 · branch `master`; the provider/model routing change i
 - `memory_unittest.py` sets `config_loader.config_toml` before importing modules that read config at import time. Keep that order.
 - In discord.py, `app_commands.check` (`is_admin_check`) is for slash commands; hybrid commands need `commands.check`.
 - The shell is zsh: `$VAR` does not word-split (use `${=VAR}`), and an unmatched glob aborts the command (use `find … -delete`).
+- Dev container (`.devcontainer/`): the container's `.venv` is a named volume mounted over the workspace `.venv`. The WSL `.venv` points at a uv Python under `/home/rabbi/.local/share/uv/python`, which the container doesn't have, so a shared `.venv` would be rebuilt by `uv sync` and break on the host side.
+- No `config/config.toml` exists in the WSL checkout, so `import setup_bot` fails at import time (modules read config then). Check imports with `fake_config.install()` first.
+- Don't stop `webui_dev.py` with `pkill -f "<its args>"` from a shell whose own command line contains that pattern: it kills the shell too. Use the PID. SIGTERM is handled, and the temp dir is deleted.
 - The owner wants commits split by phase, with intermediate commits that still run (the agent checked them in temporary worktrees).
 
 ## 8. Glossary

@@ -4,7 +4,7 @@ A Discord bot that lets your server chat with **personas**: character cards anyo
 
 Personas **remember people across days**. They take notes during chats, search older conversations when someone brings up the past, and periodically "dream": an offline pass that tidies everything they learned into one memory page per person.
 
-Also included: LaTeX rendering, a moderation web page where admins can hold, edit or reject replies before they're sent, request/cost counters, and an optional "look at my screen" command for OBS.
+Also included: LaTeX rendering, a local dashboard that traces every chat turn and lets admins hold, edit or reject replies before they're sent, request/cost counters, and an optional "look at my screen" command for OBS.
 
 - [Quick start](#quick-start)
 - [Using the bot](#using-the-bot)
@@ -64,7 +64,7 @@ Every other option is commented in the example file. The config file is git-igno
 ```sh
 uv run python setup_bot.py
 ```
-The console prints `Bot is online as …`, and the moderation page opens at http://localhost:8070. The SQLite database (`llm_character_cards.db`) is created on first start. It migrates itself in later versions, so back it up before upgrading.
+The console prints `Bot is online as …`, and the dashboard opens at http://localhost:8070. The SQLite database (`llm_character_cards.db`) is created on first start. It migrates itself in later versions, so back it up before upgrading.
 
 ### 6. Say hi
 In one of the allowed channels:
@@ -197,8 +197,21 @@ Measured on test data: `deepseek/deepseek-v4.1-flash-1017` on OpenRouter, with r
 
 ## Optional extras
 
-### Moderation web page
-http://localhost:8070 shows every reply while it waits in the queue. Admins can send it immediately, hold it, edit it, or reject it; rejected replies are never posted or remembered. The page has **no login**, so keep `[webui] host = "localhost"`. It only answers requests addressed to `localhost` / `127.0.0.1` and refuses requests from other websites. To change the 6-second wait, edit `TIME_WINDOW` in `cog_dev/moderation.py`.
+### Dashboard (http://localhost:8070)
+A developer monitor for answering "why did she reply that?". It has three parts:
+
+- **Turns.** Every chat turn since the bot started, failed ones included, newest first. Turns still running show up as live lines (for example `tool search_memory · 3.4 s` or `moderation · 7.9 s`), so a hung API call is visible. Click a turn to see:
+  - every LLM request: tokens, cached tokens and cache-hit rate, latency, cost, errors
+  - every tool call with its full result (the Discord debug line only gets 120 characters)
+  - the prompt: the depth-0 block, the memory that was injected, and whether the system prompt is byte-identical to the previous turn (✅). A ⚠️ means the provider's prefix cache misses, and a diff shows what changed.
+- **Health strip** (top bar). Today's requests per model against `[usage.daily_limits]`, plus the chat cache-hit rate over the last hour. Set `billing = "token"` or `"request"` on each `[api_token.<name>]`: request-billed models show count / limit, token-billed ones show $. A model with no `billing` gets a ⚠️ and shows both.
+- **Moderation rail.** It appears on the right whenever a reply is waiting. Admins can send it immediately, hold it, edit it, or reject it; rejected replies are never posted or remembered. To change the 6-second wait, edit `TIME_WINDOW` in `cog_dev/moderation.py`.
+
+Traces live in memory only (`[webui] trace_limit`, default 200 turns) and are gone after a restart. Once you use the dashboard, `[discord_bot] turn_debug = false` stops the per-turn tool/token lines in the Discord debug channel. Quota alerts and the thinking link still post there.
+
+The page has **no login**, so keep `[webui] host = "localhost"`. It only answers requests addressed to `localhost` / `127.0.0.1` and refuses requests from other websites.
+
+To work on the dashboard without Discord or an LLM, run `uv run python webui_dev.py` and open http://localhost:8071. It runs the real chat path on a temporary copy of the `seed_test_persona.py` data, with a fake model that calls tools, varies latency and sometimes fails.
 
 ### Jev scorer
 An optional local classifier (it uses the `typesafe-sdk` package) that scores each turn for intent, topic and how memorable it is. Its scores are only hints for dreaming. Configure it with `[llm_model] provider_jev` and the matching `[api_token.jev_local]` section: `url` is the server's base URL and `model` is the Jev model id (such as `jev-latest`). If you don't run Jev, set `[memory] use_jev = false`.
@@ -261,10 +274,12 @@ uv run ruff check .
 | `helper_func/llm_agent_API.py` | OpenAI-compatible client pools, the tool-call loop, the session window |
 | `helper_func/long_term_memory.py` | Search (BM25 + grep, combined with RRF), the dream prompt and its parser |
 | `helper_func/prompt_preset.py` | Prompt layout (cache-friendly order, depth 0) |
+| `helper_func/turn_trace.py` | Per-turn traces for the dashboard (in memory, since boot) |
 | `persona_db/` | SQLite repositories and schema migrations (`DDL.txt` documents the schema) |
 | `cog_dev/` | Moderation queue (`moderation.py`) |
-| `webui/` | Dashboard: FastAPI app (`app.py`), moderation routes, static page (`static/`, no build step) |
-| `fake_config.py` | Offline config (fake LLM provider) shared by the tests |
+| `webui/` | Dashboard: FastAPI app (`app.py`), live websocket + moderation routes, `/api/traces`, `/api/health`, static page (`static/`, no build step) |
+| `fake_config.py` · `fake_llm.py` | Offline config (fake LLM provider) and a scripted fake OpenAI client, shared by the tests |
+| `webui_dev.py` | Dashboard dev server on synthetic data (port 8071) |
 | `peek_screen/` | OBS frame-grid service |
 | `seed_test_persona.py` · `backfill_memory_pages.py` · `jev_scoring.py` | Test data · history backfill · Jev analysis scripts |
 
