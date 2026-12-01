@@ -20,12 +20,17 @@ import fake_config
 # Must be set before importing modules that read config at import time.
 fake_config.install()
 
+from cog.llm_chat import turn_debug_lines  # ruff: ignore[module-import-not-at-top-of-file]
 from cog_dev import moderation  # noqa: E402
-from cog_dev.moderation import ActionState, PendingMessageManager  # noqa: E402
+from cog_dev.moderation import ActionState, PendingMessageManager, TrimedResponse  # noqa: E402
+from fake_llm import FakeClient  # ruff: ignore[module-import-not-at-top-of-file]
+from fake_llm import resp as _resp  # ruff: ignore[module-import-not-at-top-of-file]
+from fake_llm import tool_call as _tool_call  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func import long_term_memory as ltm  # noqa: E402
 from helper_func.chat_context_manager import ChatContextManager  # noqa: E402
 from helper_func.jev_API import JevAPI  # noqa: E402
-from helper_func.llm_agent_API import LLMAPI, _attach_image, usage_numbers  # noqa: E402
+from helper_func.llm_agent_API import LLMAPI, _attach_image, model_billing, provider_billing, usage_numbers  # noqa: E402
+from helper_func.turn_trace import TraceRecorder  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.utilFunc import UserDict  # noqa: E402
 from persona_db.DatabaseModels import (  # noqa: E402
     NOTE_INTEGRATED,
@@ -38,36 +43,6 @@ from persona_db.DatabaseModels import (  # noqa: E402
 from persona_db.PersonaDatabase import ChatInteraction, PersonaDatabase  # noqa: E402
 
 # ---------------------------------------------------------------------- fakes
-
-
-def _resp(content=None, tool_calls=None, reasoning=None):
-    msg = SimpleNamespace(content=content, tool_calls=tool_calls, reasoning_content=reasoning, reasoning=None)
-    usage = SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=15)
-    return SimpleNamespace(choices=[SimpleNamespace(message=msg, finish_reason="stop")], usage=usage)
-
-
-def _tool_call(call_id, name, args):
-    return SimpleNamespace(id=call_id, function=SimpleNamespace(name=name, arguments=json.dumps(args, ensure_ascii=False)))
-
-
-class FakeCompletions:
-    def __init__(self, script):
-        self.script = list(script)
-        self.calls: list[dict] = []
-
-    async def create(self, **kwargs):
-        self.calls.append(kwargs)
-        step = self.script.pop(0)
-        return step(kwargs) if callable(step) else step
-
-
-class FakeClient:
-    def __init__(self, script):
-        self.completions = FakeCompletions(script)
-        self.chat = SimpleNamespace(completions=self.completions)
-
-    async def close(self):
-        pass
 
 
 def _install_moderation(reject: bool = False) -> None:
@@ -519,6 +494,183 @@ class TestUsageCounter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(usage_numbers(deepseek)["cached_tokens"], 80)
         self.assertEqual(usage_numbers(openai_like)["cached_tokens"], 64)
         self.assertEqual(usage_numbers(None)["prompt_tokens"], 0)
+
+
+class TestTurnTrace(unittest.IsolatedAsyncioTestCase):
+    """The dashboard's per-turn traces: what one chat turn sent, called and got back."""
+
+    async def asyncSetUp(self):
+        _install_moderation()
+        self.state = ChatContextManager(db_path=":memory:")
+        self.persona = _persona(self.state.db)
+        self.user = UserDict(uid=5, name="shilian", preferred_name="石蓮")
+        self.events: list[tuple[str, object]] = []
+        self.state.traces.on_change = lambda kind, payload: self.events.append((kind, payload))
+
+    async def _chat(self, script: list, text: str = "我要考什麼？") -> tuple[TrimedResponse, FakeClient]:
+        fake = FakeClient(script)
+        self.state.llm_api.llm_apis = [fake]
+        return await self.state.chat(self.persona, self.user, text), fake
+
+    async def test_tool_round_is_traced_in_full(self):
+        response, fake = await self._chat([
+            _resp(tool_calls=[_tool_call("c1", "search_memory", {"query": "期中考 微積分"})],
+                  prompt_tokens=1000, cached_tokens=800),
+            _resp(content="你下週三要考微積分！\n第二行", prompt_tokens=1100, cached_tokens=1000, cost=0.002),
+        ])
+        trace = self.state.traces.get(str(response.interaction.msg_uid))
+        self.assertEqual(trace.status, "ok")
+        self.assertEqual([(r.n, r.kind, r.provider, r.model) for r in trace.requests],
+                         [(1, "chat", "fake", "fake-model"), (2, "tool", "fake", "fake-model")])
+        self.assertEqual([r.cached_tokens for r in trace.requests], [800, 1000])
+        self.assertTrue(all(r.latency_s >= 0 and not r.error for r in trace.requests))
+        # the full tool result, exactly what the model saw (the Discord debug line only gets 120 chars of it)
+        sent_tool_msg = fake.completions.calls[1]["messages"][-1]["content"]
+        self.assertEqual([(t.name, t.args, t.result) for t in trace.tool_calls],
+                         [("search_memory", {"query": "期中考 微積分"}, sent_tool_msg)])
+        # prompt inspector: sizes match what was sent, depth0 is the block in front of the user's words
+        messages = fake.completions.calls[0]["messages"]  # one list, extended in place by the tool round
+        self.assertEqual(trace.prompt.system_chars, len(messages[0]["content"]))
+        self.assertEqual(trace.prompt.prefix_state, "baseline")
+        self.assertIn("<當下>", trace.prompt.depth0)
+        latest_user = next(m for m in reversed(messages) if m["role"] == "user")
+        self.assertTrue(latest_user["content"].startswith(trace.prompt.depth0))
+        # the list header
+        header = self.state.traces.headers()[0]
+        self.assertEqual(header["trace_id"], str(response.interaction.msg_uid))
+        self.assertEqual((header["user_uid"], header["user_name"], header["reply"]), ("5", "石蓮", "你下週三要考微積分！"))
+        self.assertEqual((header["requests"], header["tool_calls"]), (2, 1))
+        self.assertAlmostEqual(header["cache_hit"], 1800 / 2100)
+        self.assertAlmostEqual(header["cost"], 0.002)
+        self.assertEqual(self.state.traces.in_flight(), [])
+
+    async def test_live_events_follow_the_turn(self):
+        await self._chat([_resp(tool_calls=[_tool_call("c1", "remember", {"content": "x"})]), _resp(content="好")])
+        phases = [payload[0]["phase"] for kind, payload in self.events if kind == "inflight" and payload]
+        self.assertEqual(phases, ["starting", "LLM request 1", "tool remember", "LLM request 2", "moderation"])
+        self.assertEqual(self.events[-2][0], "trace")
+        self.assertEqual(self.events[-1], ("inflight", []))
+
+    async def test_prefix_check_baseline_unchanged_changed(self):
+        for text in ("一", "二"):
+            await self._chat([_resp(content="嗯")], text)
+        self.persona.content = "你是{{user}}的貓娘女僕。最喜歡甜點。"
+        await self._chat([_resp(content="嗯")], "三")
+        headers = self.state.traces.headers()
+        self.assertEqual([h["prefix_state"] for h in reversed(headers)], ["baseline", "unchanged", "changed"])
+        diff = self.state.traces.get(headers[0]["trace_id"]).prompt.system_diff
+        self.assertIn("+你是石蓮的貓娘女僕。最喜歡甜點。", diff)
+        self.assertIn("-你是石蓮的貓娘女僕。", diff)
+
+    async def test_failed_turns_are_kept(self):
+        import httpx  # ruff: ignore[import-outside-top-level]
+        import openai  # ruff: ignore[import-outside-top-level]
+
+        async def boom(**_kwargs: object) -> None:  # ruff: ignore[unused-async] stands in for an async create()
+            raise openai.APIConnectionError(request=httpx.Request("POST", "http://127.0.0.1:9"))
+
+        failing = FakeClient([])
+        failing.completions.create = boom  # type: ignore[method-assign]
+        self.state.llm_api.llm_apis = [failing]
+        await self.state.chat(self.persona, self.user, "hi")
+        _install_moderation(reject=True)
+        await self._chat([_resp(content="不該送出的話")])
+        _install_moderation()
+        await self._chat([_resp(content="")])
+
+        headers = self.state.traces.headers()
+        self.assertEqual([h["status"] for h in headers], ["empty", "rejected", "api_error"])
+        api_error = self.state.traces.get(headers[2]["trace_id"])
+        self.assertIn("APIConnectionError", api_error.requests[0].error)
+        self.assertIn("API Error", api_error.error)
+        self.assertEqual(self.state.traces.in_flight(), [])
+        self.assertEqual(self.state.db.list_chat_interactions_for_persona(self.persona.uid), [])  # only the traces
+
+    async def test_an_exception_still_finishes_the_trace(self):
+        def broken(*_args: object, **_kwargs: object) -> None:
+            msg = "layout exploded"
+            raise RuntimeError(msg)
+
+        self.state.build_prompt_layout = broken  # type: ignore[method-assign]
+        with self.assertRaises(RuntimeError):
+            await self._chat([])
+        header = self.state.traces.headers()[0]
+        self.assertEqual((header["status"], header["error"]), ("error", "RuntimeError: layout exploded"))
+        self.assertEqual(self.state.traces.in_flight(), [])
+
+    def test_ring_buffer_caps_and_a_broken_listener_is_harmless(self):
+        recorder = TraceRecorder(limit=2)
+
+        def broken(_kind: str, _payload: object) -> None:
+            msg = "listener bug"
+            raise ValueError(msg)
+
+        recorder.on_change = broken
+        with self.assertLogs("helper_func.turn_trace", level="ERROR"):
+            for i in range(3):
+                trace = recorder.start(str(i), persona_uid=1, persona_name="p", user_uid=2**60, user_name="u",
+                                       message=f"m{i}")
+                trace.add_tool_call("search_memory", {"query": "q"}, "x" * 5000)
+                recorder.finish(trace, "ok", reply=f"r{i}")
+        self.assertEqual([h["trace_id"] for h in recorder.headers()], ["2", "1"])
+        self.assertIsNone(recorder.get("0"))
+        self.assertEqual(recorder.headers()[0]["user_uid"], str(2**60))  # past 2^53: a string for JS
+        self.assertTrue(recorder.get("2").tool_calls[0].result.startswith("x" * 4000 + "…"))
+
+    def test_chat_cache_hit_window(self):
+        now = [0.0]
+        recorder = TraceRecorder(clock=lambda: now[0])
+        trace = recorder.start("a", persona_uid=1, persona_name="p", user_uid=1, user_name="u", message="m")
+        trace.add_request("chat", "p", "m", {"prompt_tokens": 100, "cached_tokens": 0}, 1.0)  # at t=0
+        now[0] = 1000
+        trace.add_request("tool", "p", "m", {"prompt_tokens": 100, "cached_tokens": 90}, 1.0)
+        trace.add_request("tool", "p", "m", None, 1.0, error="boom")  # errors carry no tokens and don't count
+        recorder.finish(trace, "ok")
+        now[0] = 3700  # the first request is 3700 s old (outside the hour), the second 2700 s (inside)
+        self.assertAlmostEqual(recorder.chat_cache_hit(3600), 0.9)
+        now[0] = 10_000
+        self.assertIsNone(recorder.chat_cache_hit(3600))
+
+
+class TestDashboardConfigHelpers(unittest.TestCase):
+    def setUp(self):
+        self._saved = copy.deepcopy(config_loader.config_toml["api_token"])
+        config_loader.config_toml["api_token"].update({
+            "tok": {"model": "m-shared", "billing": "token"},
+            "req": {"model": "m-req", "billing": "Request"},
+            "req2": {"model": "m-shared", "billing": "request"},
+            "typo": {"model": "m-typo", "billing": "per_request"},
+        })
+
+    def tearDown(self):
+        config_loader.config_toml["api_token"] = self._saved
+
+    def test_billing_per_provider_and_per_model(self):
+        self.assertEqual(provider_billing("tok"), "token")
+        self.assertEqual(provider_billing("req"), "request")  # case-insensitive
+        self.assertEqual(provider_billing("typo"), "unknown")
+        self.assertEqual(provider_billing("missing"), "unknown")
+        billing = model_billing()
+        self.assertEqual(billing["m-req"], "request")
+        self.assertEqual(billing["m-shared"], "mixed")  # token- and request-billed providers serve the same id
+        self.assertEqual(billing["m-typo"], "unknown")
+        self.assertEqual(billing["fake-model"], "unknown")  # the fake provider sets no billing
+
+    def test_turn_debug_toggle(self):
+        response = TrimedResponse(response_text="hi", timestamp=1, token_usage={"total_tokens": 15},
+                                  tool_log=[("search_memory", {"query": "x"}, "結果")])
+        briefs = []
+
+        def brief() -> str:
+            briefs.append(1)
+            return "今日 fake-model: 2 request"
+
+        full = turn_debug_lines("哈基亞", "https://jump", response, brief, ["⚠️ alert"], detailed=True)
+        self.assertEqual(full[0], "-# 哈基亞 https://jump")
+        self.assertIn("🔎 search_memory(query='x') → '結果'", full[1])
+        self.assertEqual(full[-2:], ["-# 📊 今日 fake-model: 2 request", "⚠️ alert"])
+        self.assertEqual(turn_debug_lines("哈基亞", "", response, brief, ["⚠️ alert"], detailed=False), ["⚠️ alert"])
+        self.assertEqual(len(briefs), 1)  # off = no usage query either
 
 
 class TestPromptLayoutAndRouting(unittest.IsolatedAsyncioTestCase):

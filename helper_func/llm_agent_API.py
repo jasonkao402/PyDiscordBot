@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict, deque
-from time import time_ns
+from time import perf_counter, time_ns
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -20,6 +20,7 @@ from persona_db.helper_func import iso_timestamp
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
 
+    from helper_func.turn_trace import TurnTrace
     from persona_db.PersonaDatabase import Persona
 
     ToolExecutor = Callable[[str, dict], Awaitable[str]]
@@ -41,6 +42,28 @@ def session_window() -> tuple[int, int]:
 def provider_model(name: str) -> str:
     """[api_token.<name>] model. Providers name the same model differently, so the id lives with the provider."""
     return str(config_toml.get("api_token", {}).get(name, {}).get("model") or "")
+
+
+BILLING_MODES = ("token", "request")
+
+
+def provider_billing(name: str) -> str:
+    """[api_token.<name>] billing: "token" (paid per token, cost matters) or "request" (a quota of requests, the
+    count matters); "unknown" when missing or misspelled."""
+    value = str(config_toml.get("api_token", {}).get(name, {}).get("billing") or "").strip().lower()
+    return value if value in BILLING_MODES else "unknown"
+
+
+def model_billing() -> dict[str, str]:
+    """Billing mode per model id. Usage rows are keyed by model but billing is set per provider, so a model id that
+    providers with different billing serve is "mixed" rather than guessed."""
+    result: dict[str, str] = {}
+    for name, section in config_toml.get("api_token", {}).items():
+        if not isinstance(section, dict) or not section.get("model"):
+            continue
+        model, billing = str(section["model"]), provider_billing(name)
+        result[model] = billing if result.get(model, billing) == billing else "mixed"
+    return result
 
 
 class _ProviderPool:
@@ -295,6 +318,7 @@ class LLMAPI:
         kind: str = "chat",
         provider: str | None = None,
         moderation_input: str | None = None,
+        trace: TurnTrace | None = None,
     ) -> TrimedResponse:
         """
         messages: chat messages (user / assistant)
@@ -307,6 +331,7 @@ class LLMAPI:
         kind: usage-counter label of the first request ("chat", "dream"); tool follow-up rounds count as "tool".
         provider: [api_token.<name>] to use; None = main chat provider.
         moderation_input: what the moderation UI shows as the user's message (default: last message content).
+        trace: the dashboard's record of this chat turn (requests, tool calls, phase); None for internal calls.
         """
         _timestamp = timestamp or time_ns()
         if self.debug_mode:
@@ -332,17 +357,30 @@ class LLMAPI:
                     kwargs["tool_choice"] = "none"
             request_kind = kind if rounds == 0 else "tool"
             pool = self.pool(provider)
+            if trace:
+                trace.set_phase(f"LLM request {len(trace.requests) + 1}")
+            started = perf_counter()
             try:
                 response = await pool.client.chat.completions.create(**kwargs)
             except openai.APIError as e:
                 self._report_usage(kwargs["model"], request_kind, None, error=True)
+                if trace:
+                    trace.add_request(request_kind, pool.name, kwargs["model"], None, perf_counter() - started,
+                                      error=f"{type(e).__name__}: {e}")
+                    trace.fail("api_error")
                 print(f"API Error: {e!r}\n---")
                 return self._debug_response(_timestamp, f"API Error: {e}")
+            latency = perf_counter() - started
             pool.rotate(self.round_robin_quota)
             self._report_usage(kwargs["model"], request_kind, getattr(response, "usage", None), error=False)
+            if trace:
+                trace.add_request(request_kind, pool.name, kwargs["model"],
+                                  usage_numbers(getattr(response, "usage", None)), latency)
 
             if not getattr(response, "choices", None):
                 print(f"API response has no choices: {response}")
+                if trace:
+                    trace.fail("api_error")
                 return self._debug_response(_timestamp, f"API response has no choices: {response}")
 
             message = response.choices[0].message
@@ -378,15 +416,21 @@ class LLMAPI:
                     args = {}
                 if not isinstance(args, dict):
                     args = {}
+                if trace:
+                    trace.set_phase(f"tool {tc.function.name}")
                 try:
                     result = await tool_executor(tc.function.name, args)
                 except Exception as e:
                     result = f"工具執行失敗：{e}"
+                if trace:
+                    trace.add_tool_call(tc.function.name, args, result)  # in full; tool_log is the Discord preview
                 tool_log.append((tc.function.name, args, result[:300]))
                 message_list.append({"role": "tool", "tool_call_id": tc.id, "content": result})
 
         thinking_content = "\n\n".join(thinking_parts)
         if not content.strip():
+            if trace:
+                trace.fail("empty")
             return TrimedResponse(
                 response_text="[Empty response from model]",
                 thinking_content=thinking_content,
@@ -397,6 +441,8 @@ class LLMAPI:
             )
 
         if moderate:
+            if trace:
+                trace.set_phase("moderation")
             last_content = moderation_input if moderation_input is not None else (
                 messages[-1].get("content", "") if messages else "")
             final_msg = await moderation.get_pending_manager().moderate(
@@ -474,6 +520,7 @@ class LLMAPI:
         tool_executor: ToolExecutor | None = None,
         stored_prompt: str | None = None,
         msg_uid: int | None = None,
+        trace: TurnTrace | None = None,
     ) -> TrimedResponse:
         """Get a response from the LLM for a given persona and user prompt (and message context from recent memory).
 
@@ -515,15 +562,20 @@ class LLMAPI:
                 tool_executor=tool_executor,
                 timestamp=_timestamp,
                 moderation_input=prompt_str,
+                trace=trace,
             )
         except TimeoutError as e:
             print(f"{_debug_user_persona_pair} API request timed out. Error: {e}")
+            if trace:
+                trace.fail("timeout")
             return self._debug_response(
                 _timestamp,
                 f"{_debug_user_persona_pair} API request timed out. Please try again later.\n{e}"
             )
         except Exception as e:
             print(f"{_debug_user_persona_pair} Reply error:\n{e!r}")
+            if trace:
+                trace.fail("error")
             return self._debug_response(
                 _timestamp,
                 f"{_debug_user_persona_pair} Caught an exception:\n{e}"

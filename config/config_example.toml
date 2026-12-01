@@ -4,6 +4,7 @@ debug_channel_id = -1
 debug_guild_id = -1
 activity = "正在殺蟲...(debugging...)"
 cog_directory = "./cog"
+turn_debug = true # 每輪對話後在 debug 頻道貼工具呼叫與 token 用量；false 只留額度警告（dashboard 有完整版）
 preload = [
     "mainbot",
     "latex_render",
@@ -18,6 +19,7 @@ path = "llm_character_cards.db"
 [webui]
 host = "localhost"
 port = 8070
+trace_limit = 200 # dashboard 保留最近幾輪對話的 trace（只在記憶體裡，重啟就清空）
 
 [llm_model]
 provider_llm = "openrouter"                        # which [api_token.<name>] chat uses (any OpenAI-compatible API)

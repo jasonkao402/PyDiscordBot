@@ -12,6 +12,8 @@ from helper_func.utilFunc import UserDict, dev_check, fetch_obs_grid, long_messa
 from persona_db.DatabaseModels import user_subject
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from discord.abc import Messageable
 
     from cog_dev.moderation import TrimedResponse
@@ -20,6 +22,21 @@ if TYPE_CHECKING:
     from setup_bot import MyBot
 
 PEEK_DEFAULT_PROMPT = "這是我螢幕最近幾秒的時間軸截圖（由左到右、由上到下），你看到了什麼？"
+
+
+def turn_debug_lines(persona_name: str, jump_url: str, response: TrimedResponse, usage_brief: Callable[[], str],
+                     alerts: list[str], *, detailed: bool) -> list[str]:
+    """The per-turn debug-channel message. `detailed` = [discord_bot] turn_debug: off leaves only quota alerts
+    (the dashboard has the tool calls and numbers in full)."""
+    lines: list[str] = []
+    if detailed:
+        lines.append(f"-# {persona_name} {jump_url}")
+        lines.extend(f"-# 🔎 {name}({', '.join(f'{k}={v!r}' for k, v in args.items())}) → {result[:120]!r}"
+                     for name, args, result in response.tool_log)
+        lines.append("-# Token usage: " + ", ".join(f"{k}={v}" for k, v in response.token_usage.items()))
+        lines.append(f"-# 📊 {usage_brief()}")
+    lines.extend(alerts)
+    return lines
 
 
 def _admin_or_owner_check():  # -> commands.check decorator
@@ -168,18 +185,17 @@ class LLMChatCog(commands.Cog):
             self.state.spawn(self._dream_and_report(persona, reason="auto"))
 
     async def _post_turn_debug(self, persona: Persona, response: TrimedResponse, main_msg: Message) -> None:
-        lines = [f"-# {persona.persona_name} {getattr(main_msg, 'jump_url', '')}"]
-        lines.extend(f"-# 🔎 {name}({', '.join(f'{k}={v!r}' for k, v in args.items())}) → {result[:120]!r}"
-                     for name, args, result in response.tool_log)
-        lines.append("-# Token usage: " + ", ".join(f"{k}={v}" for k, v in response.token_usage.items()))
-        lines.append(f"-# 📊 {self.state.usage_brief()}")
-        lines.extend(self.state.pop_quota_alerts())
+        lines = turn_debug_lines(
+            persona.persona_name, getattr(main_msg, "jump_url", ""), response, self.state.usage_brief,
+            self.state.pop_quota_alerts(), detailed=bool(cfg("discord_bot", "turn_debug", True)),
+        )
         if response.thinking_content and self.debug_channel:
             thinking_msg = await long_message_splitter(
                 self.debug_channel, response.thinking_content, title=f"{persona.persona_name} Thinking"
             )
             await main_msg.edit(content=f"{main_msg.content}\n\n-# Thinking {thinking_msg.jump_url}")
-        await self._debug_send("\n".join(lines))
+        if lines:
+            await self._debug_send("\n".join(lines))
 
     async def _analyze_and_report(self, persona: Persona, user_dict: UserDict, ci: ChatInteraction) -> None:
         result = await self.state.analyze_turn(persona, user_dict, ci)

@@ -26,6 +26,7 @@ from helper_func.long_term_memory import (
     render_template,
 )
 from helper_func.prompt_preset import PromptLayout, build_layout, volatile_placeholders
+from helper_func.turn_trace import TraceRecorder, outcome
 from helper_func.utilFunc import TWTZ
 from persona_db.DatabaseModels import NOTE_PENDING, SHARED_SUBJECT, user_subject
 from persona_db.PersonaDatabase import DB_DEFAULT_PATH, PageConflictError, PersonaDatabase
@@ -34,6 +35,7 @@ if TYPE_CHECKING:
     from collections.abc import Coroutine
 
     from cog_dev.moderation import TrimedResponse
+    from helper_func.turn_trace import TurnTrace
     from helper_func.utilFunc import UserDict
     from persona_db.DatabaseModels import ChatInteraction, MemoryPage, Persona
 
@@ -149,8 +151,10 @@ class _ToolSession:
 class ChatContextManager:
     """Holds shared database, API, and cache references across multiple Cogs."""
 
-    def __init__(self, db_path: str | None = None):
+    def __init__(self, db_path: str | None = None, traces: TraceRecorder | None = None):
         self.db = PersonaDatabase(db_path or cfg("database", "path", DB_DEFAULT_PATH))
+        # Per-turn debug traces for the dashboard. Entry points that run the web UI pass the recorder it reads.
+        self.traces = traces if traces is not None else TraceRecorder(limit=int(cfg("webui", "trace_limit", 200)))
         self.llm_api = LLMAPI()
         try:
             self.jev_api: JevAPI | None = JevAPI()
@@ -380,17 +384,20 @@ class ChatContextManager:
         """Everything memory-related that one request sees (for debugging / tests)."""
         return "\n".join(part for part in (self.memory_index(persona), self.speaker_memory(persona, user_dict)) if part)
 
-    def build_prompt_layout(self, persona: Persona, user_dict: UserDict, retrieved: str = "") -> PromptLayout:
+    def build_prompt_layout(self, persona: Persona, user_dict: UserDict, retrieved: str = "", *,
+                            trace: TurnTrace | None = None) -> PromptLayout:
         if persona.uid not in self._volatile_warned and (volatile := volatile_placeholders(persona.content)):
             self._volatile_warned.add(persona.uid)
             print(f"[prompt] persona #{persona.uid} card uses {volatile} in the system prompt: the prefix changes "
                   f"per request/speaker, so provider prefix caching cannot hit. Prefer [prompt_preset] depth0 / {{{{date}}}}.")
-        return build_layout(
-            persona, user_dict,
-            memory_index=self.memory_index(persona),
-            speaker_memory=self.speaker_memory(persona, user_dict),
-            retrieved=retrieved,
+        memory_index, speaker_memory = self.memory_index(persona), self.speaker_memory(persona, user_dict)
+        layout = build_layout(
+            persona, user_dict, memory_index=memory_index, speaker_memory=speaker_memory, retrieved=retrieved,
         )
+        if trace:
+            self.traces.set_prompt(trace, layout, memory_index=memory_index, speaker_memory=speaker_memory,
+                                   retrieved=retrieved)
+        return layout
 
     def _previous_user_prompt(self, persona_uid: int) -> str:
         mem = self.llm_api.inspect_memory(persona_uid)
@@ -408,7 +415,37 @@ class ChatContextManager:
         image_mime: str = "image/jpeg",
         stored_prompt: str | None = None,
     ) -> TrimedResponse:
-        """One persona reply with the memory hierarchy wired in. Persists the turn (and notes) on success."""
+        """One persona reply with the memory hierarchy wired in. Persists the turn (and notes) on success.
+
+        Every turn, failed ones included, leaves a trace in `self.traces` for the dashboard.
+        """
+        msg_uid = time_ns()
+        trace = self.traces.start(
+            str(msg_uid), persona_uid=persona.uid, persona_name=persona.persona_name,
+            user_uid=user_dict.uid, user_name=user_dict.effective_name, message=content,
+        )
+        try:
+            response = await self._chat(persona, user_dict, content, image_b64=image_b64, image_mime=image_mime,
+                                        stored_prompt=stored_prompt, msg_uid=msg_uid, trace=trace)
+        except BaseException as e:  # incl. cancellation: the trace must not stay "running" forever
+            self.traces.finish(trace, "error", error=f"{type(e).__name__}: {e}")
+            raise
+        status, reply, error = outcome(response, trace)
+        self.traces.finish(trace, status, reply=reply, error=error)
+        return response
+
+    async def _chat(
+        self,
+        persona: Persona,
+        user_dict: UserDict,
+        content: str,
+        *,
+        image_b64: str | None,
+        image_mime: str,
+        stored_prompt: str | None,
+        msg_uid: int,
+        trace: TurnTrace,
+    ) -> TrimedResponse:
         self.ensure_session(persona.uid)
         agent_tools = bool(mem_cfg("agent_tools", True))
         tool_session = _ToolSession(self, persona, user_dict) if agent_tools else None
@@ -419,7 +456,7 @@ class ChatContextManager:
             hits = self.search_memory(persona, query, user_dict.effective_name)
             if hits:
                 retrieved = f"<可能相關的記憶>\n{format_hits(hits)}\n</可能相關的記憶>"
-        layout = self.build_prompt_layout(persona, user_dict, retrieved)
+        layout = self.build_prompt_layout(persona, user_dict, retrieved, trace=trace)
 
         response = await self.llm_api.persona_chat_oneshot(
             content,
@@ -432,7 +469,8 @@ class ChatContextManager:
             tools=MEMORY_TOOLS if agent_tools else None,
             tool_executor=tool_session,
             stored_prompt=stored_prompt,
-            msg_uid=time_ns(),
+            msg_uid=msg_uid,
+            trace=trace,
         )
         ci = response.interaction
         if response._code != 200 or ci is None:
