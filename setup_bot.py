@@ -194,9 +194,9 @@ async def run_discord():
     client = MyBot()
     register_admin_commands(client)
 
-    token = config_toml.get("api_token", {}).get("discord")
+    token = config_toml.get("discord_bot", {}).get("token")
     if not token:
-        msg = "Missing [api_token].discord in config.toml"
+        msg = "Missing [discord_bot].token in config.toml"
         raise RuntimeError(msg)
 
     # The queue exists before the bot logs in, so moderation works while the chat state is still being built.
