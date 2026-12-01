@@ -33,7 +33,8 @@ round_robin_quota = 50 # Number of requests before switching to the next API key
 # Long-term memory hierarchy: transcripts -> notes -> pages -> injected context, consolidated by "dreaming".
 [memory]
 agent_tools = true            # persona gets search_memory / remember tools; false = auto-inject top-k search results
-max_tool_rounds = 2
+max_tool_rounds = 2           # tool rounds per turn; one turn costs at most max_tool_rounds + 1 requests
+remember_inline = true        # reply text + only `remember` calls ends the turn (no request to read "已記下")
 window_chunk = 7              # session grows to detail_memory_range + window_chunk turns, then drops back at once
                               # (keeps the history prefix cacheable); 0 = classic one-by-one sliding window
 auto_dream = true             # dream after summary_memory_range unconsolidated turns
@@ -109,6 +110,7 @@ model = "EXAMPLE_MODEL_gemini-4-hydrogen"
 url = "https://my_proxy.ai/api/v1"
 keys = ["EXAMPLE_MY_PROXY_API_KEY"]
 billing = "request"
+parallel_tool_calls = true # 一次回應可同時呼叫多個工具（search_memory + remember 同一輪）；先用 helper_func/probe.py 確認模型支援
 
 [api_token.openrouter]
 model = "EXAMPLE_MODEL_deepseek-v4.1-flash-1017"

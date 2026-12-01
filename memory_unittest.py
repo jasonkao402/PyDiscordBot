@@ -30,7 +30,7 @@ from helper_func import long_term_memory as ltm  # noqa: E402
 from helper_func.chat_context_manager import ChatContextManager  # noqa: E402
 from helper_func.jev_API import JevAPI  # noqa: E402
 from helper_func.llm_agent_API import LLMAPI, _attach_image, model_billing, provider_billing, usage_numbers  # noqa: E402
-from helper_func.turn_trace import TraceRecorder  # ruff: ignore[module-import-not-at-top-of-file]
+from helper_func.turn_trace import TraceRecorder, TurnTrace  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.utilFunc import UserDict  # noqa: E402
 from persona_db.DatabaseModels import (  # noqa: E402
     NOTE_INTEGRATED,
@@ -671,6 +671,96 @@ class TestDashboardConfigHelpers(unittest.TestCase):
         self.assertEqual(full[-2:], ["-# 📊 今日 fake-model: 2 request", "⚠️ alert"])
         self.assertEqual(turn_debug_lines("哈基亞", "", response, brief, ["⚠️ alert"], detailed=False), ["⚠️ alert"])
         self.assertEqual(len(briefs), 1)  # off = no usage query either
+
+
+class TestRequestsPerTurn(unittest.IsolatedAsyncioTestCase):
+    """How many requests one chat turn costs: 1 / 2 / 3, parallel tool calls, remember without a round trip."""
+
+    async def asyncSetUp(self):
+        _install_moderation()
+        self._saved = copy.deepcopy(config_loader.config_toml)
+        self.state = ChatContextManager(db_path=":memory:")
+        self.persona = _persona(self.state.db)
+        self.user = UserDict(uid=5, name="shilian", preferred_name="石蓮")
+
+    async def asyncTearDown(self):
+        config_loader.config_toml.clear()  # same dict object: every module holds a reference to it
+        config_loader.config_toml.update(self._saved)
+
+    async def _turn(self, script: list, text: str = "記住喔，我明天要考試") -> tuple[TrimedResponse, FakeClient]:
+        fake = FakeClient(script)
+        self.state.llm_api.llm_apis = [fake]
+        return await self.state.chat(self.persona, self.user, text), fake
+
+    def _newest_trace(self) -> TurnTrace | None:
+        return self.state.traces.get(self.state.traces.headers()[0]["trace_id"])
+
+    def _notes(self) -> list[str]:
+        return [n.content for n in self.state.db.list_memory_notes(self.persona.uid)]
+
+    async def test_no_tool_call_is_one_request(self):
+        _, fake = await self._turn([_resp(content="嗨嗨～")], "嗨")
+        self.assertEqual(len(fake.completions.calls), 1)
+
+    async def test_reply_text_with_only_remember_is_one_request(self):
+        response, fake = await self._turn([
+            _resp(content="好，我記住了！", tool_calls=[_tool_call("c1", "remember", {"content": "石蓮明天考試"})]),
+        ])
+        self.assertEqual(len(fake.completions.calls), 1)
+        self.assertEqual(response.response_text, "好，我記住了！")
+        self.assertEqual(self._notes(), ["石蓮明天考試"])
+        trace = self._newest_trace()
+        self.assertEqual((len(trace.requests), [t.name for t in trace.tool_calls], trace.status), (1, ["remember"], "ok"))
+
+    async def test_remember_inline_can_be_turned_off(self):
+        config_loader.config_toml["memory"]["remember_inline"] = False
+        response, fake = await self._turn([
+            _resp(content="好，我記住了！", tool_calls=[_tool_call("c1", "remember", {"content": "石蓮明天考試"})]),
+            _resp(content="記好囉"),
+        ])
+        self.assertEqual(len(fake.completions.calls), 2)
+        self.assertEqual(response.response_text, "記好囉")
+
+    async def test_remember_without_reply_text_is_two_requests(self):
+        response, fake = await self._turn([
+            _resp(tool_calls=[_tool_call("c1", "remember", {"content": "石蓮明天考試"})]),
+            _resp(content="好，記住了"),
+        ])
+        self.assertEqual(len(fake.completions.calls), 2)  # nothing to send yet: the model has to write the answer
+        self.assertEqual(response.response_text, "好，記住了")
+
+    async def test_search_and_remember_in_one_response_are_two_requests(self):
+        response, fake = await self._turn([
+            _resp(content="我查一下喔", tool_calls=[_tool_call("c1", "search_memory", {"query": "考試 科目"}),
+                                                  _tool_call("c2", "remember", {"content": "石蓮明天考試"})]),
+            _resp(content="你明天考微積分，加油！"),
+        ], "我明天考試，記住喔！我之前說過要考什麼？")
+        self.assertEqual(len(fake.completions.calls), 2)  # search needs its result read: the text doesn't end it
+        tool_messages = [m for m in fake.completions.calls[1]["messages"] if m["role"] == "tool"]
+        self.assertEqual(len(tool_messages), 2)  # both calls answered in the same round
+        self.assertEqual(response.response_text, "你明天考微積分，加油！")
+        self.assertEqual(self._notes(), ["石蓮明天考試"])
+
+    async def test_a_second_round_that_needs_the_first_is_three_requests(self):
+        _, fake = await self._turn([
+            _resp(tool_calls=[_tool_call("c1", "search_memory", {"query": "樂器"})]),
+            _resp(tool_calls=[_tool_call("c2", "search_memory", {"query": "吉他 鋼琴 練習"})]),  # empty -> retry
+            _resp(content="你在學吉他吧？"),
+        ], "我之前說我在學什麼樂器？")
+        self.assertEqual(len(fake.completions.calls), 3)
+        self.assertEqual(fake.completions.calls[2]["tool_choice"], "none")  # max_tool_rounds = 2: answer now
+
+    async def test_parallel_tool_calls_is_sent_only_next_to_tools(self):
+        _, fake = await self._turn([_resp(content="嗨")], "嗨")
+        self.assertNotIn("parallel_tool_calls", fake.completions.calls[0])  # off unless the provider opts in
+        config_loader.config_toml["api_token"]["fake"]["parallel_tool_calls"] = True
+        _, fake = await self._turn([_resp(content="嗨")], "嗨")
+        self.assertIs(fake.completions.calls[0]["parallel_tool_calls"], True)
+        dream_client = FakeClient([_resp(content='{"pages": [], "notes": []}')])
+        self.state.llm_api.llm_apis = [dream_client]
+        await self.state.dream(self.persona)
+        self.assertEqual(len(dream_client.completions.calls), 1)
+        self.assertNotIn("parallel_tool_calls", dream_client.completions.calls[0])  # a dream request has no tools
 
 
 class TestPromptLayoutAndRouting(unittest.IsolatedAsyncioTestCase):

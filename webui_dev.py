@@ -94,7 +94,9 @@ class DevCompletions:
         if tool and kwargs.get("tool_choice") != "none" and messages[-1]["role"] != "tool":
             name, arg = tool
             args = {"query": arg} if name == "search_memory" else {"content": arg}
-            return resp(tool_calls=[tool_call(f"call_{len(messages)}", name, args)],
+            # like a model following the rules: a note comes with the answer (1 request); a search waits for hits
+            content = "好～小橘記下來了喵！" if name == "remember" else None
+            return resp(content=content, tool_calls=[tool_call(f"call_{len(messages)}", name, args)],
                         prompt_tokens=prompt, cached_tokens=cached, completion_tokens=12)
         return resp(content=random.choice(REPLIES), prompt_tokens=prompt, cached_tokens=cached,
                     completion_tokens=random.randint(10, 60))

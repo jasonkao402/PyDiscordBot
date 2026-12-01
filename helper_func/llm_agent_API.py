@@ -54,6 +54,12 @@ def provider_billing(name: str) -> str:
     return value if value in BILLING_MODES else "unknown"
 
 
+def provider_parallel_tools(name: str) -> bool:
+    """[api_token.<name>] parallel_tool_calls: let the model return several tool calls in one response.
+    Off unless set: some providers reject the field (helper_func/probe.py reports which models support it)."""
+    return bool(config_toml.get("api_token", {}).get(name, {}).get("parallel_tool_calls", False))
+
+
 def model_billing() -> dict[str, str]:
     """Billing mode per model id. Usage rows are keyed by model but billing is set per provider, so a model id that
     providers with different billing serve is "mixed" rather than guessed."""
@@ -319,6 +325,7 @@ class LLMAPI:
         provider: str | None = None,
         moderation_input: str | None = None,
         trace: TurnTrace | None = None,
+        inline_tools: frozenset[str] = frozenset(),
     ) -> TrimedResponse:
         """
         messages: chat messages (user / assistant)
@@ -332,6 +339,8 @@ class LLMAPI:
         provider: [api_token.<name>] to use; None = main chat provider.
         moderation_input: what the moderation UI shows as the user's message (default: last message content).
         trace: the dashboard's record of this chat turn (requests, tool calls, phase); None for internal calls.
+        inline_tools: tools whose result the model never needs (e.g. "remember"). When a response already has
+            reply text and only calls these, they run and that text is the answer: no request to read "已記下".
         """
         _timestamp = timestamp or time_ns()
         if self.debug_mode:
@@ -353,6 +362,8 @@ class LLMAPI:
             }
             if use_tools:
                 kwargs["tools"] = tools
+                if provider_parallel_tools(provider or self.main_provider):
+                    kwargs["parallel_tool_calls"] = True  # only next to `tools`: APIs reject it on its own
                 if rounds >= self.max_tool_rounds:
                     kwargs["tool_choice"] = "none"
             request_kind = kind if rounds == 0 else "tool"
@@ -393,6 +404,9 @@ class LLMAPI:
             if not (use_tools and tool_calls and rounds < self.max_tool_rounds):
                 content = message.content or ""
                 break
+            # The answer is already written and the calls only record something: run them, then stop.
+            answered_inline = bool((message.content or "").strip()) and all(
+                tc.function.name in inline_tools for tc in tool_calls)
 
             assert tool_executor is not None
             rounds += 1
@@ -426,6 +440,9 @@ class LLMAPI:
                     trace.add_tool_call(tc.function.name, args, result)  # in full; tool_log is the Discord preview
                 tool_log.append((tc.function.name, args, result[:300]))
                 message_list.append({"role": "tool", "tool_call_id": tc.id, "content": result})
+            if answered_inline:
+                content = message.content or ""
+                break
 
         thinking_content = "\n\n".join(thinking_parts)
         if not content.strip():
@@ -521,6 +538,7 @@ class LLMAPI:
         stored_prompt: str | None = None,
         msg_uid: int | None = None,
         trace: TurnTrace | None = None,
+        inline_tools: frozenset[str] = frozenset(),
     ) -> TrimedResponse:
         """Get a response from the LLM for a given persona and user prompt (and message context from recent memory).
 
@@ -563,6 +581,7 @@ class LLMAPI:
                 timestamp=_timestamp,
                 moderation_input=prompt_str,
                 trace=trace,
+                inline_tools=inline_tools,
             )
         except TimeoutError as e:
             print(f"{_debug_user_persona_pair} API request timed out. Error: {e}")

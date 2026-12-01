@@ -81,8 +81,12 @@ DEFAULT_MEMORY_RULES = """<記憶使用規則>
 - search_memory：問題涉及過去的事、別人的事，或你在上面的記憶裡找不到答案時，一定要先呼叫 search_memory 再回答；查不到就換同義詞或具體名稱再查一次。
 - 說「不記得」之前，一定要先查過。
 - remember：使用者要你記住某件事，或某件事明顯值得記住時，寫一則筆記。
+- 需要用到多個工具時（例如查記憶，同時又要記筆記），在同一次回覆裡一起呼叫，不要分成好幾次。
+- remember 不需要等結果：如果這次只是記筆記、不用查記憶，就在同一則回覆裡直接把話說完。
 記憶中標註「未確認」的內容，提起時用不確定的語氣。
 </記憶使用規則>"""
+# Tools whose result the model never needs: with reply text next to them, the turn ends without another request.
+INLINE_TOOLS = frozenset({"remember"})
 
 
 def mem_cfg(key: str, default: Any) -> Any:
@@ -471,6 +475,7 @@ class ChatContextManager:
             stored_prompt=stored_prompt,
             msg_uid=msg_uid,
             trace=trace,
+            inline_tools=INLINE_TOOLS if mem_cfg("remember_inline", True) else frozenset(),
         )
         ci = response.interaction
         if response._code != 200 or ci is None:
