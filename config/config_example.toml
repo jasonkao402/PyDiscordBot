@@ -100,13 +100,13 @@ ban_list = [
 model = "EXAMPLE_MODEL_deepseek-v4.1-flash-1017"
 url = "https://api.deepseek.com"
 keys = ["EXAMPLE_DEEPSEEK_API_KEY"]
-billing = "token"
+billing = "per_token"
 
-[api_token.some_relay]
-model = "claude-sonnet-4-6"
-url = "https://relay.example.com/v1"
-keys = ["EXAMPLE_RELAY_KEY"]
-billing = "request" # 依次計費（每次請求固定扣 1 次額度）
+[api_token.my_proxy]
+model = "EXAMPLE_MODEL_gemini-4-hydrogen"
+url = "https://my_proxy.ai/api/v1"
+keys = ["EXAMPLE_MY_PROXY_API_KEY"]
+billing = "per_request"
 
 [api_token.openrouter]
 model = "EXAMPLE_MODEL_deepseek-v4.1-flash-1017"
@@ -125,10 +125,13 @@ provider = { order = ["wafer/mxfp4"], allow_fallbacks = false }
 model = "EXAMPLE_MODEL_jev-latest"
 url = "https://api.typesafe.ai"
 keys = ["EXAMPLE_JEV_API_KEY"]
-compression = "zstd"
+billing = "per_token"
+compression = "zstd"   # request compression; omit / false for servers without zstd support (e.g. local Jev)
 
 [api_token.jev_local]
 model = "EXAMPLE_MODEL_jev-latest"
 url = "http://localhost:8017"
 keys = ["EXAMPLE_JEV_LOCAL_API_KEY"]
+billing = "per_token"
 compression = "zstd"
+
