@@ -13,7 +13,6 @@ dependencies = [
     "openai>=1.40",
     "OpenCC",
     "pydantic",
-    "toml",
     "typesafe-sdk>=0.7.5",
     "uvicorn[standard]",  # websockets for the dashboard's /ws
     "wcwidth",

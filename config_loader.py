@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-import toml
+import tomllib
 
 TOML_PATH = Path('./config/config.toml')
 config_toml: dict[str, Any] = {}
@@ -15,8 +15,8 @@ def load_toml():
         return config_toml
 
     # Load toml with chinese character support
-    with Path(TOML_PATH).open('r+', encoding='utf-8') as tomlFile:
-        _new_config = toml.load(tomlFile)
+    with Path(TOML_PATH).open('rb') as tomlFile:
+        _new_config = tomllib.load(tomlFile)
 
     config_toml.clear()
     config_toml.update(_new_config)

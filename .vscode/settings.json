@@ -4,5 +4,5 @@
     "workbench.localHistory.exclude": {
         "**/config/config.toml": true,
         "**/secrets.toml": true
-    }
+    },
 }
