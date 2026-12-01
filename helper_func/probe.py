@@ -1,24 +1,18 @@
+from __future__ import annotations
+
 import argparse
 import asyncio
-from datetime import datetime
 import json
-from pathlib import Path
 import sys
 import time
-from typing import Any, Iterable
-
-
 import tomllib
+from datetime import datetime
+from pathlib import Path
+from typing import Any
 
-from openai import (
-    APIConnectionError,
-    APIStatusError,
-    AsyncOpenAI,
-    AuthenticationError,
-    BadRequestError,
-)
+from openai import APIConnectionError, APIStatusError, AsyncOpenAI, AuthenticationError, BadRequestError
 
-TEST_TOOLS: Iterable = [
+TEST_TOOLS: list = [
     {
         "type": "function",
         "function": {
@@ -26,9 +20,7 @@ TEST_TOOLS: Iterable = [
             "description": "Get the current weather for a city.",
             "parameters": {
                 "type": "object",
-                "properties": {
-                    "city": {"type": "string", "description": "City name"},
-                },
+                "properties": {"city": {"type": "string", "description": "City name"}},
                 "required": ["city"],
             },
         },
@@ -40,16 +32,14 @@ TEST_TOOLS: Iterable = [
             "description": "Get the current local time for a city.",
             "parameters": {
                 "type": "object",
-                "properties": {
-                    "city": {"type": "string", "description": "City name"},
-                },
+                "properties": {"city": {"type": "string", "description": "City name"}},
                 "required": ["city"],
             },
         },
     },
 ]
 
-TEST_MESSAGES: Iterable = [
+TEST_MESSAGES: list = [
     {
         "role": "system",
         "content": (
@@ -78,18 +68,28 @@ def load_config(path: Path) -> dict[str, dict[str, Any]]:
     return providers
 
 
-def choose_provider(
-    providers: dict[str, dict[str, Any]], specified: str | None
-) -> tuple[str, dict[str, Any]]:
+def load_existing_models(path: Path) -> dict[str, dict[str, Any]]:
+    """讀取既有 TOML 輸出檔中的 [models.*] 紀錄，若不存在則回傳空字典。"""
+    if not path.exists():
+        return {}
+    try:
+        with path.open("rb") as f:
+            data = tomllib.load(f)
+        models = data.get("models", {})
+        return models if isinstance(models, dict) else {}
+    except Exception as e:
+        print(f"[WARN] 讀取既有結果檔 {path} 失敗（{e}），將視為無歷史紀錄。")
+        return {}
+
+
+def choose_provider(providers: dict[str, dict[str, Any]], specified: str | None) -> tuple[str, dict[str, Any]]:
     if specified:
         if specified not in providers:
-            sys.exit(
-                f"[ERROR] 找不到 provider '{specified}'。可用項目：{', '.join(providers.keys())}"
-            )
+            sys.exit(f"[ERROR] 找不到 provider '{specified}'。可用項目：{', '.join(providers.keys())}")
         return specified, providers[specified]
 
     names = list(providers.keys())
-    print("\nProviders:"+" ".join(names))
+    print("\n可用的 Providers：")
     for idx, name in enumerate(names, 1):
         cfg = providers[name]
         billing = cfg.get("billing", "unknown")
@@ -118,15 +118,18 @@ async def fetch_models(api_key: str, raw_url: str) -> tuple[str, list[Any]]:
         try:
             resp = await client.models.list()
             models = sorted(resp.data, key=lambda m: m.id)
-            return url, models
+
         except AuthenticationError:
             raise
         except Exception as e:
             last_err = e
+        else:
+            return url, models
         finally:
             await client.close()
 
-    raise RuntimeError(f"無法從 {candidates} 取得模型列表：{last_err}")
+    msg = f"無法從 {candidates} 取得模型列表：{last_err}"
+    raise RuntimeError(msg)
 
 
 def parse_selection(expr: str, max_idx: int) -> list[int]:
@@ -138,8 +141,8 @@ def parse_selection(expr: str, max_idx: int) -> list[int]:
     selected: list[int] = []
     seen: set[int] = set()
 
-    for token in expr.split(","):
-        token = token.strip()
+    for _token in expr.split(","):
+        token = _token.strip()
         if not token:
             continue
         if "-" in token:
@@ -165,52 +168,16 @@ def parse_selection(expr: str, max_idx: int) -> list[int]:
     return selected
 
 
-async def test_single_model(
-    client: AsyncOpenAI,
-    model_id: str,
-    semaphore: asyncio.Semaphore,
-) -> dict[str, Any]:
+async def test_single_model(client: AsyncOpenAI, model_id: str, semaphore: asyncio.Semaphore) -> dict[str, Any]:
     async with semaphore:
         t0 = time.perf_counter()
+        tested_at = datetime.now().astimezone().isoformat(timespec="seconds")
         try:
             resp = await client.chat.completions.create(
-                model=model_id,
-                messages=TEST_MESSAGES,
-                tools=TEST_TOOLS,
-                tool_choice="auto",
-                parallel_tool_calls=True,
+                model=model_id, messages=TEST_MESSAGES, tools=TEST_TOOLS, tool_choice="auto", parallel_tool_calls=True
             )
             elapsed = time.perf_counter() - t0
             choice = resp.choices[0]
-            tool_calls = choice.message.tool_calls or []
-            called_names = [tc.function.name for tc in tool_calls if tc.type == "function"]
-            usage_tokens = getattr(resp.usage, "total_tokens", None)
-
-            if len(called_names) >= 2:
-                status = "PASS"
-                parallel_supported = True
-                detail = f"called {len(called_names)} tools: {', '.join(called_names)}"
-            elif len(called_names) == 1:
-                status = "SINGLE_ONLY"
-                parallel_supported = False
-                detail = f"only 1 tool called: {called_names[0]}"
-            else:
-                text_preview = (choice.message.content or "").replace("\n", " ")[:50]
-                status = "NO_TOOL_CALL"
-                parallel_supported = False
-                detail = f"plain text response: {text_preview}"
-
-            return {
-                "model": model_id,
-                "status": status,
-                "parallel_supported": parallel_supported,
-                "tool_calls": len(called_names),
-                "called_tools": called_names,
-                "tokens": usage_tokens,
-                "latency_s": round(elapsed, 2),
-                "detail": detail,
-            }
-
         except BadRequestError as e:
             elapsed = time.perf_counter() - t0
             msg = str(e.message) if hasattr(e, "message") else str(e)
@@ -229,10 +196,10 @@ async def test_single_model(
                 "called_tools": [],
                 "tokens": None,
                 "latency_s": round(elapsed, 2),
+                "tested_at": tested_at,
                 "detail": msg.replace("\n", " ")[:120],
-            }
-
-        except (APIStatusError, APIConnectionError, Exception) as e:
+                }
+        except (APIStatusError, APIConnectionError, TypeError, Exception) as e:
             elapsed = time.perf_counter() - t0
             status_code = getattr(e, "status_code", None)
             status = f"HTTP_{status_code}" if status_code else "CONN_ERROR"
@@ -244,8 +211,38 @@ async def test_single_model(
                 "called_tools": [],
                 "tokens": None,
                 "latency_s": round(elapsed, 2),
+                "tested_at": tested_at,
                 "detail": str(e).replace("\n", " ")[:120],
             }
+        tool_calls = choice.message.tool_calls or []
+        called_names = [tc.function.name for tc in tool_calls if tc.type == "function"]
+        usage_tokens = getattr(resp.usage, "total_tokens", None)
+
+        if len(called_names) >= 2:
+            status = "PASS"
+            parallel_supported = True
+            detail = f"called {len(called_names)} tools: {', '.join(called_names)}"
+        elif len(called_names) == 1:
+            status = "SINGLE_ONLY"
+            parallel_supported = False
+            detail = f"only 1 tool called: {called_names[0]}"
+        else:
+            text_preview = (choice.message.content or "").replace("\n", " ")[:50]
+            status = "NO_TOOL_CALL"
+            parallel_supported = False
+            detail = f"plain text response: {text_preview}"
+
+        return {
+            "model": model_id,
+            "status": status,
+            "parallel_supported": parallel_supported,
+            "tool_calls": len(called_names),
+            "called_tools": called_names,
+            "tokens": usage_tokens,
+            "latency_s": round(elapsed, 2),
+            "tested_at": tested_at,
+            "detail": detail,
+        }
 
 
 def toml_value(val: Any) -> str:
@@ -261,45 +258,49 @@ def toml_value(val: Any) -> str:
     return json.dumps(str(val), ensure_ascii=False)
 
 
-def serialize_results_to_toml(
-    provider: str,
-    base_url: str,
-    billing: str,
-    results: list[dict[str, Any]],
+def serialize_merged_to_toml(
+    provider: str, base_url: str, billing: str, merged_models: dict[str, dict[str, Any]]
 ) -> str:
-    tested_at = datetime.now().astimezone().isoformat(timespec="seconds")
-    supported = [r["model"] for r in results if r["parallel_supported"]]
+    updated_at = datetime.now().astimezone().isoformat(timespec="seconds")
+    sorted_ids = sorted(merged_models.keys())
+    supported = [mid for mid in sorted_ids if merged_models[mid].get("parallel_supported") is True]
 
     lines: list[str] = [
         "[meta]",
         f"provider = {toml_value(provider)}",
         f"base_url = {toml_value(base_url)}",
         f"billing = {toml_value(billing)}",
-        f"tested_at = {toml_value(tested_at)}",
-        f"total_tested = {len(results)}",
+        f"updated_at = {toml_value(updated_at)}",
+        f"total_tested = {len(sorted_ids)}",
         f"parallel_supported_count = {len(supported)}",
     ]
 
     if supported:
         lines.append("parallel_supported_models = [")
-        for m in supported:
-            lines.append(f"  {toml_value(m)},")
+        lines.extend(f"  {toml_value(m)}," for m in supported)
         lines.append("]")
     else:
         lines.append("parallel_supported_models = []")
 
-    for r in results:
-        model_key = json.dumps(r["model"], ensure_ascii=False)
-        lines.append("")
-        lines.append(f"[models.{model_key}]")
-        lines.append(f"status = {toml_value(r['status'])}")
-        lines.append(f"parallel_supported = {toml_value(r['parallel_supported'])}")
-        lines.append(f"tool_calls = {r['tool_calls']}")
-        lines.append(f"called_tools = {toml_value(r['called_tools'])}")
-        lines.append(f"latency_s = {r['latency_s']}")
-        if r["tokens"] is not None:
-            lines.append(f"tokens = {r['tokens']}")
-        lines.append(f"detail = {toml_value(r['detail'])}")
+    for mid in sorted_ids:
+        r = merged_models[mid]
+        model_key = json.dumps(mid, ensure_ascii=False)
+        lines.extend(
+            (
+                "",
+                f"[models.{model_key}]",
+                f"status = {toml_value(r.get('status', 'UNKNOWN'))}",
+                f"parallel_supported = {toml_value(bool(r.get('parallel_supported', False)))}",
+                f"tool_calls = {int(r.get('tool_calls', 0))}",
+                f"called_tools = {toml_value(r.get('called_tools', []))}",
+                f"latency_s = {float(r.get('latency_s', 0.0))}",
+            )
+        )
+        if r.get("tokens") is not None:
+            lines.append(f"tokens = {int(r['tokens'])}")
+        if r.get("tested_at"):
+            lines.append(f"tested_at = {toml_value(r['tested_at'])}")
+        lines.append(f"detail = {toml_value(r.get('detail', ''))}")
 
     return "\n".join(lines) + "\n"
 
@@ -311,26 +312,22 @@ def print_results(results: list[dict[str, Any]]) -> None:
     for r in results:
         tok = str(r["tokens"]) if r["tokens"] is not None else "-"
         detail_short = r["detail"][:40]
-        print(
-            f"{r['model']:<38} | {r['status']:<16} | {r['latency_s']:>5.2f}s | {tok:>6} | {detail_short}"
-        )
+        print(f"{r['model']:<38} | {r['status']:<16} | {r['latency_s']:>5.2f}s | {tok:>6} | {detail_short}")
     print("=" * 118)
 
 
 async def main() -> None:
     parser = argparse.ArgumentParser(
-        description="批次測試 OpenAI 相容供應商模型的 parallel_tool_calls 支援度"
+        description="批次測試 OpenAI 相容供應商模型的 parallel_tool_calls 支援度（支援增量累加）"
     )
-    parser.add_argument("provider", nargs="?", help="config.toml 中的 provider 名稱（省略則互動選取）")
+    parser.add_argument("provider", nargs="?", help="config/config.toml 中的 provider 名稱（省略則互動選取）")
     parser.add_argument("-c", "--config", default="config/config.toml", help="設定檔路徑（預設 config/config.toml）")
     parser.add_argument("-f", "--filter", default="", help="依關鍵字過濾顯示的模型（不分大小寫）")
-    parser.add_argument("-j", "--concurrency", type=int, default=2, help="最大並發請求數（預設 2）")
-    parser.add_argument(
-        "-o",
-        "--output",
-        help="輸出 TOML 路徑（預設為 parallel_test_<provider>.toml）",
-    )
-    parser.add_argument("--no-save", action="store_true", help="僅在終端機顯示，不輸出檔案")
+    parser.add_argument("-j", "--concurrency", type=int, default=3, help="最大並發請求數（預設 3）")
+    parser.add_argument("-o", "--output", help="輸出 TOML 路徑（預設為 provider_survey/test_<provider>.toml）")
+    parser.add_argument("--force", action="store_true", help="強制重測已存在於 TOML 中的模型並覆寫該筆紀錄")
+    parser.add_argument("--retry-failed", action="store_true", help="僅重測先前狀態非 PASS 的模型，其餘已測項目仍跳過")
+    parser.add_argument("--no-save", action="store_true", help="僅在終端機顯示，不寫入檔案")
     args = parser.parse_args()
 
     providers = load_config(Path(args.config))
@@ -342,6 +339,11 @@ async def main() -> None:
     api_key = keys[0]
     raw_url = cfg.get("url", "")
     billing = cfg.get("billing", "unknown")
+
+    out_path = Path(args.output) if args.output else Path(f"provider_survey/test_{provider_name}.toml")
+    existing_models = load_existing_models(out_path)
+    if existing_models:
+        print(f"[INFO] 已載入歷史結果檔 {out_path}（已有 {len(existing_models)} 筆模型紀錄）。")
 
     print(f"\n[INFO] 正在連線至 [{provider_name}] ({raw_url}) 取得模型列表...")
     resolved_url, models = await fetch_models(api_key, raw_url)
@@ -356,24 +358,43 @@ async def main() -> None:
     print(f"[INFO] 成功連線（Base URL: {resolved_url}），共 {len(models)} 個模型：\n")
     for idx, m in enumerate(models, 1):
         owner = getattr(m, "owned_by", "-")
-        extra = m.model_dump(exclude={"id", "object", "created", "owned_by"})
-        extra_hint = f"  extra={list(extra.keys())}" if extra else ""
-        print(f"  [{idx:>3}] {m.id:<45} (owned_by: {owner}){extra_hint}")
+        prev = existing_models.get(m.id)
+        tag = f"[DONE: {prev.get('status', 'TESTED')}]" if prev else "[NEW]"
+        print(f"  [{idx:>3}] {m.id:<45} {tag:<22} (owned_by: {owner})")
 
-    raw_sel = input("\n請輸入要測試的模型編號（支援 1,2,3 或 3-17 或 all）: ")
+    loop = asyncio.get_event_loop()
+
+    raw_sel = await loop.run_in_executor(None, input, "\n請輸入要測試的模型編號（支援 1,2,3 或 3-17 或 all）: ")
     indices = parse_selection(raw_sel, len(models))
     if not indices:
         sys.exit("[INFO] 未選取任何有效模型，已結束。")
 
-    target_models = [models[i - 1].id for i in indices]
+    selected_models = [models[i - 1].id for i in indices]
 
-    print(f"\n[INFO] 準備測試 {len(target_models)} 個模型（billing={billing}, concurrency={args.concurrency}）")
-    if billing == "per_request":
+    # 依據既有 TOML 過濾已測項目
+    target_models: list[str] = []
+    skipped_models: list[str] = []
+    for mid in selected_models:
+        prev = existing_models.get(mid)
+        if prev is None or args.force or (args.retry_failed and prev.get("status") != "PASS"):
+            target_models.append(mid)
+        else:
+            skipped_models.append(mid)
+
+    if skipped_models:
+        print(f"\n[SKIP] 已自動跳過 {len(skipped_models)} 個已測模型（加 --force 可強制重測）。")
+
+    if not target_models:
+        sys.exit("[INFO] 選取的模型皆已測試完成，無需發送任何請求。")
+
+    print(f"\n[INFO] 準備測試 {len(target_models)} 個新模型（billing={billing}, concurrency={args.concurrency}）")
+    if billing == "request":
         print(f"[WARN] 此供應商為依次計費，本次測試預計消耗 {len(target_models)} 次請求額度。")
     else:
         print("[INFO] 此供應商為依量計費，每個模型約消耗 150-300 tokens。")
 
-    confirm = input("確認開始發送測試請求？[y/N]: ").strip().lower()
+    confirm = await loop.run_in_executor(None, input, "確認開始發送測試請求？[y/N]: ")
+    confirm = confirm.strip().lower()
     if confirm != "y":
         sys.exit("[INFO] 已取消測試。")
 
@@ -388,10 +409,16 @@ async def main() -> None:
     print_results(results)
 
     if not args.no_save:
-        out_path = Path(args.output) if args.output else Path(f"parallel_test_{provider_name}.toml")
-        toml_text = serialize_results_to_toml(provider_name, resolved_url, billing, results)
+        merged_models = dict(existing_models)
+        for r in results:
+            entry = {k: v for k, v in r.items() if k != "model"}
+            merged_models[r["model"]] = entry
+
+        toml_text = serialize_merged_to_toml(provider_name, resolved_url, billing, merged_models)
         out_path.write_text(toml_text, encoding="utf-8")
-        print(f"\n[INFO] 測試結果已存檔至：{out_path}")
+        print(
+            f"\n[INFO] 測試結果已累加存檔至：{out_path}（本次新增/更新 {len(results)} 筆，累計共 {len(merged_models)} 筆）"
+        )
 
 
 if __name__ == "__main__":
