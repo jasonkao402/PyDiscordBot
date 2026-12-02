@@ -25,10 +25,28 @@ import time
 from config_loader import cfg
 from helper_func.chat_context_manager import ChatContextManager
 from persona_db.PersonaDatabase import DB_DEFAULT_PATH
+import unicodedata
 
 # rough budget per batch on top of the transcript text: system prompt + output spec + current pages
 _OVERHEAD_CHARS = 1500
 
+def _char_width(ch: str) -> int:
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def _fit_col(text: str, col_width: int, max_width: int | None = None) -> str:
+    limit = col_width if max_width is None else max_width
+    out: list[str] = []
+    w = 0
+    for ch in text:
+        cw = _char_width(ch)
+        if w + cw > limit:
+            break
+        out.append(ch)
+        w += cw
+    return "".join(out) + " " * (col_width - w)
 
 def _plan(state: ChatContextManager, persona_ids: set[int] | None, batch: int) -> list[dict]:
     rows = []
@@ -53,8 +71,8 @@ def _print_plan(rows: list[dict], model: str, provider: str) -> None:
     print(f"Dream model: {model} @ {provider}")
     print(f"{'persona':<28}{'turns':>7}{'batches':>9}  {'history':<23}{'≈in chars':>11}{'≈out chars':>11}")
     for r in rows:
-        name = f"#{r['persona'].uid} {r['persona'].persona_name}"[:26]
-        print(f"{name:<28}{r['turns']:>7}{r['batches']:>9}  {r['first']} → {r['last']:<10}{r['in_chars']:>11,}{r['out_chars']:>11,}")
+        name = _fit_col(f"#{r['persona'].uid} {r['persona'].persona_name}", col_width=28, max_width=26)
+        print(f"{name}{r['turns']:>7}{r['batches']:>9}  {r['first']} → {r['last']:<10}{r['in_chars']:>11,}{r['out_chars']:>11,}")
     total = sum(r["batches"] for r in rows)
     print(f"Total: {sum(r['turns'] for r in rows)} turns, {total} requests "
           f"(≈{sum(r['in_chars'] for r in rows):,} input / {sum(r['out_chars'] for r in rows):,} output chars; "
