@@ -277,9 +277,14 @@ class LLMChatCog(commands.Cog):
         if not self._can_manage(_persona, interaction.user.id):
             await interaction.response.send_message("只有角色擁有者或管理員可以回退共用的對話。", ephemeral=True)
             return
-        removed = self.state.goback(_persona.uid)
-        if removed:
-            await interaction.response.send_message(f"The last interaction for {_persona.persona_name} has been reverted.")
+        result = self.state.goback(_persona.uid)
+        if result:
+            msg = f"The last interaction for {_persona.persona_name} has been reverted."
+            if result.notes_deleted:
+                msg += f"（同時清除了 {result.notes_deleted} 則該輪記下的筆記）"
+            if result.was_consolidated or result.dreaming_in_progress:
+                msg += "\n⚠️ 注意：該輪對話已進入或完成記憶整理，相關內容可能已寫入記憶頁，建議用 `/mymemory` 確認。"
+            await interaction.response.send_message(msg)
         else:
             await interaction.response.send_message(f"No interactions to revert for {_persona.persona_name}.")
 

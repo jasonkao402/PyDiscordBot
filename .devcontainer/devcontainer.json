@@ -27,6 +27,9 @@
     "PATH": "/home/vscode/.local/bin:${containerEnv:PATH}",
     "TZ": "UTC"
   },
+  "runArgs": [
+    "--add-host=host.docker.internal:host-gateway"
+  ],
   "postCreateCommand": "sudo chown -R vscode:vscode /home/vscode/.claude /home/vscode/.gemini /home/vscode/.cache/uv /home/vscode/.vscode-server .venv && sudo rm -f /etc/sudoers.d/vscode && uv sync",
   "customizations": {
     "vscode": {

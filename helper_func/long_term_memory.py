@@ -80,24 +80,26 @@ def tokenize(text: str) -> list[str]:
     return list(_tokenize_normalized(normalize(text)))
 
 
-# Words that turn a known fact into news (simplified: matched after normalize()). 不 and 没 are stopwords, so
-# without this "不喜歡漢堡了" would look exactly like "喜歡吃漢堡".
+# Minimal offline fallback when local Jev is unavailable (simplified: matched after normalize()). 不 and 没 are
+# stopwords, so without this "不喜歡漢堡了" would look identical to "喜歡吃漢堡". Do not keep growing this list:
+# live semantic duplicate-vs-update checks are handled by JevAPI.check_note_duplicate().
 CHANGE_MARKERS = ("不", "没", "别", "无", "未", "非", "再", "已经", "改", "换", "戒", "停")
 
 
-def note_coverage(note: str, reference: str, names: Iterable[str] = ()) -> float:
+def note_coverage(note: str, reference: str, names: Iterable[str] = (), *, check_change_markers: bool = True) -> float:
     """How much of a new note `reference` already says: the share of the note's content words found in it (0–1).
 
-    Names don't count as content ("石蓮喜歡漢堡" vs "喜歡吃漢堡" is 1.0). A change/negation word in the note that the
-    reference doesn't have in the same place ("不喜" vs only "喜歡") makes it 0: an update is never a duplicate.
+    Names don't count as content ("石蓮喜歡漢堡" vs "喜歡吃漢堡" is 1.0). When `check_change_markers` is True
+    (offline fallback without Jev), a change/negation word the reference lacks makes it 0.
     """
     note_n, ref_n = normalize(note), normalize(reference)
-    for marker in CHANGE_MARKERS:
-        start = 0
-        while (i := note_n.find(marker, start)) != -1:
-            if note_n[i:i + len(marker) + 1] not in ref_n:
-                return 0.0
-            start = i + 1
+    if check_change_markers:
+        for marker in CHANGE_MARKERS:
+            start = 0
+            while (i := note_n.find(marker, start)) != -1:
+                if note_n[i : i + len(marker) + 1] not in ref_n:
+                    return 0.0
+                start = i + 1
     name_set = {normalize(n).strip() for n in names if n} - {""}
     words = {t for t in _tokenize_normalized(note_n) if not any(t in n or n in t for n in name_set)}
     if not words:
@@ -365,7 +367,9 @@ DEFAULT_DREAM_SYSTEM = """你是「{persona}」的記憶整理者。
 原則：
 - 以對話紀錄為準。筆記和對話紀錄矛盾，判定 rejected 並說明原因。
 - 來源在本批對話中的筆記，若本批紀錄找不到根據也判定 rejected；來源是較早對話或舊版摘要的筆記，原始對話不在本批，只要不矛盾就納入（標為「舊摘要，未確認」）。
+- 關於使用者的事實，只採信使用者親口說過或明確肯定的內容；{persona} 為了接話、玩笑或角色扮演而猜測、附和、腦補的內容，不可當成使用者的事實記下來。
 - 抽象整理，不要逐句抄寫；合併重複，刪掉過時或已不重要的內容。
+- 居住地、工作、計畫進度等會隨時間改變的狀態，當較新的對話明確取代舊狀態時，直接以最新現況覆寫，不要讓新舊狀態並存造成矛盾；若前史有脈絡價值，簡短附註即可（例如「現居美國（2026-07 已定居，原住台灣）」）。
 - 每條事實後面標註（日期，來源，已確認/未確認）：使用者親口說的是「已確認」，推測的是「未確認」。
 - 有時效的事（考試、約會、出差……）要寫出日期；已經過去的改成過去式或刪除。今天是 {today}。
 - 使用者頁的第一行寫「# 名字：一句話摘要」。每頁不超過 {page_chars} 字。
@@ -505,7 +509,7 @@ def parse_dream_output(
         if not isinstance(item, dict):
             continue
         try:
-            note_uid = int(item.get("note_id"))
+            note_uid = int(item.get("note_id"))  # pyright: ignore[reportArgumentType]
         except (TypeError, ValueError):
             continue
         verdict = str(item.get("verdict", "")).strip().lower()

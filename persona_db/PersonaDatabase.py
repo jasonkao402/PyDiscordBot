@@ -347,9 +347,19 @@ class PersonaDatabase:
             return self.chat_interactions.mark_memorized(msg_uid, summary=summary)
 
     def delete_chat_interaction(self, msg_uid: int) -> bool:
-        """Delete a chat interaction record."""
+        """Delete a chat interaction record and any pending notes created by that turn."""
         with self.transaction():
+            self.memory_notes.delete_by_source_msg(msg_uid)
             return self.chat_interactions.delete(msg_uid)
+
+    def revert_chat_interaction(self, msg_uid: int) -> tuple[bool, int, bool]:
+        """Atomically delete a turn and its pending notes; returns (deleted, pending_notes_deleted, was_consolidated)."""
+        with self.transaction():
+            row = self.chat_interactions.fetch_by_msg_uid(msg_uid)
+            was_consolidated = bool(row and row.is_memorized)
+            notes_deleted = self.memory_notes.delete_by_source_msg(msg_uid)
+            deleted = self.chat_interactions.delete(msg_uid)
+            return deleted, notes_deleted, was_consolidated
 
     # ------------------------------------------------------------------ legacy persona memories
 

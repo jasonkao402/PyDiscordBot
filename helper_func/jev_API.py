@@ -81,6 +81,52 @@ class JevAPI:
             ],
         )
 
+    @staticmethod
+    def _q_has_new_info() -> Noul:
+        return Noul(
+            instructions=(
+                "Does candidate_note contain ANY new information, new event, status change "
+                "(such as a plan now completed), or contradiction/negation compared to existing_memory?"
+            )
+        )
+
+    @staticmethod
+    def _q_status_change() -> Noul:
+        return Noul(
+            instructions=(
+                "Does candidate_note negate, reverse, or update the status/tense of existing_memory "
+                "(for example: a past plan is now done, a habit stopped, a status changed)?"
+            )
+        )
+
+    async def check_note_duplicate(
+        self, existing_memory: str, candidate_note: str, subject_name: str
+    ) -> dict[str, float] | None:
+        """Judge whether `candidate_note` adds new info or changes status relative to `existing_memory`.
+
+        Returns {"has_new_info": float, "status_change": float} in [0, 1], or None on failure/timeout
+        so callers fail open and never drop a real user update.
+        """
+        try:
+            async with asyncio.timeout(float(cfg("memory", "jev_timeout", 10))):
+                response = await self.client.system_one(
+                    state={
+                        "existing_memory": f"關於{subject_name}：{existing_memory}",
+                        "candidate_note": candidate_note,
+                    },
+                    questions={
+                        "has_new_info": self._q_has_new_info(),
+                        "status_change": self._q_status_change(),
+                    },
+                )
+            return {
+                "has_new_info": float(response.nouls["has_new_info"].noul),
+                "status_change": float(response.nouls["status_change"].noul),
+            }
+        except Exception as e:
+            logger.warning("Jev check_note_duplicate skipped: %r", e)
+            return None
+
     async def analyze_turn(self, user_prompt: str, reply: str, persona_name: str, subject_name: str) -> dict | None:
         """Intent, topic, memorability and decision impact of one turn in a single call.
 

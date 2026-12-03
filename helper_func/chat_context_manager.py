@@ -22,6 +22,7 @@ from helper_func.long_term_memory import (
     SearchHit,
     build_dream_prompt,
     format_hits,
+    normalize,
     note_coverage,
     parse_dream_output,
     render_template,
@@ -86,6 +87,7 @@ DEFAULT_MEMORY_RULES = """<記憶使用規則>
 - 需要用到多個工具時（例如查記憶，同時又要記筆記），在同一次回覆裡一起呼叫，不要分成好幾次。
 - remember 不需要等結果：如果這次只是記筆記、不用查記憶，就在同一則回覆裡直接把話說完。
 - <當下> 裡的時間、說話的人和自我介紹每輪都會附上，不要記成筆記；已經在記憶裡、也沒有變化的事，不用再記。
+- 記憶頁與較早的對話紀錄衝突時，以較新日期和記憶頁為準。
 記憶中標註「未確認」的內容，提起時用不確定的語氣。
 </記憶使用規則>"""
 # Tools whose result the model never needs: with reply text next to them, the turn ends without another request.
@@ -106,6 +108,14 @@ def _first_line(text: str) -> str:
         if line.strip():
             return line.strip().lstrip("#").strip()
     return ""
+
+
+@dataclass
+class GobackResult:
+    interaction: ChatInteraction
+    notes_deleted: int = 0
+    was_consolidated: bool = False
+    dreaming_in_progress: bool = False
 
 
 @dataclass
@@ -150,7 +160,7 @@ class _ToolSession:
             content = str(args.get("content", "")).strip()[:500]
             if not content:
                 return "（沒有內容可以記）"
-            if known_in := self.ctx.already_known(self.persona, self.user_dict, content, self.notes):
+            if known_in := await self.ctx.already_known(self.persona, self.user_dict, content, self.notes):
                 return f"不用再記：這件事已經在{known_in}裡了。"
             self.notes.append(content)
             return "已記下，之後整理記憶時會納入。"
@@ -321,13 +331,19 @@ class ChatContextManager:
         self.db.set_session_reset(persona_uid, time_ns())
         self._hydrated.add(persona_uid)
 
-    def goback(self, persona_uid: int) -> ChatInteraction | None:
-        """Revert the last turn in memory and delete its transcript row."""
+    def goback(self, persona_uid: int) -> GobackResult | None:
+        """Revert the last turn in memory and atomically delete its transcript row and pending notes."""
         self.ensure_session(persona_uid)
         removed = self.llm_api.revert_last_interaction(persona_uid)
-        if removed:
-            self.db.delete_chat_interaction(removed.msg_uid)
-        return removed
+        if not removed:
+            return None
+        _deleted, notes_deleted, was_consolidated = self.db.revert_chat_interaction(removed.msg_uid)
+        return GobackResult(
+            interaction=removed,
+            notes_deleted=notes_deleted,
+            was_consolidated=was_consolidated,
+            dreaming_in_progress=self.is_dreaming(persona_uid),
+        )
 
     def forget_user(self, persona_uid: int, user_uid: int) -> tuple[bool, int]:
         return self.db.forget_user(persona_uid, user_uid)
@@ -389,13 +405,21 @@ class ChatContextManager:
         budget = int(mem_cfg("inject_user_chars", 1500))
         return f"<關於{user_dict.effective_name}的記憶>\n{_truncate(page.content, budget, self._search_hint())}\n</關於{user_dict.effective_name}的記憶>"
 
-    def already_known(self, persona: Persona, user_dict: UserDict, note: str, buffered: Sequence[str] = ()) -> str | None:
+    async def already_known(
+        self, persona: Persona, user_dict: UserDict, note: str, buffered: Sequence[str] = ()
+    ) -> str | None:
         """Where a new `remember` note is already known, or None if it adds something.
 
         The speaker's /setname self-introduction is in every request's depth 0, so the model kept noting it again on
         every turn. Compared against: that self-introduction, notes already taken this turn, the persona's pending
         notes, and the entries of the speaker's page and the shared page. [memory] note_dedupe_threshold = 0 turns
         this off.
+
+        Two-stage when local Jev is available ([memory] use_jev = true):
+          1. Cheap lexical overlap (without keyword lists) picks overlapping candidates (0 ms for unrelated news).
+          2. Jev scores novelty & status-change so plan->completed updates and negations pass without growing
+             CHANGE_MARKERS. On Jev failure/timeout, fails open (keeps the note).
+        When Jev is disabled/unavailable, falls back to note_coverage(..., check_change_markers=True).
         """
         threshold = float(mem_cfg("note_dedupe_threshold", 0.7))
         if threshold <= 0:
@@ -411,7 +435,31 @@ class ChatContextManager:
             if page:
                 sources += [(label, entry) for entry in split_page_entries(page.content)]
         names = (user_dict.effective_name, persona.persona_name)
-        return next((label for label, text in sources if note_coverage(note, text, names) >= threshold), None)
+        use_jev = self.jev_api is not None and bool(mem_cfg("use_jev", True))
+        if not use_jev:
+            return next((label for label, text in sources if note_coverage(note, text, names) >= threshold), None)
+
+        note_norm = normalize(note).strip()
+        candidates: list[tuple[float, str, str]] = []
+        for label, text in sources:
+            if note_norm and note_norm == normalize(text).strip():
+                return label  # identical text: no need to call Jev
+            cov = note_coverage(note, text, names, check_change_markers=False)
+            if cov >= threshold:
+                candidates.append((cov, label, text))
+        if not candidates:
+            return None
+
+        candidates.sort(key=lambda item: -item[0])
+        max_new = float(mem_cfg("jev_dedupe_max_new", 0.30))
+        max_change = float(mem_cfg("jev_dedupe_max_change", 0.11))
+        assert self.jev_api is not None
+        for _, label, text in candidates[:2]:
+            scores = await self.jev_api.check_note_duplicate(text, note, user_dict.effective_name)
+            self.db.record_llm_usage(self.usage_day(), self.jev_api.jev_model or "jev", "jev", error=scores is None)
+            if scores is not None and scores["has_new_info"] < max_new and scores["status_change"] < max_change:
+                return label
+        return None
 
     def build_memory_context(self, persona: Persona, user_dict: UserDict) -> str:
         """Everything memory-related that one request sees (for debugging / tests)."""

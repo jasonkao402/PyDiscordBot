@@ -192,6 +192,8 @@ class TestDreamParsing(unittest.TestCase):
         self.assertRegex(prompt, r"note_id=2[^\n]*來源：舊版摘要")
         self.assertRegex(prompt, r"note_id=3[^\n]*來源：較早的對話")
         self.assertIn("只要不矛盾就納入", ltm.DEFAULT_DREAM_SYSTEM)
+        self.assertIn("腦補", ltm.DEFAULT_DREAM_SYSTEM)
+        self.assertIn("覆寫", ltm.DEFAULT_DREAM_SYSTEM)
 
     def test_render_template_leaves_json_braces(self):
         self.assertEqual(ltm.render_template('{persona} {"a": 1}', persona="哈基亞"), '哈基亞 {"a": 1}')
@@ -447,14 +449,46 @@ class TestChatContextManager(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fresh.ensure_session(self.persona.uid), 2)
         self.assertEqual([c.user_prompt for c in fresh.llm_api.inspect_memory(self.persona.uid)], ["一", "二"])
 
-        removed = fresh.goback(self.persona.uid)
-        self.assertEqual(removed.user_prompt, "二")
-        self.assertIsNone(self.db.get_chat_interaction(removed.msg_uid))
+        result = fresh.goback(self.persona.uid)
+        self.assertIsNotNone(result)
+        self.assertEqual(result.interaction.user_prompt, "二")
+        self.assertEqual(result.notes_deleted, 0)
+        self.assertFalse(result.was_consolidated)
+        self.assertIsNone(self.db.get_chat_interaction(result.interaction.msg_uid))
 
         fresh.bonk(self.persona.uid)
         restarted = ChatContextManager(db_path=":memory:")
         restarted.db = self.db
         self.assertEqual(restarted.ensure_session(self.persona.uid), 0)  # bonk survives restarts
+
+    async def test_goback_deletes_turns_pending_notes_only(self):
+        await self._chat([
+            _resp(content="記住了", tool_calls=[_tool_call("c1", "remember", {"content": "石蓮喜歡拉麵"})]),
+        ], "我喜歡拉麵")
+        await self._chat([
+            _resp(content="回錯了", tool_calls=[_tool_call("c2", "remember", {"content": "石蓮明天出差"})]),
+        ], "我明天出差")
+        self.assertEqual([n.content for n in self.db.list_memory_notes(self.persona.uid)],
+                         ["石蓮喜歡拉麵", "石蓮明天出差"])
+
+        reverted = self.state.goback(self.persona.uid)
+        self.assertIsNotNone(reverted)
+        self.assertEqual((reverted.notes_deleted, reverted.was_consolidated), (1, False))
+        # Only the reverted turn's pending note is removed; earlier turn's note stays intact.
+        self.assertEqual([n.content for n in self.db.list_memory_notes(self.persona.uid)], ["石蓮喜歡拉麵"])
+
+        # If a turn was already consolidated by dreaming, goback reports was_consolidated=True and keeps integrated history.
+        n1 = self.db.list_memory_notes(self.persona.uid)[0]
+        dream_json = json.dumps({
+            "pages": [{"subject": "user:5", "content": "# 石蓮\n- 喜歡拉麵"}],
+            "notes": [{"note_id": n1.note_uid, "verdict": "integrated", "reason": "ok"}],
+        }, ensure_ascii=False)
+        self.state.llm_api.llm_apis = [FakeClient([_resp(content=dream_json)])]
+        await self.state.dream(self.persona)
+        reverted2 = self.state.goback(self.persona.uid)
+        self.assertIsNotNone(reverted2)
+        self.assertEqual((reverted2.notes_deleted, reverted2.was_consolidated), (0, True))
+        self.assertEqual([n.status for n in self.db.list_memory_notes(self.persona.uid)], [NOTE_INTEGRATED])
 
     async def test_auto_dream_threshold(self):
         for text in ("一", "二"):
@@ -840,6 +874,55 @@ class TestNoteDedupe(unittest.IsolatedAsyncioTestCase):
         config_loader.config_toml["memory"]["note_dedupe_threshold"] = 0
         await self._remember("石蓮喜歡吃漢堡", "石蓮喜歡吃漢堡")
         self.assertEqual(self._notes(), ["石蓮喜歡吃漢堡", "石蓮喜歡吃漢堡"])
+
+    async def test_jev_semantic_dedupe_allows_status_progression_and_fails_open(self):
+        class _FakeJev:
+            jev_model = "jev-fake"
+
+            def __init__(self, script: list[dict[str, float] | None]):
+                self.script = list(script)
+                self.calls: list[tuple[str, str, str]] = []
+
+            async def check_note_duplicate(self, existing: str, note: str, subject: str) -> dict[str, float] | None:
+                self.calls.append((existing, note, subject))
+                return self.script.pop(0)
+
+        config_loader.config_toml["memory"]["use_jev"] = True
+        self.state.db.commit_dream(
+            self.persona.uid,
+            [(user_subject(5), "# 石蓮\n- 拿到簽證，準備搬去美國（2026-03，對話，已確認）")],
+            [],
+            [],
+        )
+        fake_jev = _FakeJev([
+            {"has_new_info": 0.05, "status_change": 0.12},  # plan -> completed: keep
+            {"has_new_info": 0.06, "status_change": 0.04},  # true duplicate: block
+            None,  # Jev outage: fail open (keep)
+        ])
+        self.state.jev_api = fake_jev  # type: ignore[assignment]
+
+        # 1. Plan -> completed has lexical overlap 1.0 and no CHANGE_MARKERS, yet Jev keeps it.
+        [r1] = await self._remember("石蓮搬去美國了")
+        self.assertEqual(r1, "已記下，之後整理記憶時會納入。")
+        # 2. Unrelated new note skips Jev completely (0 calls).
+        calls_before = len(fake_jev.calls)
+        [r2] = await self._remember("石蓮最近在研究 Rust")
+        self.assertEqual(r2, "已記下，之後整理記憶時會納入。")
+        self.assertEqual(len(fake_jev.calls), calls_before)
+        # 3. Exact identical pending note short-circuits without calling Jev.
+        [r3] = await self._remember("石蓮最近在研究 Rust")
+        self.assertIn("已經在待整理的筆記裡", r3)
+        self.assertEqual(len(fake_jev.calls), calls_before)
+        # 4. High-overlap true duplicate is blocked by Jev.
+        [r4] = await self._remember("石蓮喜歡吃漢堡")
+        self.assertIn("自我介紹", r4)
+        # 5. Jev failure/timeout fails open so real updates are never dropped.
+        [r5] = await self._remember("石蓮是資工系大三學生")
+        self.assertEqual(r5, "已記下，之後整理記憶時會納入。")
+        self.assertEqual(len(fake_jev.calls), 3)
+        usage = {(r.model, r.kind): (r.requests, r.errors)
+                 for r in self.state.db.list_llm_usage(self.state.usage_day())}
+        self.assertEqual(usage[("jev-fake", "jev")], (3, 1))
 
 
 class TestPromptLayoutAndRouting(unittest.IsolatedAsyncioTestCase):
