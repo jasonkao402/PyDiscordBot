@@ -61,7 +61,7 @@ _Last updated 2026-12-01 · branch `master`; the dashboard turn debugger (phases
   - Chat provider/model changes need a restart (owner's choice); `/toml` shows what is in use and what the file says.
 - **Routing choice (owner, 2026-11-29):**
   - Chat runs on OpenRouter `deepseek/deepseek-v4.1-flash-1017`, pinned to `wafer/mxfp4`. Wafer was chosen for latency and throughput; it is not the cheapest.
-  - Dreaming and backfill run on a per-request-billed Gemini proxy (`抗截断-pg-gemini-4-hydrogen`, 200 free requests a day). Few but large requests fit that billing; many small cacheable requests fit token billing.
+  - Dreaming and backfill run on a per-request-billed Gemini proxy (200 free requests a day). Few but large requests fit that billing; many small cacheable requests fit token billing.
 - **Reasoning is off for chat, and the memory rules are strict.** Measured: reasoning tokens made up about half of the output, and output about 70% of the cost. With reasoning off, the old soft rule skipped `search_memory`. The strict rule "說不記得之前一定要先查過" fixed it (see section 7).
 
 **Rejected or deferred:**
@@ -154,5 +154,5 @@ _Last updated 2026-12-01 · branch `master`; the dashboard turn debugger (phases
 | Depth 0 | Volatile prompt block placed right before the user's latest words |
 | Legacy turns | History marked consolidated by migration v1 but never dreamed (`consolidated_at IS NULL`) |
 | Jev | Local typesafe-sdk classifier (intent, topic, memorable, decision_impact) |
-| hydrogen | `抗截断-pg-gemini-4-hydrogen` on the ggchan proxy (per-request billing) |
+| hydrogen | `gemini-4-hydrogen` on a proxy (per-request billing) |
 | Wafer | The OpenRouter provider endpoint `wafer/mxfp4` used for chat |
