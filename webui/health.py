@@ -6,10 +6,21 @@ import time
 from fastapi import APIRouter
 
 from config_loader import cfg
-from helper_func.llm_agent_API import model_billing, provider_billing
 from webui.deps import RuntimeDep, StateDep
+from webui.store import billing_by_model, billing_for_provider
 
 router = APIRouter(prefix="/api")
+
+
+def _active_route(state: object, runtime: object) -> tuple[str, str]:
+    bot_status = getattr(runtime, "bot_status", None) or {}
+    if bot_status.get("main_model"):
+        return str(bot_status.get("main_provider") or ""), str(bot_status["main_model"])
+    llm_api = getattr(state, "llm_api", None)
+    if llm_api is not None:
+        return str(llm_api.main_provider), str(llm_api.main_model)
+    route_fn = getattr(state, "active_model_route", None)
+    return route_fn() if callable(route_fn) else ("", "")
 
 
 @router.get("/health")
@@ -21,9 +32,11 @@ async def health(state: StateDep, runtime: RuntimeDep) -> dict:
     """
     day = state.usage_day()
     limits: dict = cfg("usage", "daily_limits", {}) or {}
-    billing = model_billing()
+    billing = billing_by_model()
     # /selectmodel can switch the chat model to an id config.toml doesn't name: it bills like its provider
-    billing.setdefault(state.llm_api.main_model, provider_billing(state.llm_api.main_provider))
+    main_provider, main_model = _active_route(state, runtime)
+    if main_model:
+        billing.setdefault(main_model, billing_for_provider(main_provider))
 
     totals: dict[str, dict] = {}
     for row in state.db.list_llm_usage(day):
