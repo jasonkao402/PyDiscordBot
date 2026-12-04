@@ -125,14 +125,34 @@ table.requests tr.failed td { color: var(--red); }
 .persona-title { margin: 0 0 4px; color: var(--accent); }
 .pill-row { display: flex; flex-wrap: wrap; gap: 8px; font-size: 0.9em; }
 .memory-page { background: var(--surface); border-radius: 6px; padding: 10px 12px; margin-bottom: 10px; }
-.page-head { margin-bottom: 6px; }
-.memory-page .btn-plain { margin-top: 8px; }
+.page-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 6px; }
+.page-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.btn-sm { padding: 4px 10px; font-size: 0.85em; }
+.btn-xs { padding: 2px 8px; font-size: 0.78em; }
+.btn-danger-outline { color: var(--red); border-color: var(--red); }
+.memory-editor, .note-editor {
+    width: 100%; background: var(--sunken); color: var(--text);
+    border: 1px solid var(--accent); border-radius: 6px; padding: 10px;
+    font-family: ui-monospace, monospace; font-size: 0.88em; line-height: 1.5;
+    resize: vertical; box-sizing: border-box;
+}
+.note-editor { font-family: inherit; padding: 6px 8px; }
+.editor-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+.editor-bar .spacer { flex: 1; }
+.editor-hint { font-size: 0.82em; }
+.char-count { font-size: 0.85em; }
+.char-count.over-limit { color: var(--yellow); font-weight: bold; }
+.editor-msg { margin: 6px 0 0; font-size: 0.88em; }
+.editor-msg.error { color: var(--red); }
+.confirm-wrap { display: inline-flex; gap: 6px; align-items: center; }
 .page-version { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); }
+.version-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; }
 .note-list { display: flex; flex-direction: column; gap: 4px; }
 .note-row {
-    display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto; gap: 10px; align-items: baseline;
+    display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto auto; gap: 10px; align-items: baseline;
     padding: 6px 10px; background: var(--surface); border-radius: 4px;
 }
+.note-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .note-content { word-break: break-word; }
 .chip.note-pending { background: var(--yellow); }
 .chip.note-integrated { background: var(--green); }
@@ -142,7 +162,7 @@ table.requests tr.failed td { color: var(--red); }
 table.hits td.hit-text { text-align: left; white-space: pre-wrap; min-width: 240px; }
 @media (max-width: 700px) {
     .note-row { grid-template-columns: auto minmax(0, 1fr); }
-    .note-content, .note-row .time { grid-column: 1 / -1; }
+    .note-content, .note-row .time, .note-actions { grid-column: 1 / -1; }
 }
 
 /* ---- health strip */

@@ -105,6 +105,16 @@ class MemoryNoteRepository(SQLiteRepository):
             )
             return cursor.rowcount > 0
 
+    def update_content(self, note_uid: int, content: str) -> bool:
+        with self.connection() as conn:
+            cursor = conn.execute("UPDATE memory_notes SET content = ? WHERE note_uid = ?", (content, note_uid))
+            return cursor.rowcount > 0
+
+    def delete(self, note_uid: int) -> bool:
+        with self.connection() as conn:
+            cursor = conn.execute("DELETE FROM memory_notes WHERE note_uid = ?", (note_uid,))
+            return cursor.rowcount > 0
+
     def delete_by_source_msg(self, source_msg_uid: int, status: str | None = NOTE_PENDING) -> int:
         """Delete notes produced by one chat turn (defaults to pending notes only, preserving integrated history)."""
         query = "DELETE FROM memory_notes WHERE source_msg_uid = ?"

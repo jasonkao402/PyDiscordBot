@@ -1,7 +1,7 @@
-// Memory page (read-only): each persona's long-term memory. What every request's system prompt carries, the memory
-// pages (with version history), the notes, where consolidation stands, and a search probe that runs the persona's
-// real search_memory tool. Routes: #memory (first persona) and #memory/<persona uid>.
-import { getJSON, NotReadyError } from '../api.js';
+// Memory page & editor: each persona's long-term memory. View/edit memory pages (with version history & restore),
+// manage pending/rejected notes, check consolidation status, and run the search_memory probe.
+// Routes: #memory (first persona) and #memory/<persona uid>.
+import { ConflictError, getJSON, NotReadyError, sendJSON } from '../api.js';
 import { diffPre, el, fmtStamp } from '../dom.js';
 
 const NOTE_STATUS = {
@@ -11,7 +11,9 @@ const NOTE_STATUS = {
 };
 
 function errorText(err) {
-    return err instanceof NotReadyError ? 'Bot 正在啟動，稍後按「重新整理」。' : `讀取失敗：${err.message}`;
+    if (err instanceof NotReadyError) return 'Bot 正在啟動，稍後按「重新整理」。';
+    if (err instanceof ConflictError) return '版本已變動（可能剛跑過自動整理），請按「重新整理」後再修改。';
+    return `操作失敗：${err.message}`;
 }
 
 function dreamChip(d) {
@@ -28,7 +30,7 @@ export function mountMemory(root) {
     root.append(
         el('div', { class: 'toolbar' }, el('h2', { text: 'Memory' }),
             el('button', { class: 'btn-plain', text: '重新整理', onclick: () => show(currentPid) }),
-            el('span', { class: 'muted', text: '唯讀：這裡看不到也改不到任何資料庫寫入' })),
+            el('span', { class: 'muted', text: '手動編輯記憶頁會自動保留版本歷史，改完下一輪聊天立即生效' })),
         el('div', { class: 'memory-layout' }, list, detail),
     );
     let currentPid = null;
@@ -68,6 +70,10 @@ export function mountMemory(root) {
         )));
     }
 
+    async function refreshCurrent() {
+        await show(currentPid);
+    }
+
     async function loadDetail(pid) {
         detail.replaceChildren(el('p', { class: 'muted', text: '載入中…' }));
         let data;
@@ -82,8 +88,8 @@ export function mountMemory(root) {
             el('h3', { class: 'persona-title', text: `${data.persona.name} #${data.persona.uid}` }),
             dreamSection(data.dream, data.note_counts),
             indexSection(data.memory_index),
-            pagesSection(pid, data.pages),
-            notesSection(data.notes, data.note_counts, data.note_limit),
+            pagesSection(pid, data.pages, data.page_chars ?? 1500, refreshCurrent),
+            notesSection(pid, data.notes, data.note_counts, data.note_limit, refreshCurrent),
             searchSection(pid, data.speakers),
         );
     }
@@ -116,39 +122,190 @@ function indexSection(index) {
         el('details', {}, el('summary', { text: `展開 · ${index.length} 字` }), el('pre', { text: index || '（空）' })));
 }
 
-function pagesSection(pid, pages) {
+function pagesSection(pid, pages, pageChars, onChanged) {
     if (!pages.length) return section('記憶頁（0）', el('p', { class: 'muted', text: '還沒有記憶頁：做過夢之後才會出現。' }));
-    return section(`記憶頁（${pages.length}）`, ...pages.map((page) => {
-        const history = el('div', { class: 'page-history' });
-        const meta = `v${page.version} · 更新於 ${fmtStamp(page.updated_at)} · 來自 ${page.sources} 輪對話`;
-        return el('div', { class: 'memory-page' },
-            el('div', { class: 'page-head' },
-                el('strong', { text: page.label }),
-                el('span', { class: 'muted num', text: page.user_uid ? ` uid ${page.user_uid} · ${meta}` : ` · ${meta}` })),
-            el('pre', { text: page.content }),
-            page.version > 1 && el('button', {
-                class: 'btn-plain',
-                text: `版本歷史（${page.version} 版）`,
-                onclick: (event) => toggleHistory(event.currentTarget, history, pid, page.page_uid),
-            }),
-            history,
-        );
-    }));
+    return section(`記憶頁（${pages.length}）`, ...pages.map((page) => pageCard(pid, page, pageChars, onChanged)));
 }
 
-async function toggleHistory(button, box, pid, pageUid) {
+function pageCard(pid, page, pageChars, onChanged) {
+    const history = el('div', { class: 'page-history' });
+    const statusLine = el('p', { class: 'editor-msg muted', hidden: true });
+    const meta = `v${page.version} · 更新於 ${fmtStamp(page.updated_at)} · 來自 ${page.sources} 輪對話`;
+    const bodySlot = el('div', { class: 'page-body' });
+    const pre = el('pre', { text: page.content });
+    const editBtn = el('button', { class: 'btn-plain btn-sm', text: '編輯', onclick: openEditor });
+    const historyBtn = page.version > 1 ? el('button', {
+        class: 'btn-plain btn-sm',
+        text: `版本歷史（${page.version} 版）`,
+        onclick: () => toggleHistory(historyBtn, history, pid, page, onChanged),
+    }) : null;
+
+    function showReadMode() {
+        statusLine.hidden = true;
+        editBtn.hidden = false;
+        bodySlot.replaceChildren(pre);
+    }
+
+    function openEditor() {
+        editBtn.hidden = true;
+        statusLine.hidden = true;
+        const textarea = el('textarea', {
+            class: 'memory-editor',
+            rows: String(Math.min(24, Math.max(8, page.content.split('\n').length + 2))),
+            'aria-label': `編輯 ${page.label} 記憶頁`,
+        });
+        textarea.value = page.content;
+        const counter = el('span', { class: 'muted num char-count' });
+        function updateCount() {
+            const len = textarea.value.trim().length;
+            counter.textContent = `${len} / ${pageChars} 字`;
+            counter.classList.toggle('over-limit', len > pageChars);
+        }
+        textarea.addEventListener('input', updateCount);
+        updateCount();
+
+        const saveBtn = el('button', { class: 'btn-submit btn-sm', text: '儲存', onclick: save });
+        const cancelBtn = el('button', { class: 'btn-plain btn-sm', text: '取消', onclick: showReadMode });
+        const delConfirm = twoStepConfirm('刪除此頁', '確認刪除記憶頁', async () => {
+            saveBtn.disabled = true;
+            cancelBtn.disabled = true;
+            try {
+                await sendJSON('DELETE', `/api/memory/personas/${pid}/pages/${page.page_uid}?expected_version=${page.version}`);
+                await onChanged();
+            } catch (err) {
+                statusLine.textContent = errorText(err);
+                statusLine.className = 'editor-msg error';
+                statusLine.hidden = false;
+                saveBtn.disabled = false;
+                cancelBtn.disabled = false;
+            }
+        });
+
+        async function save() {
+            const next = textarea.value.trim();
+            if (!next) {
+                statusLine.textContent = '記憶頁不能是空白（若要刪除請按「刪除此頁」）。';
+                statusLine.className = 'editor-msg error';
+                statusLine.hidden = false;
+                return;
+            }
+            if (next === page.content.trim()) {
+                showReadMode();
+                return;
+            }
+            saveBtn.disabled = true;
+            cancelBtn.disabled = true;
+            statusLine.textContent = '儲存中…';
+            statusLine.className = 'editor-msg muted';
+            statusLine.hidden = false;
+            try {
+                await sendJSON('PUT', `/api/memory/personas/${pid}/pages/${page.page_uid}`, {
+                    content: next,
+                    expected_version: page.version,
+                });
+                await onChanged();
+            } catch (err) {
+                statusLine.textContent = errorText(err);
+                statusLine.className = 'editor-msg error';
+                statusLine.hidden = false;
+                saveBtn.disabled = false;
+                cancelBtn.disabled = false;
+            }
+        }
+
+        textarea.addEventListener('keydown', (e) => {
+            if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                e.preventDefault();
+                save();
+            }
+        });
+
+        bodySlot.replaceChildren(
+            textarea,
+            el('div', { class: 'editor-bar' },
+                saveBtn,
+                cancelBtn,
+                counter,
+                el('span', { class: 'muted editor-hint', text: 'Ctrl+Enter 儲存' }),
+                el('span', { class: 'spacer' }),
+                delConfirm,
+            ),
+        );
+        textarea.focus();
+    }
+
+    bodySlot.replaceChildren(pre);
+    return el('div', { class: 'memory-page' },
+        el('div', { class: 'page-head' },
+            el('div', { class: 'page-head-info' },
+                el('strong', { text: page.label }),
+                el('span', { class: 'muted num', text: page.user_uid ? ` uid ${page.user_uid} · ${meta}` : ` · ${meta}` })),
+            el('div', { class: 'page-actions' }, editBtn, historyBtn)),
+        bodySlot,
+        statusLine,
+        history,
+    );
+}
+
+/** Inline two-step confirmation button (no window.confirm, CSP-safe). */
+function twoStepConfirm(label, confirmLabel, onConfirm) {
+    const wrap = el('span', { class: 'confirm-wrap' });
+    function showIdle() {
+        wrap.replaceChildren(el('button', {
+            class: 'btn-plain btn-sm btn-danger-outline',
+            text: label,
+            onclick: showConfirm,
+        }));
+    }
+    function showConfirm() {
+        const yes = el('button', {
+            class: 'btn-reject btn-sm',
+            text: confirmLabel,
+            onclick: async () => {
+                yes.disabled = true;
+                no.disabled = true;
+                await onConfirm();
+                if (wrap.isConnected) showIdle();
+            },
+        });
+        const no = el('button', { class: 'btn-plain btn-sm', text: '取消', onclick: showIdle });
+        wrap.replaceChildren(yes, no);
+    }
+    showIdle();
+    return wrap;
+}
+
+async function toggleHistory(button, box, pid, page, onChanged) {
     if (box.childElementCount) {
         box.hidden = !box.hidden;
         return;
     }
     button.disabled = true;
     try {
-        const versions = await getJSON(`/api/memory/personas/${pid}/pages/${pageUid}/history`);
-        box.replaceChildren(...versions.map((v) => el('div', { class: 'page-version' },
-            el('div', { class: 'muted num', text: `v${v.version}${v.current ? '（目前）' : ''} · ${fmtStamp(v.updated_at)}` }),
-            v.diff ? diffPre(v.diff) : el('p', { class: 'muted', text: '第一版。' }),
-            el('details', {}, el('summary', { text: '全文' }), el('pre', { text: v.content })),
-        )));
+        const versions = await getJSON(`/api/memory/personas/${pid}/pages/${page.page_uid}/history`);
+        const errBox = el('p', { class: 'editor-msg error', hidden: true });
+        box.replaceChildren(errBox, ...versions.map((v) => {
+            const restore = !v.current ? twoStepConfirm(`還原到 v${v.version}`, `確認還原 v${v.version}`, async () => {
+                errBox.hidden = true;
+                try {
+                    await sendJSON('PUT', `/api/memory/personas/${pid}/pages/${page.page_uid}`, {
+                        content: v.content,
+                        expected_version: page.version,
+                    });
+                    await onChanged();
+                } catch (err) {
+                    errBox.textContent = errorText(err);
+                    errBox.hidden = false;
+                }
+            }) : null;
+            return el('div', { class: 'page-version' },
+                el('div', { class: 'version-head' },
+                    el('span', { class: 'muted num', text: `v${v.version}${v.current ? '（目前）' : ''} · ${fmtStamp(v.updated_at)}` }),
+                    restore),
+                v.diff ? diffPre(v.diff) : el('p', { class: 'muted', text: '第一版。' }),
+                el('details', {}, el('summary', { text: '全文' }), el('pre', { text: v.content })),
+            );
+        }));
     } catch (err) {
         box.replaceChildren(el('p', { class: 'muted', text: errorText(err) }));
     } finally {
@@ -156,26 +313,104 @@ async function toggleHistory(button, box, pid, pageUid) {
     }
 }
 
-function notesSection(notes, counts, limit) {
+function notesSection(pid, notes, counts, limit, onChanged) {
     const total = counts.pending + counts.integrated + counts.rejected;
     const filter = el('select', { class: 'filter', 'aria-label': '筆記狀態', onchange: apply },
         el('option', { value: '', text: `全部（${total}）` }),
         ...Object.entries(NOTE_STATUS).map(([key, s]) => el('option', { value: key, text: `${s.text}（${counts[key]}）` })));
-    const rows = notes.map((n) => el('div', { class: 'note-row', dataset: { status: n.status } },
-        el('span', { class: `chip ${NOTE_STATUS[n.status]?.class ?? ''}`, text: NOTE_STATUS[n.status]?.text ?? n.status }),
-        el('span', { class: 'who', text: n.user_name ?? '（無）' }),
-        el('span', { class: 'note-content' },
-            el('span', { text: n.content }),
-            n.reason && el('span', { class: 'muted note-reason', text: ` · ${n.reason}` })),
-        el('span', { class: 'muted num time', text: fmtStamp(n.created_at) }),
-    ));
+    const errLine = el('p', { class: 'editor-msg error', hidden: true });
+    const rows = notes.map((n) => noteRow(pid, n, errLine, onChanged));
     function apply() {
         for (const row of rows) row.hidden = Boolean(filter.value) && row.dataset.status !== filter.value;
     }
     return section(`筆記（${total}）`,
         el('div', { class: 'toolbar' }, filter,
             total > limit && el('span', { class: 'muted', text: `只列出最新 ${limit} 則` })),
+        errLine,
         notes.length ? el('div', { class: 'note-list' }, ...rows) : el('p', { class: 'muted', text: '還沒有筆記。' }));
+}
+
+function noteRow(pid, n, errLine, onChanged) {
+    const contentSlot = el('span', { class: 'note-content' });
+    const actionsSlot = el('span', { class: 'note-actions' });
+    const editable = n.status !== 'integrated';
+
+    async function runMutation(fn) {
+        errLine.hidden = true;
+        try {
+            await fn();
+            await onChanged();
+        } catch (err) {
+            errLine.textContent = errorText(err);
+            errLine.hidden = false;
+        }
+    }
+
+    function showRead() {
+        contentSlot.replaceChildren(
+            el('span', { text: n.content }),
+            n.reason && el('span', { class: 'muted note-reason', text: ` · ${n.reason}` }),
+        );
+        if (!editable) {
+            actionsSlot.replaceChildren();
+            return;
+        }
+        const editBtn = el('button', { class: 'btn-plain btn-xs', text: '編輯', onclick: showEdit });
+        const toggleBtn = n.status === 'pending'
+            ? el('button', {
+                class: 'btn-plain btn-xs',
+                text: '退回',
+                onclick: () => runMutation(() => sendJSON('PATCH', `/api/memory/personas/${pid}/notes/${n.note_uid}`, {
+                    status: 'rejected',
+                    reason: '手動退回',
+                })),
+            })
+            : el('button', {
+                class: 'btn-plain btn-xs',
+                text: '恢復待整理',
+                onclick: () => runMutation(() => sendJSON('PATCH', `/api/memory/personas/${pid}/notes/${n.note_uid}`, {
+                    status: 'pending',
+                })),
+            });
+        const delBtn = twoStepConfirm('刪除', '確認刪除', () => runMutation(() =>
+            sendJSON('DELETE', `/api/memory/personas/${pid}/notes/${n.note_uid}`)));
+        actionsSlot.replaceChildren(editBtn, toggleBtn, delBtn);
+    }
+
+    function showEdit() {
+        const input = el('textarea', { class: 'note-editor', rows: '2', 'aria-label': '編輯筆記' });
+        input.value = n.content;
+        const save = el('button', {
+            class: 'btn-submit btn-xs',
+            text: '儲存',
+            onclick: () => {
+                const next = input.value.trim();
+                if (!next) {
+                    errLine.textContent = '筆記內容不能是空白。';
+                    errLine.hidden = false;
+                    return;
+                }
+                if (next === n.content.trim()) {
+                    showRead();
+                    return;
+                }
+                runMutation(() => sendJSON('PATCH', `/api/memory/personas/${pid}/notes/${n.note_uid}`, { content: next }));
+            },
+        });
+        const cancel = el('button', { class: 'btn-plain btn-xs', text: '取消', onclick: showRead });
+        contentSlot.replaceChildren(input);
+        actionsSlot.replaceChildren(save, cancel);
+        input.focus();
+    }
+
+    showRead();
+    return el('div', { class: 'note-row', dataset: { status: n.status } },
+        el('span', { class: `chip ${NOTE_STATUS[n.status]?.class ?? ''}`, text: NOTE_STATUS[n.status]?.text ?? n.status }),
+        el('span', { class: 'who', text: n.user_name ?? '（無）' }),
+        contentSlot,
+        el('span', { class: 'muted num time', text: fmtStamp(n.created_at) }),
+        actionsSlot,
+    );
 }
 
 function searchSection(pid, speakers) {

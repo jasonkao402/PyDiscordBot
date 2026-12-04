@@ -392,6 +392,81 @@ class TestMemoryApi(unittest.IsolatedAsyncioTestCase):
         await self._get(f"/api/memory/personas/{self.pid}/search", q="吉他")
         self.assertEqual(self.state.db._conn.total_changes, before)
 
+    async def test_edit_page_archives_history_and_checks_optimistic_lock(self):
+        detail = await self._get(f"/api/memory/personas/{self.pid}")
+        ming = detail["pages"][1]
+        url = f"/api/memory/personas/{self.pid}/pages/{ming['page_uid']}"
+        # whitespace-only content is rejected
+        r_blank = await self.client.put(url, json={"content": "   \n ", "expected_version": ming["version"]})
+        self.assertEqual(r_blank.status_code, 422)
+        # stale version is refused with 409
+        r_stale = await self.client.put(url, json={"content": "# 小明\n- 改過", "expected_version": 1})
+        self.assertEqual(r_stale.status_code, 409)
+        # valid edit bumps version 2 -> 3 and archives v2 into history
+        r_ok = await self.client.put(url, json={"content": "# 小明：已手動修正\n- 芒果過敏", "expected_version": 2})
+        self.assertEqual(r_ok.status_code, 200, r_ok.text)
+        self.assertEqual(r_ok.json()["version"], 3)
+        history = await self._get(f"{url}/history")
+        self.assertEqual([v["version"] for v in history], [3, 2, 1])
+        self.assertIn("+# 小明：已手動修正", history[0]["diff"])
+        # restoring v1 creates v4 without losing v1..v3
+        v1 = next(v for v in history if v["version"] == 1)
+        r_restore = await self.client.put(url, json={"content": v1["content"], "expected_version": 3})
+        self.assertEqual(r_restore.status_code, 200)
+        self.assertEqual(r_restore.json()["version"], 4)
+        self.assertEqual(r_restore.json()["content"], v1["content"])
+
+    async def test_delete_page_checks_version_and_removes_history(self):
+        detail = await self._get(f"/api/memory/personas/{self.pid}")
+        ming = detail["pages"][1]
+        url = f"/api/memory/personas/{self.pid}/pages/{ming['page_uid']}"
+        self.assertEqual((await self.client.delete(url, params={"expected_version": 1})).status_code, 409)
+        r_del = await self.client.delete(url, params={"expected_version": 2})
+        self.assertEqual(r_del.status_code, 200)
+        self.assertEqual(r_del.json(), {"deleted": True, "page_uid": ming["page_uid"]})
+        self.assertEqual((await self.client.get(f"{url}/history")).status_code, 404)
+
+    async def test_note_edit_reject_reopen_and_delete(self):
+        detail = await self._get(f"/api/memory/personas/{self.pid}")
+        pending = next(n for n in detail["notes"] if n["status"] == "pending")
+        integrated = next(n for n in detail["notes"] if n["status"] == "integrated")
+        p_url = f"/api/memory/personas/{self.pid}/notes/{pending['note_uid']}"
+        i_url = f"/api/memory/personas/{self.pid}/notes/{integrated['note_uid']}"
+
+        # integrated notes stay read-only
+        self.assertEqual((await self.client.patch(i_url, json={"content": "改"})).status_code, 409)
+        self.assertEqual((await self.client.delete(i_url)).status_code, 409)
+
+        # edit pending note content
+        r_edit = await self.client.patch(p_url, json={"content": "修正後的筆記內容"})
+        self.assertEqual(r_edit.status_code, 200)
+        self.assertEqual(r_edit.json()["content"], "修正後的筆記內容")
+
+        # reject pending note (defaults reason to 手動退回)
+        r_rej = await self.client.patch(p_url, json={"status": "rejected"})
+        self.assertEqual(r_rej.status_code, 200)
+        self.assertEqual((r_rej.json()["status"], r_rej.json()["reason"]), ("rejected", "手動退回"))
+
+        # reopen rejected note back to pending
+        r_reopen = await self.client.patch(p_url, json={"status": "pending"})
+        self.assertEqual(r_reopen.status_code, 200)
+        self.assertEqual((r_reopen.json()["status"], r_reopen.json()["reason"]), ("pending", None))
+
+        # delete pending note
+        self.assertEqual((await self.client.delete(p_url)).status_code, 200)
+        self.assertEqual((await self.client.delete(p_url)).status_code, 404)
+
+    async def test_cross_origin_memory_writes_are_refused(self):
+        detail = await self._get(f"/api/memory/personas/{self.pid}")
+        ming = detail["pages"][1]
+        pending = next(n for n in detail["notes"] if n["status"] == "pending")
+        p_url = f"/api/memory/personas/{self.pid}/pages/{ming['page_uid']}"
+        n_url = f"/api/memory/personas/{self.pid}/notes/{pending['note_uid']}"
+        self.assertEqual((await self.client.put(p_url, json={"content": "x", "expected_version": 2}, headers=EVIL)).status_code, 403)
+        self.assertEqual((await self.client.delete(p_url, params={"expected_version": 2}, headers=EVIL)).status_code, 403)
+        self.assertEqual((await self.client.patch(n_url, json={"status": "rejected"}, headers=EVIL)).status_code, 403)
+        self.assertEqual((await self.client.delete(n_url, headers=EVIL)).status_code, 403)
+
 
 if __name__ == "__main__":
     unittest.main()

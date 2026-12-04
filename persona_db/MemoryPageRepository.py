@@ -61,6 +61,12 @@ class MemoryPageRepository(SQLiteRepository):
             row = cursor.fetchone()
             return _page_from_row(row) if row else None
 
+    def fetch_by_uid(self, page_uid: int) -> MemoryPage | None:
+        with self.connection() as conn:
+            cursor = conn.execute(f"SELECT {_COLUMNS} FROM memory_pages WHERE page_uid = ?", (page_uid,))
+            row = cursor.fetchone()
+            return _page_from_row(row) if row else None
+
     def list_by_persona(self, persona_uid: int) -> list[MemoryPage]:
         with self.connection() as conn:
             cursor = conn.execute(
