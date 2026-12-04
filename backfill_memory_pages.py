@@ -21,11 +21,11 @@ import argparse
 import asyncio
 import sys
 import time
+import unicodedata
 
 from config_loader import cfg
 from helper_func.chat_context_manager import ChatContextManager
 from persona_db.PersonaDatabase import DB_DEFAULT_PATH
-import unicodedata
 
 # rough budget per batch on top of the transcript text: system prompt + output spec + current pages
 _OVERHEAD_CHARS = 1500
@@ -33,7 +33,7 @@ _OVERHEAD_CHARS = 1500
 def _char_width(ch: str) -> int:
     if unicodedata.combining(ch):
         return 0
-    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return 2 if unicodedata.east_asian_width(ch) in {"W", "F"} else 1
 
 
 def _fit_col(text: str, col_width: int, max_width: int | None = None) -> str:

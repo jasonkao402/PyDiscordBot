@@ -34,7 +34,8 @@ logger = logging.getLogger(__name__)
 
 STOPWORDS = frozenset(
     # zh (simplified, because tokens are normalized with OpenCC t2s)
-    "的 了 是 我 你 他 她 它 们 在 和 与 及 也 都 就 又 还 很 吗 呢 啊 吧 喔 哦 呀 啦 嘛 么 这 那 个 有 没 不 要 会 说 着 过 "
+    "的 了 是 我 你 他 她 它 们 在 和 与 及 也 都 就 又 还 很"  # ruff: ignore[split-static-string]
+    "吗 呢 啊 吧 喔 哦 呀 啦 嘛 么 这 那 个 有 没 不 要 会 说 着 过 "
     "一 上 下 吗 被 把 让 给 对 从 到 而 但 或 如果 因为 所以 什么 怎么 这个 那个 我们 你们 他们 自己 一下 一个 "
     # en
     "a an the and or but if of to in on at for with is are was were be been it this that i you he she we they "
@@ -46,9 +47,9 @@ _BULLET_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+")
 
 
 @lru_cache(maxsize=1)
-def _opencc():  # -> opencc.OpenCC | None
+def _opencc():  # -> opencc.OpenCC | None  # ruff: ignore[missing-return-type-private-function]
     try:
-        import opencc
+        import opencc  # ruff: ignore[import-outside-top-level]
 
         return opencc.OpenCC("t2s")
     except Exception as e:
@@ -315,9 +316,11 @@ class MemoryRetriever:
         # rejected ones contradicted the transcripts
         docs.extend(docs_from_note(note, "筆記（未整理）") for note in self.db.list_memory_notes(persona_uid, status=NOTE_PENDING))
         excluded = set(exclude_msg_uids)
-        for ci in self.db.list_chat_interactions_for_persona(persona_uid, limit=self.transcript_limit):
-            if ci.msg_uid not in excluded:
-                docs.append(docs_from_transcript(ci, persona_name))
+        docs.extend(
+            docs_from_transcript(ci, persona_name)
+            for ci in self.db.list_chat_interactions_for_persona(persona_uid, limit=self.transcript_limit)
+            if ci.msg_uid not in excluded
+        )
         return docs
 
     def search(

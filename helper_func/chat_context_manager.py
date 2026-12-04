@@ -295,8 +295,7 @@ class ChatContextManager:
             errors = sum(r.errors for r in mine)
             prompt, cached = sum(r.prompt_tokens for r in mine), sum(r.cached_tokens for r in mine)
             completion, cost = sum(r.completion_tokens for r in mine), sum(r.cost for r in mine)
-            lines.append(f"**{model}**：{head}")
-            lines.append(f"  {kinds}{f'・失敗 {errors}' if errors else ''}")
+            lines.extend((f"**{model}**：{head}", f"  {kinds}{f'・失敗 {errors}' if errors else ''}"))
             if prompt or completion:
                 hit = f"，快取命中 {cached:,}（{cached * 100 // prompt}%）" if prompt else ""
                 lines.append(f"  token：輸入 {prompt:,}{hit}・輸出 {completion:,}{f'・cost {cost:.4f}' if cost else ''}")
