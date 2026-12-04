@@ -423,6 +423,57 @@ class PersonaDatabase:
     def list_memory_page_history(self, page_uid: int) -> list[tuple[int, str, str]]:
         return self.memory_pages.list_history(page_uid)
 
+    def update_memory_page(self, persona_uid: int, page_uid: int, content: str, expected_version: int) -> MemoryPage | None:
+        """Manually edit a page with optimistic locking; old version is archived to memory_page_history."""
+        with self.transaction():
+            page = self.memory_pages.fetch_by_uid(page_uid)
+            if page is None or page.persona_uid != persona_uid:
+                return None
+            if page.version != expected_version:
+                msg = f"{page.subject_key} is now v{page.version}, expected v{expected_version}"
+                raise PageConflictError(msg)
+            return self.memory_pages.upsert(persona_uid, page.subject_key, content.strip(), [])
+
+    def delete_memory_page(self, persona_uid: int, page_uid: int, expected_version: int) -> bool | None:
+        """Delete a page and its history with optimistic locking. Returns None when not found."""
+        with self.transaction():
+            page = self.memory_pages.fetch_by_uid(page_uid)
+            if page is None or page.persona_uid != persona_uid:
+                return None
+            if page.version != expected_version:
+                msg = f"{page.subject_key} is now v{page.version}, expected v{expected_version}"
+                raise PageConflictError(msg)
+            return self.memory_pages.delete(persona_uid, page.subject_key)
+
+    def get_memory_note(self, note_uid: int) -> MemoryNote | None:
+        return self.memory_notes.fetch(note_uid)
+
+    def update_memory_note(
+        self,
+        persona_uid: int,
+        note_uid: int,
+        *,
+        content: str | None = None,
+        status: str | None = None,
+        reason: str | None = None,
+    ) -> MemoryNote | None:
+        with self.transaction():
+            note = self.memory_notes.fetch(note_uid)
+            if note is None or note.persona_uid != persona_uid:
+                return None
+            if content is not None:
+                self.memory_notes.update_content(note_uid, content.strip())
+            if status is not None:
+                self.memory_notes.set_status(note_uid, status, reason)
+            return self.memory_notes.fetch(note_uid)
+
+    def delete_memory_note(self, persona_uid: int, note_uid: int) -> bool:
+        with self.transaction():
+            note = self.memory_notes.fetch(note_uid)
+            if note is None or note.persona_uid != persona_uid:
+                return False
+            return self.memory_notes.delete(note_uid)
+
     def commit_dream(
         self,
         persona_uid: int,

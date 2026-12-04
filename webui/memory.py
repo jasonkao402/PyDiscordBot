@@ -1,25 +1,43 @@
-"""Read-only views of each persona's long-term memory: pages (+ version history), notes, dream status, and a
-search probe that runs the production search_memory. Nothing here writes to the database."""
+"""Views and editor for each persona's long-term memory: pages (+ version history & edits), notes, dream status,
+and a search probe that runs the production search_memory. GET endpoints never write to the database."""
 from __future__ import annotations
 
 import difflib
-from typing import TYPE_CHECKING, Annotated
+import itertools
+from typing import TYPE_CHECKING, Annotated, Literal
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pydantic import BaseModel, Field
 
+from config_loader import cfg
 from helper_func.long_term_memory import format_hits
 from persona_db.DatabaseModels import NOTE_INTEGRATED, NOTE_PENDING, NOTE_REJECTED, SHARED_SUBJECT
-from webui.deps import StateDep
+from persona_db.PersonaDatabase import PageConflictError
+from webui.deps import StateDep, require_same_origin
 
 if TYPE_CHECKING:
     from helper_func.chat_context_manager import ChatContextManager
-    from persona_db.DatabaseModels import MemoryPage, Persona
+    from persona_db.DatabaseModels import MemoryNote, MemoryPage, Persona
 
 router = APIRouter(prefix="/api/memory")
+write_router = APIRouter(dependencies=[Depends(require_same_origin)])
 
 NOTE_LIMIT = 300
 NOTE_STATUSES = (NOTE_PENDING, NOTE_INTEGRATED, NOTE_REJECTED)
 DIFF_CAP = 8000
+MAX_PAGE_EDIT_CHARS = 20000
+MAX_NOTE_EDIT_CHARS = 2000
+
+
+class PageEdit(BaseModel):
+    content: str = Field(min_length=1, max_length=MAX_PAGE_EDIT_CHARS)
+    expected_version: int = Field(ge=1)
+
+
+class NoteEdit(BaseModel):
+    content: str | None = Field(default=None, min_length=1, max_length=MAX_NOTE_EDIT_CHARS)
+    status: Literal["pending", "rejected"] | None = None
+    reason: str | None = Field(default=None, max_length=300)
 
 
 def _persona_or_404(state: ChatContextManager, pid: int) -> Persona:
@@ -40,6 +58,33 @@ def _page_label(state: ChatContextManager, page: MemoryPage) -> str:
 
 def _uid(value: int | None) -> str | None:
     return None if value is None else str(value)  # Discord ids exceed 2^53: JS numbers would round them
+
+
+def _serialize_page(page: MemoryPage, label: str) -> dict:
+    return {
+        "page_uid": page.page_uid,
+        "subject_key": page.subject_key,
+        "label": label,
+        "user_uid": _uid(page.user_uid),
+        "version": page.version,
+        "created_at": page.created_at,
+        "updated_at": page.updated_at,
+        "content": page.content,
+        "sources": len(page.source_msg_uids),
+    }
+
+
+def _serialize_note(state: ChatContextManager, note: MemoryNote) -> dict:
+    return {
+        "note_uid": note.note_uid,
+        "user_uid": _uid(note.user_uid),
+        "user_name": state.user_name(note.user_uid) if note.user_uid is not None else None,
+        "content": note.content,
+        "status": note.status,
+        "reason": note.verdict_reason,
+        "created_at": note.created_at,
+        "source_msg_uid": _uid(note.source_msg_uid),
+    }
 
 
 @router.get("/personas")
@@ -66,30 +111,12 @@ async def persona_memory(pid: int, state: StateDep) -> dict:
     return {
         "persona": {"uid": persona.uid, "name": persona.persona_name, "owner_uid": _uid(persona.owner_uid)},
         "memory_index": state.memory_index(persona),  # the memory part of every request's system prompt
+        "page_chars": int(cfg("memory", "page_chars", 1500)),
         "dream": state.dream_status(pid),
-        "pages": [{
-            "page_uid": page.page_uid,
-            "subject_key": page.subject_key,
-            "label": label,
-            "user_uid": _uid(page.user_uid),
-            "version": page.version,
-            "created_at": page.created_at,
-            "updated_at": page.updated_at,
-            "content": page.content,
-            "sources": len(page.source_msg_uids),
-        } for page, label in labelled],
+        "pages": list(itertools.starmap(_serialize_page, labelled)),
         "note_counts": _note_counts(state, pid),
         "note_limit": NOTE_LIMIT,
-        "notes": [{
-            "note_uid": n.note_uid,
-            "user_uid": _uid(n.user_uid),
-            "user_name": state.user_name(n.user_uid) if n.user_uid is not None else None,
-            "content": n.content,
-            "status": n.status,
-            "reason": n.verdict_reason,
-            "created_at": n.created_at,
-            "source_msg_uid": _uid(n.source_msg_uid),
-        } for n in notes],
+        "notes": [_serialize_note(state, n) for n in notes],
         "speakers": [{"uid": _uid(uid), "name": state.user_name(uid)} for uid in speakers],
     }
 
@@ -142,3 +169,75 @@ async def search(
         } for h in hits],
         "formatted": format_hits(hits),  # exactly the tool result the model reads
     }
+
+
+@write_router.put("/personas/{pid}/pages/{page_uid}")
+async def update_page(pid: int, page_uid: int, body: PageEdit, state: StateDep) -> dict:
+    """Save a manual edit to a memory page (archives the prior version, checks optimistic lock)."""
+    _persona_or_404(state, pid)
+    if not body.content.strip():
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail="page content cannot be blank")
+    try:
+        updated = state.db.update_memory_page(pid, page_uid, body.content, body.expected_version)
+    except PageConflictError as e:
+        raise HTTPException(status.HTTP_409_CONFLICT, detail=str(e)) from e
+    if updated is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail=f"persona #{pid} has no page {page_uid}")
+    return _serialize_page(updated, _page_label(state, updated))
+
+
+@write_router.delete("/personas/{pid}/pages/{page_uid}")
+async def delete_page(
+    pid: int,
+    page_uid: int,
+    state: StateDep,
+    expected_version: Annotated[int, Query(ge=1)],
+) -> dict:
+    """Delete a memory page and its version history (checks optimistic lock)."""
+    _persona_or_404(state, pid)
+    try:
+        deleted = state.db.delete_memory_page(pid, page_uid, expected_version)
+    except PageConflictError as e:
+        raise HTTPException(status.HTTP_409_CONFLICT, detail=str(e)) from e
+    if not deleted:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail=f"persona #{pid} has no page {page_uid}")
+    return {"deleted": True, "page_uid": page_uid}
+
+
+@write_router.patch("/personas/{pid}/notes/{note_uid}")
+async def update_note(pid: int, note_uid: int, body: NoteEdit, state: StateDep) -> dict:
+    """Edit a pending/rejected note's content or toggle its status between pending and rejected."""
+    _persona_or_404(state, pid)
+    if body.content is None and body.status is None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail="provide content or status")
+    if body.content is not None and not body.content.strip():
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail="note content cannot be blank")
+    existing = state.db.get_memory_note(note_uid)
+    if existing is None or existing.persona_uid != pid:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail=f"persona #{pid} has no note {note_uid}")
+    if existing.status == NOTE_INTEGRATED:
+        raise HTTPException(status.HTTP_409_CONFLICT, detail="integrated notes are read-only")
+    reason = body.reason
+    if body.status == NOTE_REJECTED and reason is None:
+        reason = "手動退回"
+    elif body.status == NOTE_PENDING and reason is None:
+        reason = None
+    updated = state.db.update_memory_note(pid, note_uid, content=body.content, status=body.status, reason=reason)
+    assert updated is not None
+    return _serialize_note(state, updated)
+
+
+@write_router.delete("/personas/{pid}/notes/{note_uid}")
+async def delete_note(pid: int, note_uid: int, state: StateDep) -> dict:
+    """Delete a pending or rejected note."""
+    _persona_or_404(state, pid)
+    existing = state.db.get_memory_note(note_uid)
+    if existing is None or existing.persona_uid != pid:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail=f"persona #{pid} has no note {note_uid}")
+    if existing.status == NOTE_INTEGRATED:
+        raise HTTPException(status.HTTP_409_CONFLICT, detail="integrated notes are read-only")
+    state.db.delete_memory_note(pid, note_uid)
+    return {"deleted": True, "note_uid": note_uid}
+
+
+router.include_router(write_router)
