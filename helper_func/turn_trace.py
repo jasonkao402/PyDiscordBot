@@ -202,6 +202,8 @@ class TraceRecorder:
         self.clock = clock
         self._done: deque[TurnTrace] = deque(maxlen=self.limit)
         self._running: dict[str, TurnTrace] = {}
+        self._remote_done: deque[tuple[dict[str, Any], dict[str, Any]]] = deque(maxlen=self.limit)
+        self._remote_inflight: list[dict[str, Any]] = []
         self._last_system: dict[int, tuple[str, str]] = {}  # persona_uid -> (sha256, system prompt) of the last turn
         self.on_change: Callable[[str, Any], None] = lambda _kind, _payload: None
 
@@ -248,28 +250,64 @@ class TraceRecorder:
         self._emit("trace", trace.header())
         self.emit_inflight()
 
+    # -- remote ingestion (separate bot process -> WebUI /internal/trace) --
+
+    def ingest_inflight(self, items: list[dict[str, Any]]) -> None:
+        self._remote_inflight = list(items)
+        self._emit("inflight", self.in_flight())
+
+    def ingest_trace(self, header: dict[str, Any], detail: dict[str, Any]) -> None:
+        tid = str(header.get("trace_id") or detail.get("trace_id") or "")
+        if tid:
+            self._remote_done = deque(
+                (entry for entry in self._remote_done if entry[0].get("trace_id") != tid),
+                maxlen=self.limit,
+            )
+        self._remote_done.append((dict(header), dict(detail)))
+        self._emit("trace", header)
+
     # -- reads --
 
     def in_flight(self) -> list[dict[str, Any]]:
         now = self.clock()
-        return [t.header(now) for t in self._running.values()]
+        return [*(t.header(now) for t in self._running.values()), *self._remote_inflight]
 
     def headers(self) -> list[dict[str, Any]]:
         """Finished turns, newest first."""
-        return [t.header() for t in reversed(self._done)]
+        local = [t.header() for t in reversed(self._done)]
+        if not self._remote_done:
+            return local
+        remote = [header for header, _ in reversed(self._remote_done)]
+        if not local:
+            return remote
+        return sorted([*local, *remote], key=lambda h: float(h.get("started_at") or 0), reverse=True)[: self.limit]
 
     def get(self, trace_id: str) -> TurnTrace | None:
         if trace_id in self._running:
             return self._running[trace_id]
         return next((t for t in self._done if t.trace_id == trace_id), None)
 
+    def get_detail(self, trace_id: str) -> dict[str, Any] | None:
+        if (local := self.get(trace_id)) is not None:
+            return local.detail()
+        return next((detail for header, detail in self._remote_done if header.get("trace_id") == trace_id), None)
+
     def chat_cache_hit(self, window_s: float = 3600) -> float | None:
         """Cached / prompt tokens over the successful chat-path requests of the last `window_s` seconds."""
         since = self.clock() - window_s
-        requests = [r for t in (*self._done, *self._running.values()) for r in t.requests
-                    if r.at >= since and not r.error]
-        prompt = sum(r.prompt_tokens for r in requests)
-        return sum(r.cached_tokens for r in requests) / prompt if prompt else None
+        prompt = 0
+        cached = 0
+        for t in (*self._done, *self._running.values()):
+            for r in t.requests:
+                if r.at >= since and not r.error:
+                    prompt += r.prompt_tokens
+                    cached += r.cached_tokens
+        for _, detail in self._remote_done:
+            for r in detail.get("request_list") or ():
+                if float(r.get("at") or 0) >= since and not r.get("error"):
+                    prompt += int(r.get("prompt_tokens") or 0)
+                    cached += int(r.get("cached_tokens") or 0)
+        return cached / prompt if prompt else None
 
     # -- change notifications --
 

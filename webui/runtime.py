@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from fastapi import WebSocket
 
     from cog_dev.moderation import PendingMessageManager
-    from helper_func.chat_context_manager import ChatContextManager
+    from webui.store import MemoryBackend
 
 # Host headers the dashboard answers to. There is no login, so it must stay unreachable from other machines and
 # from other sites in the owner's browser (DNS rebinding); TrustedHostMiddleware enforces this list.
@@ -97,11 +97,17 @@ class LiveHub:
 @dataclass
 class WebRuntime:
     pending: PendingMessageManager
-    get_state: Callable[[], ChatContextManager | None]  # None while the bot is still starting
+    get_state: Callable[[], MemoryBackend | None]  # None while the bot is still starting
     allowed_hosts: tuple[str, ...] = LOCAL_HOSTS
-    traces: TraceRecorder = field(default_factory=TraceRecorder)  # shared with ChatContextManager(traces=...)
+    traces: TraceRecorder = field(default_factory=TraceRecorder)  # shared with ChatContextManager or fed via /internal/trace
     started_at: float = field(default_factory=time.time)
+    bot_status: dict[str, Any] = field(default_factory=dict)
+    bot_last_seen: float | None = None
     hub: LiveHub = field(init=False)
 
     def __post_init__(self) -> None:
         self.hub = LiveHub(self.pending, self.traces)
+
+    def update_bot_status(self, data: dict[str, Any]) -> None:
+        self.bot_status = dict(data)
+        self.bot_last_seen = time.time()

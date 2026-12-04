@@ -27,8 +27,10 @@ from cog_dev.moderation import ActionState, PendingMessage, PendingMessageManage
 from helper_func.chat_context_manager import ChatContextManager  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.long_term_memory import format_hits  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.turn_trace import TraceRecorder  # ruff: ignore[module-import-not-at-top-of-file]
+from helper_func.webui_bridge import RemotePendingMessageManager, WebUIBridge  # ruff: ignore[module-import-not-at-top-of-file]
 from webui.app import STATIC_DIR, create_app  # ruff: ignore[module-import-not-at-top-of-file]
 from webui.runtime import LOCAL_HOSTS, LiveHub, WebRuntime, allowed_hosts_for  # ruff: ignore[module-import-not-at-top-of-file]
+from webui.store import MemoryStore  # ruff: ignore[module-import-not-at-top-of-file]
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -466,6 +468,189 @@ class TestMemoryApi(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.delete(p_url, params={"expected_version": 2}, headers=EVIL)).status_code, 403)
         self.assertEqual((await self.client.patch(n_url, json={"status": "rejected"}, headers=EVIL)).status_code, 403)
         self.assertEqual((await self.client.delete(n_url, headers=EVIL)).status_code, 403)
+
+    async def test_search_transcript_edit_and_delete(self):
+        # Search returns transcript hits with string msg_uid + raw fields for editing
+        res = await self._get(f"/api/memory/personas/{self.pid}/search", q="美式", k=10)
+        hit = next(h for h in res["hits"] if h["kind"] == "transcript")
+        msg_uid = hit["msg_uid"]
+        self.assertIsInstance(msg_uid, str)
+        self.assertIn("user_prompt", hit)
+        self.assertIn("main_content", hit)
+
+        url = f"/api/memory/personas/{self.pid}/interactions/{msg_uid}"
+        # cross-origin refused, blank reply rejected
+        self.assertEqual((await self.client.patch(url, json={"main_content": "改"}, headers=EVIL)).status_code, 403)
+        self.assertEqual((await self.client.delete(url, headers=EVIL)).status_code, 403)
+        self.assertEqual((await self.client.patch(url, json={"main_content": "   "})).status_code, 422)
+
+        # edit the weird AI reply and verify search immediately sees the cleaned reply
+        r_edit = await self.client.patch(url, json={"main_content": "清洗後的正常回覆：冰美式好了喵"})
+        self.assertEqual(r_edit.status_code, 200, r_edit.text)
+        self.assertEqual(r_edit.json()["main_content"], "清洗後的正常回覆：冰美式好了喵")
+        after_edit = await self._get(f"/api/memory/personas/{self.pid}/search", q="清洗後的正常回覆", k=5)
+        self.assertTrue(any(h.get("msg_uid") == msg_uid for h in after_edit["hits"]))
+
+        # attach a pending note to this turn, then delete the turn -> both turn and pending note are removed
+        self.state.db.create_memory_note(self.pid, 1001, "來自奇怪回覆的筆記", source_msg_uid=int(msg_uid))
+        r_del = await self.client.delete(url)
+        self.assertEqual(r_del.status_code, 200)
+        self.assertEqual(r_del.json(), {"deleted": True, "msg_uid": msg_uid, "notes_deleted": 1})
+        self.assertEqual((await self.client.delete(url)).status_code, 404)
+        after_del = await self._get(f"/api/memory/personas/{self.pid}/search", q="清洗後的正常回覆", k=5)
+        self.assertFalse(any(h.get("msg_uid") == msg_uid for h in after_del["hits"]))
+
+
+class TestStandaloneStoreAndBridge(unittest.IsolatedAsyncioTestCase):
+    """Decoupled architecture: standalone MemoryStore (no bot) + Bot <-> WebUI HTTP bridge."""
+
+    async def asyncSetUp(self):
+        self._saved_config = copy.deepcopy(config_loader.config_toml)
+        self._tmp = tempfile.TemporaryDirectory()
+        path = Path(self._tmp.name) / "standalone.db"
+        self.pid, _admin = seed_test_persona.seed(path)
+        self.runtime_holder: dict[str, WebRuntime] = {}
+        self.store = MemoryStore(
+            db_path=str(path),
+            bot_status_getter=lambda: self.runtime_holder["rt"].bot_status if "rt" in self.runtime_holder else {},
+        )
+        seed_test_persona.add_memory_history(self.store.db, self.pid)
+        self.app, self.runtime = _app(state=self.store, window=60.0)
+        self.runtime_holder["rt"] = self.runtime
+        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url=BASE)
+
+    async def asyncTearDown(self):
+        await self.client.aclose()
+        self.store.close()
+        self._tmp.cleanup()
+        config_loader.config_toml.clear()
+        config_loader.config_toml.update(self._saved_config)
+
+    async def test_standalone_store_serves_memory_editor_and_health_without_bot(self):
+        status_data = (await self.client.get("/api/status")).json()
+        self.assertEqual((status_data["ready"], status_data["bot_connected"]), (True, False))
+
+        detail = (await self.client.get(f"/api/memory/personas/{self.pid}")).json()
+        self.assertEqual([p["label"] for p in detail["pages"]], ["共用（頻道）", "小明"])
+        ming = detail["pages"][1]
+        r_edit = await self.client.put(
+            f"/api/memory/personas/{self.pid}/pages/{ming['page_uid']}",
+            json={"content": "# 小明：離線手動修改\n- 芒果過敏", "expected_version": ming["version"]},
+        )
+        self.assertEqual(r_edit.status_code, 200)
+        self.assertEqual(r_edit.json()["version"], 3)
+
+        hits = (await self.client.get(f"/api/memory/personas/{self.pid}/search", params={"q": "芒果"})).json()
+        self.assertIn("芒果", hits["formatted"])
+
+        health = (await self.client.get("/api/health")).json()
+        self.assertTrue(health["ready"])
+
+    async def test_moderation_bypasses_when_webui_unreachable(self):
+        def _refuse(_request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("webui offline")
+
+        offline_client = httpx.AsyncClient(transport=httpx.MockTransport(_refuse), base_url=BASE)
+        mgr = RemotePendingMessageManager(BASE, client=offline_client)
+        msg = PendingMessage(uid="m1", user_id=1, user_display_name="小明", input_msg="hi", content="原文")
+        result = await mgr.moderate(msg)
+        self.assertEqual((result._action_state, result.content), (ActionState.COMPLETED, "原文"))
+        await offline_client.aclose()
+
+    async def test_moderation_bypasses_immediately_when_no_browser_tabs_connected(self):
+        # WebUI is running with a 60 s window, but zero sockets on /ws -> returns instantly.
+        mgr = RemotePendingMessageManager(BASE, client=self.client)
+        msg = PendingMessage(uid="m2", user_id=1, user_display_name="小明", input_msg="hi", content="秒發內容")
+        result = await asyncio.wait_for(mgr.moderate(msg), timeout=1.0)
+        self.assertEqual((result._action_state, result.content), (ActionState.COMPLETED, "秒發內容"))
+        self.assertEqual(self.runtime.pending.get_all(), [])
+
+    async def test_moderation_holds_and_applies_edit_or_reject_when_browser_connected(self):
+        browser = _Socket()
+        self.runtime.hub.sockets.add(browser)
+        mgr = RemotePendingMessageManager(BASE, client=self.client)
+
+        # 1. Edit + Send Now
+        msg1 = PendingMessage(uid="m3", user_id=1, user_display_name="小明", input_msg="hi", content="初稿")
+        task1 = asyncio.create_task(mgr.moderate(msg1))
+        for _ in range(30):
+            if self.runtime.pending.get_all():
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(len(self.runtime.pending.get_all()), 1)
+        await self.client.post("/action/submit_edit", json={"msg_id": "m3", "new_content": "改完的稿"})
+        await self.client.post("/action/send", params={"msg_id": "m3"})
+        res1 = await asyncio.wait_for(task1, timeout=1.0)
+        self.assertEqual((res1._action_state, res1.content), (ActionState.COMPLETED, "改完的稿"))
+
+        # 2. Reject
+        msg2 = PendingMessage(uid="m4", user_id=1, user_display_name="小明", input_msg="hi", content="不該發")
+        task2 = asyncio.create_task(mgr.moderate(msg2))
+        for _ in range(30):
+            if self.runtime.pending.get_all():
+                break
+            await asyncio.sleep(0.01)
+        await self.client.post("/action/reject", params={"msg_id": "m4"})
+        res2 = await asyncio.wait_for(task2, timeout=1.0)
+        self.assertEqual(res2._action_state, ActionState.REJECTED)
+
+    async def test_moderation_fails_closed_when_webui_drops_mid_request(self):
+        def _drop(_request: httpx.Request) -> httpx.Response:
+            raise httpx.RemoteProtocolError("server restarted mid-hold")
+
+        drop_client = httpx.AsyncClient(transport=httpx.MockTransport(_drop), base_url=BASE)
+        mgr = RemotePendingMessageManager(BASE, client=drop_client)
+        msg = PendingMessage(uid="m5", user_id=1, user_display_name="小明", input_msg="hi", content="被按暫停的話")
+        result = await mgr.moderate(msg)
+        self.assertEqual(result._action_state, ActionState.REJECTED)
+        await drop_client.aclose()
+
+    async def test_trace_and_bot_status_bridge(self):
+        browser = _Socket()
+        self.runtime.hub.sockets.add(browser)
+        bot_traces = TraceRecorder(limit=50)
+        bridge = WebUIBridge(BASE, moderate_client=self.client, event_client=self.client)
+        bridge.attach(bot_traces)
+
+        trace = bot_traces.start("t-remote-1", persona_uid=self.pid, persona_name="小橘（測試）",
+                                 user_uid=1001, user_name="小明", message="芒果好吃嗎")
+        trace.set_phase("LLM request 1")
+        trace.add_request("chat", "fake", "fake-model", {"prompt_tokens": 100, "cached_tokens": 75}, 0.4)
+        trace.add_tool_call("search_memory", {"query": "芒果"}, "- 小明對芒果過敏")
+        bot_traces.finish(trace, "ok", reply="你對芒果過敏喔")
+        await bridge.drain()
+        if self.runtime.hub._tasks:
+            await asyncio.gather(*list(self.runtime.hub._tasks))
+
+        listed = (await self.client.get("/api/traces")).json()
+        self.assertEqual([t["trace_id"] for t in listed["traces"]], ["t-remote-1"])
+        detail = (await self.client.get("/api/traces/t-remote-1")).json()
+        self.assertEqual(detail["tool_call_list"][0]["name"], "search_memory")
+        self.assertIn("trace", [m["type"] for m in browser.messages()])
+
+        # Push bot status (active model + dreaming persona) and verify health + memory endpoints see it
+        await self.client.post("/internal/bot_status", json={
+            "main_model": "live-override-model", "main_provider": "fake",
+            "dreaming_personas": [self.pid], "backoff_personas": [],
+        })
+        status_data = (await self.client.get("/api/status")).json()
+        self.assertEqual((status_data["bot_connected"], status_data["main_model"]), (True, "live-override-model"))
+        health = (await self.client.get("/api/health")).json()
+        self.assertAlmostEqual(health["chat_cache_hit_1h"], 0.75)
+        [persona] = (await self.client.get("/api/memory/personas")).json()
+        self.assertTrue(persona["dream"]["dreaming"])
+        await bridge.close()
+
+    async def test_internal_token_guard(self):
+        config_loader.config_toml.setdefault("webui", {})["internal_token"] = "s3cr3t"
+        r_no = await self.client.post("/internal/bot_status", json={"main_model": "x"})
+        self.assertEqual(r_no.status_code, 403)
+        r_bad = await self.client.post("/internal/bot_status", json={"main_model": "x"},
+                                       headers={"X-Internal-Token": "wrong"})
+        self.assertEqual(r_bad.status_code, 403)
+        r_ok = await self.client.post("/internal/bot_status", json={"main_model": "x"},
+                                      headers={"X-Internal-Token": "s3cr3t"})
+        self.assertEqual(r_ok.status_code, 200)
 
 
 if __name__ == "__main__":

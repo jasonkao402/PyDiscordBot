@@ -12,8 +12,8 @@ from fastapi import Depends, HTTPException, status
 # A runtime import: FastAPI inspects the dependency signatures below to inject the connection.
 from fastapi.requests import HTTPConnection  # ruff: ignore[typing-only-third-party-import]
 
-from helper_func.chat_context_manager import ChatContextManager
 from webui.runtime import WebRuntime
+from webui.store import MemoryBackend
 
 
 async def get_runtime(conn: HTTPConnection) -> WebRuntime:
@@ -23,14 +23,14 @@ async def get_runtime(conn: HTTPConnection) -> WebRuntime:
 RuntimeDep = Annotated[WebRuntime, Depends(get_runtime)]
 
 
-async def get_state(runtime: RuntimeDep) -> ChatContextManager:
+async def get_state(runtime: RuntimeDep) -> MemoryBackend:
     state = runtime.get_state()
     if state is None:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail="bot is starting")
     return state
 
 
-StateDep = Annotated[ChatContextManager, Depends(get_state)]
+StateDep = Annotated[MemoryBackend, Depends(get_state)]
 
 
 def same_origin(conn: HTTPConnection) -> bool:

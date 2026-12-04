@@ -11,11 +11,10 @@ import discord
 from discord.ext import commands
 
 from cog_dev import moderation
-from cog_dev.moderation import PendingMessageManager
 from config_loader import cfg, config_toml, load_toml
 from helper_func.chat_context_manager import ChatContextManager
 from helper_func.turn_trace import TraceRecorder
-from webui.app import build_server
+from helper_func.webui_bridge import WebUIBridge
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("setup_bot")
@@ -36,11 +35,13 @@ def ext_name(name: str) -> str:
     return name if "." in name else f"{cog_pkg}.{name}"
 
 class MyBot(commands.Bot):
-    def __init__(self):
+    def __init__(self, bridge: WebUIBridge | None = None):
         super().__init__(command_prefix="%", intents=discord.Intents.all())
         self._chat_state: ChatContextManager | None = None
-        # Created before the chat state, like the moderation queue: the dashboard starts first and reads it.
         self.traces = TraceRecorder(limit=int(cfg("webui", "trace_limit", 200)))
+        self.bridge = bridge
+        if self.bridge is not None:
+            self.bridge.attach(self.traces, self.chat_state_or_none)
         self.debug_guild_cache: discord.Guild | None = None
         self.debug_channel_cache: discord.PartialMessageable | None = None
 
@@ -87,6 +88,8 @@ class MyBot(commands.Bot):
     async def setup_hook(self):
         # 1. Attach shared state singleton
         self._chat_state = ChatContextManager(traces=self.traces)
+        if self.bridge is not None:
+            self._chat_state.spawn(self.bridge.push_status(self._chat_state))
 
         # 2. Load preload cogs from config.toml
         for cog in self.bot_config.get("preload", []):
@@ -116,6 +119,8 @@ class MyBot(commands.Bot):
     async def close(self):
         if self._chat_state is not None:  # close() can run before setup_hook did (e.g. a failed login)
             await self._chat_state.cleanup()
+        if self.bridge is not None:
+            await self.bridge.close()
         await super().close()
 
 
@@ -191,7 +196,9 @@ def register_admin_commands(client: MyBot):
         await client.close()
 
 async def run_discord():
-    client = MyBot()
+    bridge = WebUIBridge()
+    moderation.pending_manager = bridge.moderation  # delegates to standalone WebUI if running; 0 s bypass otherwise
+    client = MyBot(bridge=bridge)
     register_admin_commands(client)
 
     token = config_toml.get("discord_bot", {}).get("token")
@@ -199,28 +206,13 @@ async def run_discord():
         msg = "Missing [discord_bot].token in config.toml"
         raise RuntimeError(msg)
 
-    # The queue exists before the bot logs in, so moderation works while the chat state is still being built.
-    pending_manager = PendingMessageManager()
-    moderation.pending_manager = pending_manager
-    # start bot
-    bot_task = asyncio.create_task(client.start(token))
-
-    # Run the dashboard in the same event loop
-    host = config_toml.get("webui", {}).get("host", "localhost")
-    port = config_toml.get("webui", {}).get("port", 8070)
-    server = build_server(pending_manager, client.chat_state_or_none, traces=client.traces, host=host, port=port)
-    api_task = asyncio.create_task(server.serve())
-
     try:
-        # Wait until the user quits the chatbot
-        await bot_task
+        await client.start(token)
     except asyncio.CancelledError:
         pass
     finally:
-        # Gracefully shut down the web server
-        print("\nShutting down web server...")
-        server.should_exit = True
-        await api_task
+        if not client.is_closed():
+            await client.close()
 
 
 if __name__ == "__main__":

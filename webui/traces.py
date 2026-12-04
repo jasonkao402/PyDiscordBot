@@ -17,8 +17,8 @@ async def list_traces(runtime: RuntimeDep) -> dict:
 
 @router.get("/{trace_id}")
 async def trace_detail(trace_id: str, runtime: RuntimeDep) -> dict:
-    trace = runtime.traces.get(trace_id)
-    if trace is None:
+    detail = runtime.traces.get_detail(trace_id)
+    if detail is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND,
                             detail=f"no trace {trace_id}: only the last {runtime.traces.limit} turns since boot are kept")
-    return trace.detail()
+    return detail

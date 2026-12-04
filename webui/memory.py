@@ -40,6 +40,11 @@ class NoteEdit(BaseModel):
     reason: str | None = Field(default=None, max_length=300)
 
 
+class InteractionEdit(BaseModel):
+    user_prompt: str | None = Field(default=None, max_length=MAX_PAGE_EDIT_CHARS)
+    main_content: str | None = Field(default=None, max_length=MAX_PAGE_EDIT_CHARS)
+
+
 def _persona_or_404(state: ChatContextManager, pid: int) -> Persona:
     persona = state.db.get_persona_no_check(pid)
     if persona is None:
@@ -154,11 +159,9 @@ async def search(
     state.ensure_session(pid)  # like a real turn: turns already in the session (and the prompt) are not searched
     speaker = state.user_name(int(speaker_uid)) if speaker_uid else None
     hits = state.search_memory(persona, q.strip(), speaker, top_k=k)
-    return {
-        "query": q.strip(),
-        "speaker": speaker,
-        "k": k,
-        "hits": [{
+    serialized_hits = []
+    for h in hits:
+        item: dict = {
             "kind": h.doc.kind,
             "label": h.doc.label,
             "date": h.doc.date,
@@ -166,7 +169,21 @@ async def search(
             "topic": h.doc.topic,
             "score": round(h.score, 5),
             "text": h.doc.text,
-        } for h in hits],
+        }
+        if h.doc.kind == "transcript" and h.doc.doc_id.startswith("msg:"):
+            msg_uid_str = h.doc.doc_id.removeprefix("msg:")
+            if msg_uid_str.isdigit():
+                ci = state.db.get_chat_interaction(int(msg_uid_str))
+                if ci is not None and ci.persona_uid == pid:
+                    item["msg_uid"] = msg_uid_str
+                    item["user_prompt"] = ci.user_prompt
+                    item["main_content"] = ci.main_content
+        serialized_hits.append(item)
+    return {
+        "query": q.strip(),
+        "speaker": speaker,
+        "k": k,
+        "hits": serialized_hits,
         "formatted": format_hits(hits),  # exactly the tool result the model reads
     }
 
@@ -238,6 +255,45 @@ async def delete_note(pid: int, note_uid: int, state: StateDep) -> dict:
         raise HTTPException(status.HTTP_409_CONFLICT, detail="integrated notes are read-only")
     state.db.delete_memory_note(pid, note_uid)
     return {"deleted": True, "note_uid": note_uid}
+
+
+@write_router.patch("/personas/{pid}/interactions/{msg_uid}")
+async def update_interaction(pid: int, msg_uid: int, body: InteractionEdit, state: StateDep) -> dict:
+    """Clean/edit a stored chat transcript turn (user_prompt and/or main_content)."""
+    _persona_or_404(state, pid)
+    if body.user_prompt is None and body.main_content is None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail="provide user_prompt or main_content")
+    if body.main_content is not None and not body.main_content.strip():
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail="main_content cannot be blank")
+    ci = state.db.get_chat_interaction(msg_uid)
+    if ci is None or ci.persona_uid != pid:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail=f"persona #{pid} has no interaction {msg_uid}")
+    updates: dict[str, str] = {}
+    if body.user_prompt is not None:
+        updates["user_prompt"] = body.user_prompt.strip()
+    if body.main_content is not None:
+        updates["main_content"] = body.main_content.strip()
+    state.db.update_chat_interaction(msg_uid, **updates)
+    updated = state.db.get_chat_interaction(msg_uid)
+    assert updated is not None
+    return {
+        "msg_uid": str(updated.msg_uid),
+        "user_prompt": updated.user_prompt,
+        "main_content": updated.main_content,
+        "created_at": updated.created_at,
+        "is_memorized": updated.is_memorized,
+    }
+
+
+@write_router.delete("/personas/{pid}/interactions/{msg_uid}")
+async def delete_interaction(pid: int, msg_uid: int, state: StateDep) -> dict:
+    """Delete a stored chat transcript turn and any pending notes it produced."""
+    _persona_or_404(state, pid)
+    ci = state.db.get_chat_interaction(msg_uid)
+    if ci is None or ci.persona_uid != pid:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail=f"persona #{pid} has no interaction {msg_uid}")
+    _deleted, notes_deleted, _was_consolidated = state.db.revert_chat_interaction(msg_uid)
+    return {"deleted": True, "msg_uid": str(msg_uid), "notes_deleted": notes_deleted}
 
 
 router.include_router(write_router)

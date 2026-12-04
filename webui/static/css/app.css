@@ -160,6 +160,18 @@ table.requests tr.failed td { color: var(--red); }
 .search-input { flex: 1; min-width: 200px; }
 .search-results { margin-top: 10px; }
 table.hits td.hit-text { text-align: left; white-space: pre-wrap; min-width: 240px; }
+table.hits td.hit-text.collapsible { cursor: pointer; }
+table.hits td.hit-text.collapsible:hover { background: var(--surface); }
+.hit-text-body.clamped {
+    display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+}
+.hit-toggle { display: inline-block; margin-top: 4px; font-size: 0.78em; color: var(--accent); }
+table.hits td.hit-actions { text-align: left; white-space: nowrap; }
+table.hits td.hit-actions button { margin-right: 6px; }
+table.hits td.hit-edit-cell { text-align: left; white-space: normal; background: var(--surface); padding: 10px 12px; }
+.hit-edit-grid { display: flex; flex-direction: column; gap: 8px; }
+.hit-edit-grid label { display: flex; flex-direction: column; gap: 4px; font-size: 0.85rem; }
+.hit-edit-grid textarea { font-size: 0.95rem; line-height: 1.55; }
 @media (max-width: 700px) {
     .note-row { grid-template-columns: auto minmax(0, 1fr); }
     .note-content, .note-row .time, .note-actions { grid-column: 1 / -1; }

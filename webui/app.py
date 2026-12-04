@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from webui import health, memory, moderation, traces
+from webui import health, internal, memory, moderation, traces
 from webui.deps import RuntimeDep
 from webui.runtime import LOCAL_HOSTS, WebRuntime, allowed_hosts_for
 
@@ -19,8 +19,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from cog_dev.moderation import PendingMessageManager
-    from helper_func.chat_context_manager import ChatContextManager
     from helper_func.turn_trace import TraceRecorder
+    from webui.store import MemoryBackend
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -39,11 +39,19 @@ status_router = APIRouter(prefix="/api")
 async def api_status(runtime: RuntimeDep) -> dict:
     """Never 503: the page polls this to show a "bot is starting" banner."""
     state = runtime.get_state()
+    main_model = runtime.bot_status.get("main_model") or None
+    if main_model is None and state is not None:
+        llm_api = getattr(state, "llm_api", None)
+        if llm_api is not None:
+            main_model = llm_api.main_model
+        elif callable(route_fn := getattr(state, "active_model_route", None)):
+            main_model = route_fn()[1] or None
     return {
         "ready": state is not None,
         "pending": len(runtime.pending.get_all()),
-        "main_model": state.llm_api.main_model if state else None,
+        "main_model": main_model,
         "started_at": runtime.started_at,
+        "bot_connected": runtime.bot_last_seen is not None or (state is not None and hasattr(state, "llm_api")),
     }
 
 
@@ -58,6 +66,7 @@ def create_app(runtime: WebRuntime) -> FastAPI:
     app.include_router(traces.router)
     app.include_router(health.router)
     app.include_router(memory.router)
+    app.include_router(internal.router)
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
     @app.get("/", include_in_schema=False)
@@ -69,7 +78,7 @@ def create_app(runtime: WebRuntime) -> FastAPI:
 
 def build_server(
     pending: PendingMessageManager,
-    get_state: Callable[[], ChatContextManager | None],
+    get_state: Callable[[], MemoryBackend | None],
     *,
     traces: TraceRecorder,
     host: str,

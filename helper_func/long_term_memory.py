@@ -15,12 +15,18 @@ import logging
 import math
 import re
 import unicodedata
+import warnings
 from collections import Counter
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import TYPE_CHECKING
 
-import jieba
+# jieba 0.42.1 uses non-raw regex strings (e.g. "\.") that emit compile-time SyntaxWarning on Python 3.12+.
+# Scoped to importing jieba (and its lazy finalseg submodule) so warnings in our own code stay enabled.
+with warnings.catch_warnings():
+    warnings.filterwarnings("ignore", category=SyntaxWarning, message=r"invalid escape sequence")
+    import jieba
+    import jieba.finalseg  # ruff: ignore[unused-import]
 
 from persona_db.DatabaseModels import NOTE_PENDING
 
@@ -353,6 +359,21 @@ class MemoryRetriever:
         qualifying = set(bm25_rank(docs, qualifying_query)) | set(grep_rank(docs, grep_keywords(qualifying_query)))
         fused = [(doc_id, s) for doc_id, s in rrf_fuse(rankings, k=self.rrf_k) if doc_id in qualifying]
         return [SearchHit(by_id[doc_id], score) for doc_id, score in fused[:top_k]]
+
+
+# "Search before saying you don't remember" matters most with reasoning disabled: in an A/B run on
+# deepseek-v4.1-flash (reasoning off) the softer wording skipped search_memory and missed 1 of 4 memory questions.
+DEFAULT_MEMORY_RULES = """<記憶使用規則>
+你有長期記憶工具：
+- search_memory：問題涉及過去的事、別人的事，或你在上面的記憶裡找不到答案時，一定要先呼叫 search_memory 再回答；查不到就換同義詞或具體名稱再查一次。
+- 說「不記得」之前，一定要先查過。
+- remember：使用者要你記住某件事，或某件事明顯值得記住時，寫一則筆記。
+- 需要用到多個工具時（例如查記憶，同時又要記筆記），在同一次回覆裡一起呼叫，不要分成好幾次。
+- remember 不需要等結果：如果這次只是記筆記、不用查記憶，就在同一則回覆裡直接把話說完。
+- <當下> 裡的時間、說話的人和自我介紹每輪都會附上，不要記成筆記；已經在記憶裡、也沒有變化的事，不用再記。
+- 記憶頁與較早的對話紀錄衝突時，以較新日期和記憶頁為準。
+記憶中標註「未確認」的內容，提起時用不確定的語氣。
+</記憶使用規則>"""
 
 
 def format_hits(hits: Sequence[SearchHit]) -> str:
