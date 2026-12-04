@@ -423,19 +423,22 @@ function searchSection(pid, speakers) {
         el('option', { value: '', text: '筆數：和正式一樣' }),
         ...[5, 10, 20].map((n) => el('option', { value: String(n), text: `筆數：${n}` })));
     const results = el('div', { class: 'search-results' });
-    const form = el('form', { class: 'toolbar', onsubmit: run }, query, speaker, k,
+    const errLine = el('p', { class: 'editor-msg error', hidden: true });
+    const form = el('form', { class: 'toolbar', onsubmit: onSubmit }, query, speaker, k,
         el('button', { class: 'btn-submit', type: 'submit', text: '搜尋' }));
 
-    async function run(event) {
-        event.preventDefault();
-        const params = new URLSearchParams({ q: query.value.trim() });
+    async function runSearch() {
+        const q = query.value.trim();
+        if (!q) return;
+        const params = new URLSearchParams({ q });
         if (speaker.value) params.set('speaker_uid', speaker.value);
         if (k.value) params.set('k', k.value);
+        errLine.hidden = true;
         results.replaceChildren(el('p', { class: 'muted', text: '搜尋中…' }));
         try {
             const r = await getJSON(`/api/memory/personas/${pid}/search?${params}`);
             results.replaceChildren(
-                r.hits.length ? hitTable(r.hits) : el('p', { class: 'muted', text: '沒有命中。' }),
+                r.hits.length ? hitTable(pid, r.hits, errLine, runSearch) : el('p', { class: 'muted', text: '沒有命中。' }),
                 el('h4', { text: '模型會讀到的工具結果' }),
                 el('pre', { text: r.formatted }),
             );
@@ -444,22 +447,143 @@ function searchSection(pid, speakers) {
         }
     }
 
+    function onSubmit(event) {
+        event.preventDefault();
+        runSearch();
+    }
+
     return section('搜尋測試',
         el('p', { class: 'muted', text: '跑的是角色真正的 search_memory（BM25 + grep，用 RRF 合併）。'
-            + '這次 session 裡的對話已經在 prompt 裡，所以不會被搜到。' }),
-        form, results);
+            + '這次 session 裡的對話已經在 prompt 裡，所以不會被搜到；命中的舊對話紀錄可以直接編輯或刪除清洗。' }),
+        form, errLine, results);
 }
 
-function hitTable(hits) {
+function hitTable(pid, hits, errLine, onChanged) {
+    const tbody = el('tbody');
+    hits.forEach((h, i) => {
+        const isTranscript = h.kind === 'transcript' && Boolean(h.msg_uid);
+        const editRow = el('tr', { class: 'hit-edit-row', hidden: true });
+
+        function openEdit() {
+            errLine.hidden = true;
+            const userInput = el('textarea', { class: 'note-editor', rows: '2', 'aria-label': '使用者說' });
+            userInput.value = h.user_prompt ?? '';
+            const replyInput = el('textarea', { class: 'note-editor', rows: '4', 'aria-label': '角色回覆' });
+            replyInput.value = h.main_content ?? '';
+
+            const saveBtn = el('button', { class: 'btn-submit btn-sm', text: '儲存', onclick: save });
+            const cancelBtn = el('button', { class: 'btn-plain btn-sm', text: '取消', onclick: closeEdit });
+
+            async function save() {
+                const nextReply = replyInput.value.trim();
+                if (!nextReply) {
+                    errLine.textContent = '角色回覆不能是空白（若要整輪移除請按「刪除」）。';
+                    errLine.hidden = false;
+                    return;
+                }
+                saveBtn.disabled = true;
+                cancelBtn.disabled = true;
+                errLine.hidden = true;
+                try {
+                    await sendJSON('PATCH', `/api/memory/personas/${pid}/interactions/${h.msg_uid}`, {
+                        user_prompt: userInput.value.trim(),
+                        main_content: nextReply,
+                    });
+                    await onChanged();
+                } catch (err) {
+                    errLine.textContent = errorText(err);
+                    errLine.hidden = false;
+                    saveBtn.disabled = false;
+                    cancelBtn.disabled = false;
+                }
+            }
+
+            function closeEdit() {
+                editRow.hidden = true;
+                editRow.replaceChildren();
+            }
+
+            for (const box of [userInput, replyInput]) {
+                box.addEventListener('keydown', (e) => {
+                    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                        e.preventDefault();
+                        save();
+                    }
+                });
+            }
+
+            editRow.replaceChildren(el('td', { colspan: '7', class: 'hit-edit-cell' },
+                el('div', { class: 'hit-edit-grid' },
+                    el('label', { class: 'muted' }, '使用者說（user_prompt）', userInput),
+                    el('label', { class: 'muted' }, '角色回覆（main_content）', replyInput),
+                ),
+                el('div', { class: 'editor-bar' },
+                    saveBtn,
+                    cancelBtn,
+                    el('span', { class: 'muted editor-hint', text: `msg #${h.msg_uid} · Ctrl+Enter 儲存` }),
+                ),
+            ));
+            editRow.hidden = false;
+            replyInput.focus();
+        }
+
+        const actionsCell = isTranscript
+            ? el('td', { class: 'hit-actions' },
+                el('button', { class: 'btn-plain btn-xs', text: '編輯', onclick: openEdit }),
+                twoStepConfirm('刪除', '確認刪除', async () => {
+                    errLine.hidden = true;
+                    try {
+                        await sendJSON('DELETE', `/api/memory/personas/${pid}/interactions/${h.msg_uid}`);
+                        await onChanged();
+                    } catch (err) {
+                        errLine.textContent = errorText(err);
+                        errLine.hidden = false;
+                    }
+                }))
+            : el('td', { class: 'muted', text: '–' });
+
+        const isLong = h.text.length > 140 || h.text.split('\n').length > 3;
+        let textCell;
+        if (isLong) {
+            const body = el('div', { class: 'hit-text-body clamped', text: h.text });
+            const cue = el('span', { class: 'hit-toggle muted', text: `展開全文（${h.text.length} 字）` });
+            function toggleText() {
+                const clamped = body.classList.toggle('clamped');
+                cue.textContent = clamped ? `展開全文（${h.text.length} 字）` : '收合';
+            }
+            textCell = el('td', {
+                class: 'hit-text collapsible',
+                role: 'button',
+                tabindex: '0',
+                title: '點擊展開或收合',
+                onclick: toggleText,
+                onkeydown: (e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        toggleText();
+                    }
+                },
+            }, body, cue);
+        } else {
+            textCell = el('td', { class: 'hit-text', text: h.text });
+        }
+
+        tbody.append(
+            el('tr', {},
+                el('td', { class: 'num', text: i + 1 }),
+                el('td', { class: 'num', text: h.score.toFixed(4) }),
+                el('td', { text: h.kind }),
+                el('td', { class: 'model', text: h.label }),
+                el('td', { class: 'num', text: h.date || '–' }),
+                textCell,
+                actionsCell,
+            ),
+            editRow,
+        );
+    });
+
     return el('div', { class: 'table-wrap' }, el('table', { class: 'requests hits' },
-        el('thead', {}, el('tr', {}, ...['#', 'score', '種類', '來源', '日期', '內容'].map((h) => el('th', { text: h })))),
-        el('tbody', {}, ...hits.map((h, i) => el('tr', {},
-            el('td', { class: 'num', text: i + 1 }),
-            el('td', { class: 'num', text: h.score.toFixed(4) }),
-            el('td', { text: h.kind }),
-            el('td', { class: 'model', text: h.label }),
-            el('td', { class: 'num', text: h.date || '–' }),
-            el('td', { class: 'hit-text', text: h.text }),
-        ))),
+        el('thead', {}, el('tr', {}, ...['#', 'score', '種類', '來源', '日期', '內容', '操作'].map((h) => el('th', { text: h })))),
+        tbody,
     ));
 }
