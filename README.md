@@ -48,7 +48,7 @@ Fill in at least these values in `config/config.toml`:
 
 | Key | What to put there |
 |---|---|
-| `[api_token] discord` | the bot token |
+| `[discord_bot] token` | the bot token |
 | `[api_token.openrouter] keys` | your LLM API key (or set up another provider, see [Models and cost](#models-and-cost)) |
 | `[api_token.openrouter] model` | the model id exactly as this provider names it, for example `deepseek/deepseek-v4.1-flash-1017` |
 | `[memory] provider_dream` | keep `"openrouter"` if you use OpenRouter; otherwise set it to `""` so dreaming uses the same provider as chat |
@@ -62,9 +62,10 @@ Every other option is commented in the example file. The config file is git-igno
 
 ### 5. Run
 ```sh
-uv run python setup_bot.py
+uv run python setup_bot.py     # Discord bot (runs on its own; 0 s moderation delay when WebUI is off)
+uv run python run_webui.py     # Optional standalone dashboard & memory editor at http://localhost:8070
 ```
-The console prints `Bot is online as …`, and the dashboard opens at http://localhost:8070. The SQLite database (`llm_character_cards.db`) is created on first start. It migrates itself in later versions, so back it up before upgrading.
+The console prints `Bot is online as …`. The SQLite database (`llm_character_cards.db`, WAL mode) is created on first start and migrates itself in later versions, so back it up before upgrading. You can start, stop, or restart `setup_bot.py` and `run_webui.py` independently.
 
 ### 6. Say hi
 In one of the allowed channels:
@@ -81,7 +82,7 @@ In one of the allowed channels:
 **Talking:** @mention the bot in an allowed channel. It answers as **your** selected persona. Attach an image to the message and the persona can see it.
 
 Two things that surprise people:
-- Replies **wait about 6 seconds in the moderation queue** before they're posted. Admins can send, hold, edit or reject them during that time (see [Moderation](#moderation-web-page)).
+- When the standalone dashboard (`run_webui.py`) is running **and** at least one browser tab is open on it, replies **wait about 6 seconds in the moderation queue** so admins can send, hold, edit or reject them. When the dashboard is closed (or no browser tab is open), replies bypass moderation and send immediately (0 s delay).
 - **A persona's chat memory is shared by the whole channel.** Everyone who talks to the same persona is part of one conversation, and the persona knows who said what.
 
 ### Persona commands
@@ -100,8 +101,8 @@ Two things that surprise people:
 | `/mymemory` | Privately shows what your selected persona remembers about you. |
 | `/forgetme` | Deletes the persona's memory page and notes about you (raw chat logs are kept). |
 | `/memo` | Makes the persona "dream" now, i.e. consolidate recent chats into its memory pages. This also happens on its own. |
-| `/bonk` | Wipe the persona's current conversation (persona owner or admins only). |
-| `/goback` | Undo the persona's last exchange (persona owner or admins only). |
+| `/bonk` | Wipe the persona's current conversation, unconsolidated turns, and pending notes (persona owner or admins only; consolidated history and memory pages stay intact). |
+| `/goback` | Undo the persona's last exchange and delete any pending notes it wrote (persona owner or admins only). |
 
 ### Other commands
 `/latex <formula>` renders LaTeX · `/hello` · `%ping` · `%sel a b c` picks one at random. The prefix for text commands is `%`.
@@ -167,8 +168,8 @@ chat logs ──► notes ──► memory pages ──► what the persona sees
 
 - **During a chat**, the persona has two tools:
   - `search_memory`: searches its memory pages, notes and older chats by keyword. An entry whose own text matches ranks above one that matches only through its page or section heading.
-  - `remember`: writes a note. A note the persona already has is skipped, and the tool tells the model so. That covers the speaker's `/setname` self-introduction (sent every turn), notes taken earlier and not yet dreamed, and entries on the speaker's page or the shared page. Changes still get through (「不喜歡漢堡了」 isn't a copy of 「喜歡吃漢堡」). Tune it with `[memory] note_dedupe_threshold`; `0` turns it off.
-- **Dreaming** is a separate LLM pass. It runs after `summary_memory_range` new turns, when the persona has been idle for `dream_idle_minutes`, or on `/memo`. It checks notes against what was actually said, rejects wrong ones, and rewrites the pages. Every fact gets a date and is tagged 已確認 (confirmed) or 未確認 (unconfirmed).
+  - `remember`: writes a note. A note the persona already has is skipped, and the tool tells the model so. When local Jev is enabled (`[memory] use_jev = true`), high-overlap candidates are checked semantically so updates and state progressions (e.g. a plan becoming completed, or a reversed preference) still get saved without relying on hardcoded keyword lists. Tune with `[memory] note_dedupe_threshold` (`0` turns it off).
+- **Dreaming** is a separate LLM pass. It runs after `summary_memory_range` new turns, when the persona has been idle for `dream_idle_minutes`, or on `/memo`. It checks notes against what was actually said, ignores persona roleplay banter, rejects contradicted notes, and updates pages incrementally using numbered-entry ops (`[memory] dream_mode = "ops"`, default) across 5 fixed coarse sections so untouched entries keep exact wording; set `dream_mode = "rewrite"` for full-page compaction. Every fact gets a date and is tagged 已確認 (confirmed) or 未確認 (unconfirmed).
 - **Each turn**, the persona sees a short index of everyone it knows plus the current speaker's page. Older details are found through `search_memory`.
 - **After a restart**, the persona reloads its recent conversation from the database.
 
@@ -202,27 +203,31 @@ Measured on test data: `deepseek/deepseek-v4.1-flash-1017` on OpenRouter, with r
 
 ## Optional extras
 
-### Dashboard (http://localhost:8070)
-A developer monitor for answering "why did she reply that?". It has four parts:
+### Dashboard & Memory Editor (`run_webui.py`, http://localhost:8070)
+A standalone developer monitor and memory/persona editor that runs in its own process against SQLite WAL (works even when `setup_bot.py` is stopped):
 
-- **Turns.** Every chat turn since the bot started, failed ones included, newest first. Turns still running show up as live lines (for example `tool search_memory · 3.4 s` or `moderation · 7.9 s`), so a hung API call is visible. Click a turn to see:
-  - every LLM request: tokens, cached tokens and cache-hit rate, latency, cost, errors
-  - every tool call with its full result (the Discord debug line only gets 120 characters)
-  - the prompt: the depth-0 block, the memory that was injected, and whether the system prompt is byte-identical to the previous turn (✅). A ⚠️ means the provider's prefix cache misses, and a diff shows what changed.
-- **Health strip** (top bar). Today's requests per model against `[usage.daily_limits]`, plus the chat cache-hit rate over the last hour. Set `billing = "token"` or `"request"` on each `[api_token.<name>]`: request-billed models show count / limit, token-billed ones show $. A model with no `billing` gets a ⚠️ and shows both.
-- **Memory** (read-only). Pick a persona to see:
-  - where consolidation stands: unconsolidated turns vs. the dream threshold, pending notes, dreaming or backing off
-  - the memory index every request's system prompt carries
-  - each memory page with its version history and diffs
-  - the notes, filterable by status (pending, integrated, rejected, with the dream's reason)
-  - a search box that runs the persona's real `search_memory`, showing what the model would read. Use it to find out why a memory wasn't found.
-- **Moderation rail.** It appears on the right whenever a reply is waiting. Admins can send it immediately, hold it, edit it, or reject it; rejected replies are never posted or remembered. To change the 6-second wait, edit `TIME_WINDOW` in `cog_dev/moderation.py`.
+```sh
+uv run python run_webui.py                                      # uses config.toml defaults
+uv run python run_webui.py --db ./llm_character_cards.db --port 8070 --window 6
+```
 
-Traces live in memory only (`[webui] trace_limit`, default 200 turns) and are gone after a restart. Once you use the dashboard, `[discord_bot] turn_debug = false` stops the per-turn tool/token lines in the Discord debug channel. Quota alerts and the thinking link still post there.
+It has four parts:
 
-The page has **no login**, so keep `[webui] host = "localhost"`. It only answers requests addressed to `localhost` / `127.0.0.1` and refuses requests from other websites.
+- **Turns.** Every chat turn pushed by the running bot since boot, failed ones included, newest first. Live in-flight lines show the current phase (`LLM request 1`, `tool search_memory`, `moderation`). Click a turn to inspect requests (tokens, cache hit, latency, cost, errors), full tool results, and prompt layout / prefix-cache stability diffs.
+- **Health strip** (top bar). Today's requests per model against `[usage.daily_limits]`, plus the chat cache-hit rate over the last hour. Set `billing = "token"` or `"request"` on each `[api_token.<name>]`.
+- **Memory & Persona Editor.** Pick a persona to view and edit:
+  - **Persona card**: view/edit name and character card inline (with volatile-placeholder warnings for `{{time}}`/`{{user}}`), plus a **Preview (`預覽`)** popup that renders the exact `sys` / `user` / `bot` message sequence sent to the LLM with collapsible `prompt_preset` segments (`main`, `before_char`, `persona`, `after_char`, `memory_index`, `history`, `depth0`, `speaker_memory`) — works on unsaved drafts too. (Run `/clearcache` in Discord if the bot is running.)
+  - **Consolidation status & memory index**: unconsolidated turns vs. dream threshold, pending notes, dreaming/backoff state, and the cacheable `<記憶索引>` preview.
+  - **Memory pages**: inline markdown editor with `Ctrl+Enter` save, optimistic locking (`409` on concurrent dream conflict), oversize warning badge when exceeding `page_chars`, version history diffs, and two-step **one-click restore** to any prior version (old versions are always archived to `memory_page_history`).
+  - **Notes**: filter by status (`pending`, `integrated`, `rejected`), click to collapse/expand long notes, and edit, reject, reopen, or delete pending/rejected notes.
+  - **Search probe & transcript cleaner**: runs the persona's real `search_memory` (BM25 + grep + RRF), collapses long hits on click, and lets you **edit or delete `chat_interactions` transcript hits** directly to clean up bad historical replies.
+- **Moderation rail.** Appears on the right whenever a reply is waiting. Active **only when `run_webui.py` is running and at least one browser tab is connected to `/ws`** (otherwise replies send in 0 s). Admins can send immediately, hold, edit, or reject; if the WebUI drops mid-moderation, the bot fails closed (`REJECTED`) so a held reply is never accidentally sent.
 
-To work on the dashboard without Discord or an LLM, run `uv run python webui_dev.py` and open http://localhost:8071. It runs the real chat path on a temporary copy of the `seed_test_persona.py` data, with a fake model that calls tools, varies latency and sometimes fails.
+Traces live in memory only (`[webui] trace_limit`, default 200 turns). Static assets are served with `Cache-Control: no-cache` so browser reloads always pick up UI edits.
+
+The page has **no login**, so keep `[webui] host = "localhost"`. All mutating routes enforce same-origin checks, and `/internal/*` (bot → WebUI bridge) only accepts loopback clients (or a matching `[webui] internal_token` via `X-Internal-Token`).
+
+To work on the dashboard without Discord or an LLM, run `uv run python webui_dev.py` and open http://localhost:8071.
 
 ### Jev scorer
 An optional local classifier (it uses the `typesafe-sdk` package) that scores each turn for intent, topic and how memorable it is. Its scores are only hints for dreaming. Configure it with `[llm_model] provider_jev` and the matching `[api_token.jev_local]` section: `url` is the server's base URL and `model` is the Jev model id (such as `jev-latest`). If you don't run Jev, set `[memory] use_jev = false`.
@@ -279,16 +284,18 @@ uv run ruff check .
 
 | Path | What's inside |
 |---|---|
-| `setup_bot.py` | Entry point: the bot, owner commands, the dashboard web server |
+| `setup_bot.py` | Pure Discord bot entry point and owner commands (delegates optional moderation & traces via `webui_bridge.py`) |
+| `run_webui.py` | Standalone dashboard & memory editor server (SQLite WAL, no Discord/LLM dependency) |
 | `cog/` | Discord commands. `llm_chat.py`: chatting and memory commands. `llm_debug.py`: admin commands. `persona_manager.py`: persona commands. `archive/`: old, unused cogs |
-| `helper_func/chat_context_manager.py` | Shared state, one chat turn, dreaming, usage counters |
+| `helper_func/chat_context_manager.py` | Shared state, one chat turn, dreaming (`ops` / `rewrite`), usage counters |
 | `helper_func/llm_agent_API.py` | OpenAI-compatible client pools, the tool-call loop, the session window |
-| `helper_func/long_term_memory.py` | Search (BM25 + grep, combined with RRF), the dream prompt and its parser |
-| `helper_func/prompt_preset.py` | Prompt layout (cache-friendly order, depth 0) |
-| `helper_func/turn_trace.py` | Per-turn traces for the dashboard (in memory, since boot) |
+| `helper_func/long_term_memory.py` | Search (BM25 + grep + RRF), incremental `ops` & full-page `rewrite` dream prompts/parsers |
+| `helper_func/prompt_preset.py` | Prompt layout (cache-friendly order, depth 0, labelled preview segments) |
+| `helper_func/turn_trace.py` | Per-turn traces for the dashboard (local + remote ingestion) |
+| `helper_func/webui_bridge.py` | Bot → WebUI HTTP bridge (`RemotePendingMessageManager` + best-effort trace/status push) |
 | `persona_db/` | SQLite repositories and schema migrations (`DDL.txt` documents the schema) |
 | `cog_dev/` | Moderation queue (`moderation.py`) |
-| `webui/` | Dashboard: FastAPI app (`app.py`), live websocket + moderation routes, `/api/traces`, `/api/health`, `/api/memory` (read-only), static page (`static/`, no build step) |
+| `webui/` | Dashboard: FastAPI app (`app.py`), standalone `store.py`, `/internal/*` bridge (`internal.py`), live websocket + moderation, `/api/traces`, `/api/health`, `/api/memory` (pages/notes/transcripts/persona editor + prompt preview), static page (`static/`, no build step) |
 | `fake_config.py` · `fake_llm.py` | Offline config (fake LLM provider) and a scripted fake OpenAI client, shared by the tests |
 | `webui_dev.py` | Dashboard dev server on synthetic data (port 8071) |
 | `peek_screen/` | OBS frame-grid service |
