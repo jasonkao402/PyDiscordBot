@@ -786,7 +786,7 @@ def parse_dream_ops_output(
             else:
                 line_map[-1] = new_title
 
-        out_lines = [line_map[i] for i in sorted(line_map) if line_map[i] is not None]
+        out_lines = [line for _, line in sorted(line_map.items()) if line is not None]
         for section, bullets in additions.items():
             header = f"## {section}"
             if header in out_lines:
