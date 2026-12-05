@@ -47,6 +47,48 @@ def volatile_placeholders(text: str) -> list[str]:
     return sorted(set(_VOLATILE_RE.findall(text or "")))
 
 
+def build_layout_segments(
+    persona: Persona,
+    user_dict: UserDict,
+    *,
+    memory_index: str = "",
+    speaker_memory: str = "",
+    retrieved: str = "",
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Build labelled (system_segments, depth0_segments) for the WebUI prompt structure preview."""
+    replacer = PlaceholderReplacer(user_dict, persona.persona_name)
+    main, before_char, after_char = (cfg("prompt_preset", key, "") or "" for key in PRESET_SEGMENTS)
+
+    system_segments: list[dict[str, str]] = []
+    for tag, label, raw in (
+        ("prompt_preset.main", "prompt_preset · main", main),
+        ("prompt_preset.before_char", "prompt_preset · before_char", before_char),
+        ("persona", f"人設卡（{persona.persona_name}）", persona.content),
+        ("prompt_preset.after_char", "prompt_preset · after_char", after_char),
+    ):
+        if raw and raw.strip():
+            text = replacer.replace_placeholders(raw).strip()
+            if text:
+                system_segments.append({"tag": tag, "label": label, "content": text})
+    if memory_index and memory_index.strip():
+        system_segments.append({"tag": "memory_index", "label": "記憶索引 + 記憶使用規則", "content": memory_index.strip()})
+
+    template = cfg("prompt_preset", "depth0", "") or ""
+    now_block = replacer.replace_placeholders(template).strip() if template.strip() else default_depth0(user_dict)
+    depth0_segments: list[dict[str, str]] = [
+        {"tag": "prompt_preset.depth0", "label": "prompt_preset · depth0（<當下>）", "content": f"<當下>\n{now_block}\n</當下>"},
+    ]
+    if speaker_memory and speaker_memory.strip():
+        depth0_segments.append({
+            "tag": "speaker_memory",
+            "label": f"說話者記憶頁（{user_dict.effective_name}）",
+            "content": speaker_memory.strip(),
+        })
+    if retrieved and retrieved.strip():
+        depth0_segments.append({"tag": "retrieved", "label": "檢索記憶（fallback）", "content": retrieved.strip()})
+    return system_segments, depth0_segments
+
+
 def build_layout(
     persona: Persona,
     user_dict: UserDict,

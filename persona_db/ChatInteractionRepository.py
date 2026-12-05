@@ -233,3 +233,12 @@ class ChatInteractionRepository(SQLiteRepository):
                 (msg_uid,),
             )
             return cursor.rowcount > 0
+
+    def delete_unconsolidated_for_persona(self, persona_uid: int) -> int:
+        """Delete turns that have not been consolidated by dreaming yet (used by /bonk)."""
+        with self.connection() as conn:
+            cursor = conn.execute(
+                "DELETE FROM chat_interactions WHERE persona_uid = ? AND is_memorized = 0",
+                (persona_uid,),
+            )
+            return cursor.rowcount

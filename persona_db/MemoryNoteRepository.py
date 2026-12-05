@@ -132,3 +132,11 @@ class MemoryNoteRepository(SQLiteRepository):
                 "DELETE FROM memory_notes WHERE persona_uid = ? AND user_uid = ?", (persona_uid, user_uid)
             )
             return cursor.rowcount
+
+    def delete_pending_for_persona(self, persona_uid: int) -> int:
+        """Delete all unconsolidated (pending) notes for a persona (used by /bonk)."""
+        with self.connection() as conn:
+            cursor = conn.execute(
+                "DELETE FROM memory_notes WHERE persona_uid = ? AND status = ?", (persona_uid, NOTE_PENDING)
+            )
+            return cursor.rowcount

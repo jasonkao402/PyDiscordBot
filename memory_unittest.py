@@ -164,10 +164,63 @@ class TestDreamParsing(unittest.TestCase):
         self.assertIsNone(ltm.parse_dream_output("I cannot do that.", {"shared"}, set()))
         self.assertIsNone(ltm.parse_dream_output('{"pages": "oops"}', {"shared"}, set()))
 
-    def test_page_is_capped(self):
-        plan = ltm.parse_dream_output(json.dumps({"pages": [{"subject": "shared", "content": "x" * 50}]}),
-                                      {"shared"}, set(), max_page_chars=10)
-        self.assertEqual(plan.pages, [("shared", "x" * 10)])
+    def test_page_is_capped_at_line_boundary(self):
+        plan = ltm.parse_dream_output(
+            json.dumps({"pages": [{"subject": "shared", "content": "# 標題\n- 第一條\n- 第二條很長很長"}]}),
+            {"shared"}, set(), max_page_chars=12,
+        )
+        self.assertEqual(plan.pages, [("shared", "# 標題\n- 第一條")])
+
+    def test_ops_mode_patches_and_preserves_untouched_lines_byte_for_byte(self):
+        existing = (
+            "# 小明：學生\n"
+            "## 基本與近況\n"
+            "- 住在台灣（2026-02，對話，已確認）\n"
+            "- 對芒果過敏（2026-02，對話，已確認）\n"
+            "\n"
+            "## 工作與技術\n"
+            "- 正在開發 PyDiscordBot（2026-03，對話，已確認）"
+        )
+        numbered = ltm.render_numbered_page(existing)
+        self.assertIn("[title] # 小明：學生", numbered)
+        self.assertIn("[1] 住在台灣", numbered)
+        self.assertIn("[3] 正在開發 PyDiscordBot", numbered)
+
+        out = json.dumps({
+            "ops": [
+                {"subject": "user:5", "op": "set_title", "text": "# 小明：現居西雅圖"},
+                {"subject": "user:5", "op": "replace", "id": 1, "text": "現居西雅圖（原住台灣）"},
+                {"subject": "user:5", "op": "add", "section": "興趣與娛樂", "text": "玩 Silksong"},
+                {"subject": "user:999", "op": "add", "section": "基本與近況", "text": "unseen"},
+            ],
+            "notes": [{"note_id": 1, "verdict": "integrated", "reason": "ok"}],
+        }, ensure_ascii=False)
+        plan = ltm.parse_dream_ops_output(
+            out, pages={"user:5": existing, "shared": None}, allowed_subjects={"user:5", "shared"}, note_uids={1},
+        )
+        self.assertIsNotNone(plan)
+        self.assertEqual(len(plan.pages), 1)
+        subj, content = plan.pages[0]
+        self.assertEqual(subj, "user:5")
+        self.assertIn("# 小明：現居西雅圖", content)
+        self.assertIn("- 現居西雅圖（原住台灣）", content)
+        self.assertNotIn("住在台灣（2026-02", content)
+        # Untouched lines preserved byte-for-byte
+        self.assertIn("- 對芒果過敏（2026-02，對話，已確認）", content)
+        self.assertIn("- 正在開發 PyDiscordBot（2026-03，對話，已確認）", content)
+        self.assertIn("## 興趣與娛樂\n- 玩 Silksong", content)
+
+        # Fail-closed on unknown ID, duplicate ID, or unknown op
+        for bad_ops in (
+            [{"subject": "user:5", "op": "delete", "id": 99}],
+            [{"subject": "user:5", "op": "delete", "id": 1}, {"subject": "user:5", "op": "replace", "id": 1, "text": "x"}],
+            [{"subject": "user:5", "op": "bogus", "id": 1}],
+        ):
+            bad = ltm.parse_dream_ops_output(
+                json.dumps({"ops": bad_ops, "notes": []}),
+                pages={"user:5": existing}, allowed_subjects={"user:5"}, note_uids=set(),
+            )
+            self.assertIsNone(bad, bad_ops)
 
     def test_prompt_shows_jev_hints_only_as_hints(self):
         turns = [
@@ -408,7 +461,11 @@ class TestChatContextManager(unittest.IsolatedAsyncioTestCase):
                           _resp(content="好！")])
         note = self.db.list_memory_notes(self.persona.uid)[0]
         dream_json = json.dumps({
-            "pages": [{"subject": "user:5", "content": "# 石蓮：學生\n- 2026-12-02 期中考（石蓮說的，已確認）"}],
+            "ops": [
+                {"subject": "user:5", "op": "set_title", "text": "# 石蓮：學生"},
+                {"subject": "user:5", "op": "add", "section": "基本與近況",
+                 "text": "2026-12-02 期中考（石蓮說的，已確認）"},
+            ],
             "notes": [{"note_id": note.note_uid, "verdict": "integrated", "reason": "對話中有提到"}],
         }, ensure_ascii=False)
         dream_client = FakeClient([_resp(content=f"```json\n{dream_json}\n```")])
@@ -430,6 +487,17 @@ class TestChatContextManager(unittest.IsolatedAsyncioTestCase):
         other = self.state.build_memory_context(self.persona, UserDict(uid=6, name="other"))
         self.assertIn("石蓮：學生", other)
         self.assertNotIn("2026-12-02", other)
+
+        # explicit rewrite mode (used for compaction) still works
+        rewrite_json = json.dumps({
+            "pages": [{"subject": "user:5", "content": "# 石蓮：學生\n- 壓縮後的條目"}],
+            "notes": [],
+        }, ensure_ascii=False)
+        await self._chat([_resp(content="嗯")], "第二輪")
+        self.state.llm_api.llm_apis = [FakeClient([_resp(content=rewrite_json)])]
+        res_rw = await self.state.dream(self.persona, mode="rewrite")
+        self.assertTrue(res_rw.ok, res_rw.message)
+        self.assertIn("壓縮後的條目", self.db.get_memory_page(self.persona.uid, user_subject(5)).content)
 
     async def test_bad_dream_output_writes_nothing_and_backs_off(self):
         await self._chat([_resp(content="好！")])
@@ -461,6 +529,37 @@ class TestChatContextManager(unittest.IsolatedAsyncioTestCase):
         restarted.db = self.db
         self.assertEqual(restarted.ensure_session(self.persona.uid), 0)  # bonk survives restarts
 
+    async def test_bonk_clears_unconsolidated_turns_and_pending_notes_but_keeps_consolidated(self):
+        # Turn 1 gets dreamed (consolidated) -> must survive /bonk
+        await self._chat([
+            _resp(content="記住了", tool_calls=[_tool_call("c1", "remember", {"content": "石蓮喜歡拉麵"})]),
+        ], "我喜歡拉麵")
+        n1 = self.db.list_memory_notes(self.persona.uid)[0]
+        dream_json = json.dumps({
+            "ops": [{"subject": "user:5", "op": "set_title", "text": "# 石蓮"},
+                    {"subject": "user:5", "op": "add", "section": "基本與近況", "text": "喜歡拉麵"}],
+            "notes": [{"note_id": n1.note_uid, "verdict": "integrated", "reason": "ok"}],
+        }, ensure_ascii=False)
+        self.state.llm_api.llm_apis = [FakeClient([_resp(content=dream_json)])]
+        await self.state.dream(self.persona)
+
+        # Turn 2 & 3 are unconsolidated (weird topic + pending note) -> /bonk must wipe them
+        await self._chat([
+            _resp(content="怪怪的回覆", tool_calls=[_tool_call("c2", "remember", {"content": "奇怪話題筆記"})]),
+        ], "聊奇怪話題")
+        await self._chat([_resp(content="繼續怪怪的")], "再聊一句")
+        self.assertEqual(self.db.count_unconsolidated_interactions(self.persona.uid), 2)
+        self.assertEqual(len(self.db.list_memory_notes(self.persona.uid, status=NOTE_PENDING)), 1)
+
+        res = self.state.bonk(self.persona.uid)
+        self.assertEqual((res.turns_deleted, res.notes_deleted), (2, 1))
+        self.assertEqual(self.db.count_unconsolidated_interactions(self.persona.uid), 0)
+        self.assertEqual(self.db.list_memory_notes(self.persona.uid, status=NOTE_PENDING), [])
+        # Consolidated turn, integrated note, and memory page all remain intact
+        self.assertEqual(len(self.db.list_chat_interactions_for_persona(self.persona.uid)), 1)
+        self.assertEqual(len(self.db.list_memory_notes(self.persona.uid, status=NOTE_INTEGRATED)), 1)
+        self.assertIsNotNone(self.db.get_memory_page(self.persona.uid, user_subject(5)))
+
     async def test_goback_deletes_turns_pending_notes_only(self):
         await self._chat([
             _resp(content="記住了", tool_calls=[_tool_call("c1", "remember", {"content": "石蓮喜歡拉麵"})]),
@@ -480,7 +579,8 @@ class TestChatContextManager(unittest.IsolatedAsyncioTestCase):
         # If a turn was already consolidated by dreaming, goback reports was_consolidated=True and keeps integrated history.
         n1 = self.db.list_memory_notes(self.persona.uid)[0]
         dream_json = json.dumps({
-            "pages": [{"subject": "user:5", "content": "# 石蓮\n- 喜歡拉麵"}],
+            "ops": [{"subject": "user:5", "op": "set_title", "text": "# 石蓮"},
+                    {"subject": "user:5", "op": "add", "section": "基本與近況", "text": "喜歡拉麵"}],
             "notes": [{"note_id": n1.note_uid, "verdict": "integrated", "reason": "ok"}],
         }, ensure_ascii=False)
         self.state.llm_api.llm_apis = [FakeClient([_resp(content=dream_json)])]
@@ -1112,7 +1212,7 @@ class TestBackfill(unittest.IsolatedAsyncioTestCase):
     async def test_backfill_consumes_history_and_is_resumable(self):
         self.assertEqual(self._legacy(), [100, 101, 102, 103, 104])
         self.assertEqual(self.db.legacy_interaction_stats()[0][:2], (self.persona.uid, 5))
-        page = json.dumps({"pages": [{"subject": "user:5", "content": "# 石蓮：老朋友"}], "notes": []})
+        page = json.dumps({"ops": [{"subject": "user:5", "op": "set_title", "text": "# 石蓮：老朋友"}], "notes": []})
         self.state.llm_api.llm_apis = [FakeClient([_resp(content=page), _resp(content=page)])]
         first = await self.state.backfill_batch(self.persona, self.db.list_legacy_interactions(self.persona.uid, 3))
         self.assertTrue(first.ok, first.message)
@@ -1135,7 +1235,7 @@ class TestBackfill(unittest.IsolatedAsyncioTestCase):
 
         def bot_writes_meanwhile(_kwargs):  # another process rewrites the page while this pass waits on the LLM
             self.db.commit_dream(self.persona.uid, [(user_subject(5), "# written by the bot")], [], [])
-            return _resp(content=json.dumps({"pages": [{"subject": "user:5", "content": "# backfill"}], "notes": []}))
+            return _resp(content=json.dumps({"ops": [{"subject": "user:5", "op": "set_title", "text": "# backfill"}], "notes": []}))
 
         self.state.llm_api.llm_apis = [FakeClient([bot_writes_meanwhile])]
         result = await self.state.backfill_batch(self.persona, self.db.list_legacy_interactions(self.persona.uid, 2))

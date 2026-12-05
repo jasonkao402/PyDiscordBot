@@ -87,6 +87,7 @@ export function mountMemory(root) {
         detail.replaceChildren(
             el('h3', { class: 'persona-title', text: `${data.persona.name} #${data.persona.uid}` }),
             dreamSection(data.dream, data.note_counts),
+            personaSection(pid, data.persona, data.speakers, refreshCurrent),
             indexSection(data.memory_index),
             pagesSection(pid, data.pages, data.page_chars ?? 1500, refreshCurrent),
             notesSection(pid, data.notes, data.note_counts, data.note_limit, refreshCurrent),
@@ -120,6 +121,218 @@ function indexSection(index) {
     return section('記憶索引',
         el('p', { class: 'muted', text: '每次請求的系統提示詞都帶著這段（說話者自己的記憶頁另外放在 depth 0）。' }),
         el('details', {}, el('summary', { text: `展開 · ${index.length} 字` }), el('pre', { text: index || '（空）' })));
+}
+
+const ROLE_META = {
+    sys: { text: 'sys', class: 'role-sys' },
+    user: { text: 'user', class: 'role-user' },
+    bot: { text: 'bot', class: 'role-bot' },
+};
+
+function personaSection(pid, persona, speakers, onChanged) {
+    const statusLine = el('p', { class: 'editor-msg muted', hidden: true });
+    const bodySlot = el('div', { class: 'page-body' });
+    const pre = el('pre', { text: persona.content || '' });
+    let draftGetter = () => ({ persona_name: persona.name, content: persona.content });
+
+    const previewBtn = el('button', {
+        class: 'btn-plain btn-sm',
+        text: '預覽',
+        onclick: () => openPromptPreview(pid, draftGetter(), speakers),
+    });
+    const editBtn = el('button', { class: 'btn-plain btn-sm', text: '編輯', onclick: openEditor });
+
+    function showReadMode() {
+        draftGetter = () => ({ persona_name: persona.name, content: persona.content });
+        statusLine.hidden = true;
+        editBtn.hidden = false;
+        bodySlot.replaceChildren(pre);
+    }
+
+    function openEditor() {
+        editBtn.hidden = true;
+        statusLine.hidden = true;
+        const nameInput = el('input', {
+            class: 'filter persona-name-input',
+            type: 'text',
+            maxlength: '120',
+            'aria-label': '角色名稱',
+        });
+        nameInput.value = persona.name;
+        const textarea = el('textarea', {
+            class: 'memory-editor',
+            rows: String(Math.min(24, Math.max(8, (persona.content || '').split('\n').length + 2))),
+            'aria-label': '編輯角色設定（Persona）',
+        });
+        textarea.value = persona.content || '';
+        draftGetter = () => ({ persona_name: nameInput.value, content: textarea.value });
+
+        const counter = el('span', { class: 'muted num char-count' });
+        function updateCount() {
+            counter.textContent = `${textarea.value.trim().length} 字`;
+        }
+        textarea.addEventListener('input', updateCount);
+        updateCount();
+
+        const saveBtn = el('button', { class: 'btn-submit btn-sm', text: '儲存', onclick: save });
+        const cancelBtn = el('button', { class: 'btn-plain btn-sm', text: '取消', onclick: showReadMode });
+
+        async function save() {
+            const nextName = nameInput.value.trim();
+            const nextContent = textarea.value.trim();
+            if (!nextName || !nextContent) {
+                statusLine.textContent = '角色名稱與設定內容都不能是空白。';
+                statusLine.className = 'editor-msg error';
+                statusLine.hidden = false;
+                return;
+            }
+            if (nextName === persona.name && nextContent === (persona.content || '').trim()) {
+                showReadMode();
+                return;
+            }
+            saveBtn.disabled = true;
+            cancelBtn.disabled = true;
+            statusLine.textContent = '儲存中…';
+            statusLine.className = 'editor-msg muted';
+            statusLine.hidden = false;
+            try {
+                await sendJSON('PATCH', `/api/memory/personas/${pid}`, {
+                    persona_name: nextName,
+                    content: nextContent,
+                });
+                await onChanged();
+            } catch (err) {
+                statusLine.textContent = errorText(err);
+                statusLine.className = 'editor-msg error';
+                statusLine.hidden = false;
+                saveBtn.disabled = false;
+                cancelBtn.disabled = false;
+            }
+        }
+
+        textarea.addEventListener('keydown', (e) => {
+            if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                e.preventDefault();
+                save();
+            }
+        });
+
+        bodySlot.replaceChildren(
+            el('div', { class: 'persona-edit-name' },
+                el('label', { class: 'muted', text: '名稱' }),
+                nameInput),
+            textarea,
+            el('div', { class: 'editor-bar' },
+                saveBtn,
+                cancelBtn,
+                counter,
+                el('span', { class: 'muted editor-hint', text: 'Ctrl+Enter 儲存 · 若 Bot 正在執行，請在 Discord 執行 /clearcache 生效' }),
+            ),
+        );
+        textarea.focus();
+    }
+
+    bodySlot.replaceChildren(pre);
+    const meta = `更新於 ${fmtStamp(persona.updated_at)} · ${(persona.content || '').length} 字`;
+    const volatile = persona.volatile_placeholders?.length
+        ? el('span', {
+            class: 'chip error',
+            title: '系統提示內含會每輪變動的佔位符，會破壞 prefix cache',
+            text: `含變動佔位符：${persona.volatile_placeholders.map((p) => `{{${p}}}`).join(', ')}`,
+        })
+        : null;
+
+    return section('人設卡（Persona）',
+        el('div', { class: 'memory-page' },
+            el('div', { class: 'page-head' },
+                el('div', { class: 'page-head-info' },
+                    el('strong', { text: persona.name }),
+                    el('span', { class: 'muted num', text: ` · ${meta}` }),
+                    volatile && ' ',
+                    volatile),
+                el('div', { class: 'page-actions' }, previewBtn, editBtn)),
+            bodySlot,
+            statusLine,
+        ));
+}
+
+function openPromptPreview(pid, draft, speakers) {
+    const speakerSelect = el('select', { class: 'filter', 'aria-label': '預覽說話者' },
+        el('option', { value: '', text: '說話者：預覽使用者' }),
+        ...speakers.map((s) => el('option', { value: s.uid, text: `說話者：${s.name}` })));
+    if (speakers.length) speakerSelect.value = speakers[0].uid;
+
+    const body = el('div', { class: 'preview-body' }, el('p', { class: 'muted', text: '載入預覽中…' }));
+    const summaryBar = el('div', { class: 'pill-row preview-summary' });
+
+    function setAllOpen(open) {
+        for (const d of body.querySelectorAll('details')) d.open = open;
+    }
+
+    const dialog = el('dialog', { class: 'preview-dialog' },
+        el('div', { class: 'preview-head' },
+            el('strong', { text: '發送結構預覽' }),
+            speakerSelect,
+            el('button', { class: 'btn-plain btn-xs', text: '全部展開', onclick: () => setAllOpen(true) }),
+            el('button', { class: 'btn-plain btn-xs', text: '全部收合', onclick: () => setAllOpen(false) }),
+            el('span', { class: 'spacer' }),
+            el('button', { class: 'btn-plain btn-sm', text: '關閉', onclick: () => dialog.close() })),
+        summaryBar,
+        body,
+    );
+
+    dialog.addEventListener('click', (e) => {
+        if (e.target === dialog) dialog.close();
+    });
+    dialog.addEventListener('close', () => dialog.remove());
+
+    async function load() {
+        body.replaceChildren(el('p', { class: 'muted', text: '載入預覽中…' }));
+        summaryBar.replaceChildren();
+        try {
+            const payload = {
+                persona_name: draft.persona_name,
+                content: draft.content,
+            };
+            if (speakerSelect.value) payload.speaker_uid = speakerSelect.value;
+            const r = await sendJSON('POST', `/api/memory/personas/${pid}/preview_prompt`, payload);
+            summaryBar.replaceChildren(
+                el('span', { class: 'pill', text: `共 ${r.messages.length} 則訊息` }),
+                el('span', { class: 'pill', text: `歷史 ${r.history_turns} 輪` }),
+                el('span', { class: 'pill', text: `總計 ${r.total_chars} 字` }),
+                r.volatile_placeholders.length > 0 && el('span', {
+                    class: 'pill bad',
+                    text: `⚠️ 含變動佔位符：${r.volatile_placeholders.join(', ')}`,
+                }),
+            );
+            body.replaceChildren(...r.messages.map((m, idx) => {
+                const role = ROLE_META[m.role] ?? { text: m.role, class: '' };
+                const isHistory = m.segments.length === 1 && m.segments[0].tag === 'history';
+                const segNodes = m.segments.map((seg) => el('details', { class: 'preview-seg', open: !isHistory },
+                    el('summary', { class: 'preview-seg-head' },
+                        el('span', { class: `tag-chip tag-${seg.tag.replace(/\./g, '-')}`, text: seg.tag }),
+                        el('span', { text: seg.label }),
+                        el('span', { class: 'muted num', text: ` · ${seg.content.length} 字` })),
+                    el('pre', { text: seg.content }),
+                ));
+                return el('details', { class: 'preview-msg', open: !isHistory },
+                    el('summary', { class: 'preview-msg-head' },
+                        el('span', { class: `chip ${role.class}`, text: role.text }),
+                        el('span', { class: 'muted num', text: `#${idx + 1}` }),
+                        el('strong', { text: m.label }),
+                        el('span', { class: 'muted num', text: ` · ${m.chars} 字` })),
+                    el('div', { class: 'preview-msg-body' }, ...segNodes),
+                );
+            }));
+        } catch (err) {
+            body.replaceChildren(el('p', { class: 'editor-msg error', text: errorText(err) }));
+        }
+    }
+
+    speakerSelect.addEventListener('change', load);
+    document.body.append(dialog);
+    dialog.showModal();
+    load();
 }
 
 function pagesSection(pid, pages, pageChars, onChanged) {
@@ -235,11 +448,17 @@ function pageCard(pid, page, pageChars, onChanged) {
     }
 
     bodySlot.replaceChildren(pre);
+    const overChip = page.content.length > pageChars
+        ? el('span', { class: 'chip empty', title: `超過建議字數 ${pageChars} 字，可用付費模型做一次全頁壓縮整理`,
+            text: `超過建議字數（${page.content.length}/${pageChars}）` })
+        : null;
     return el('div', { class: 'memory-page' },
         el('div', { class: 'page-head' },
             el('div', { class: 'page-head-info' },
                 el('strong', { text: page.label }),
-                el('span', { class: 'muted num', text: page.user_uid ? ` uid ${page.user_uid} · ${meta}` : ` · ${meta}` })),
+                el('span', { class: 'muted num', text: page.user_uid ? ` uid ${page.user_uid} · ${meta}` : ` · ${meta}` }),
+                overChip && ' ',
+                overChip),
             el('div', { class: 'page-actions' }, editBtn, historyBtn)),
         bodySlot,
         statusLine,
@@ -347,10 +566,38 @@ function noteRow(pid, n, errLine, onChanged) {
     }
 
     function showRead() {
-        contentSlot.replaceChildren(
-            el('span', { text: n.content }),
-            n.reason && el('span', { class: 'muted note-reason', text: ` · ${n.reason}` }),
-        );
+        const text = n.content || '';
+        const isLong = text.length > 140 || text.split('\n').length > 3;
+        if (isLong) {
+            const body = el('div', { class: 'hit-text-body clamped', text });
+            const cue = el('span', { class: 'hit-toggle muted', text: `展開全文（${text.length} 字）` });
+            function toggleNote() {
+                const clamped = body.classList.toggle('clamped');
+                cue.textContent = clamped ? `展開全文（${text.length} 字）` : '收合';
+            }
+            const toggleWrap = el('div', {
+                class: 'note-collapsible',
+                role: 'button',
+                tabindex: '0',
+                title: '點擊展開或收合',
+                onclick: toggleNote,
+                onkeydown: (e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        toggleNote();
+                    }
+                },
+            }, body, cue);
+            contentSlot.replaceChildren(
+                toggleWrap,
+                n.reason && el('span', { class: 'muted note-reason', text: ` · ${n.reason}` }),
+            );
+        } else {
+            contentSlot.replaceChildren(
+                el('span', { text }),
+                n.reason && el('span', { class: 'muted note-reason', text: ` · ${n.reason}` }),
+            );
+        }
         if (!editable) {
             actionsSlot.replaceChildren();
             return;

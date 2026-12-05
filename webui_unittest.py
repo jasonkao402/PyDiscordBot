@@ -500,6 +500,57 @@ class TestMemoryApi(unittest.IsolatedAsyncioTestCase):
         after_del = await self._get(f"/api/memory/personas/{self.pid}/search", q="清洗後的正常回覆", k=5)
         self.assertFalse(any(h.get("msg_uid") == msg_uid for h in after_del["hits"]))
 
+    async def test_persona_edit_and_prompt_preview(self):
+        saved_preset = copy.deepcopy(config_loader.config_toml.get("prompt_preset"))
+        config_loader.config_toml["prompt_preset"] = {
+            "main": "【主系統提示】",
+            "before_char": "【角色前綴】",
+            "after_char": "【角色後綴】",
+            "depth0": "現在是 {{date}}，對象是 {{user}}",
+        }
+        try:
+            url = f"/api/memory/personas/{self.pid}"
+            # cross-origin edit refused; blank content rejected
+            self.assertEqual((await self.client.patch(url, json={"content": "x"}, headers=EVIL)).status_code, 403)
+            self.assertEqual((await self.client.patch(url, json={"content": "   "})).status_code, 422)
+
+            # preview_prompt is strictly read-only and labels sys / user / bot + prompt_preset segments
+            before_changes = self.state.db._conn.total_changes
+            r_prev = await self.client.post(f"{url}/preview_prompt", json={
+                "persona_name": "小橘草稿",
+                "content": "你是{{char}}，現在{{time}}測試。",
+                "speaker_uid": "1001",
+                "sample_message": "你好喵",
+            })
+            self.assertEqual(r_prev.status_code, 200, r_prev.text)
+            self.assertEqual(self.state.db._conn.total_changes, before_changes)  # preview never writes
+            data = r_prev.json()
+            self.assertEqual(data["volatile_placeholders"], ["time"])
+            self.assertEqual(data["messages"][0]["role"], "sys")
+            sys_tags = [s["tag"] for s in data["messages"][0]["segments"]]
+            self.assertEqual(sys_tags, ["prompt_preset.main", "prompt_preset.before_char", "persona",
+                                        "prompt_preset.after_char", "memory_index"])
+            roles = {m["role"] for m in data["messages"]}
+            self.assertEqual(roles, {"sys", "user", "bot"})
+            latest = data["messages"][-1]
+            self.assertEqual(latest["role"], "user")
+            latest_tags = [s["tag"] for s in latest["segments"]]
+            self.assertIn("prompt_preset.depth0", latest_tags)
+            self.assertIn("speaker_memory", latest_tags)
+            self.assertEqual(latest_tags[-1], "user_message")
+
+            # edit persona name and content
+            r_edit = await self.client.patch(url, json={"persona_name": "小橘改版", "content": "你是{{char}}，橘貓店長。"})
+            self.assertEqual(r_edit.status_code, 200, r_edit.text)
+            self.assertEqual(r_edit.json()["persona"]["name"], "小橘改版")
+            self.assertEqual(r_edit.json()["persona"]["content"], "你是{{char}}，橘貓店長。")
+            self.assertEqual(self.state.db.get_persona_no_check(self.pid).persona_name, "小橘改版")
+        finally:
+            if saved_preset is None:
+                config_loader.config_toml.pop("prompt_preset", None)
+            else:
+                config_loader.config_toml["prompt_preset"] = saved_preset
+
 
 class TestStandaloneStoreAndBridge(unittest.IsolatedAsyncioTestCase):
     """Decoupled architecture: standalone MemoryStore (no bot) + Bot <-> WebUI HTTP bridge."""

@@ -11,12 +11,13 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from config_loader import cfg, config_toml
 from helper_func.long_term_memory import DEFAULT_MEMORY_RULES, MemoryRetriever, SearchHit
-from persona_db.DatabaseModels import SHARED_SUBJECT
+from persona_db.DatabaseModels import SHARED_SUBJECT, user_subject
 from persona_db.PersonaDatabase import DB_DEFAULT_PATH, PersonaDatabase
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from helper_func.utilFunc import UserDict
     from persona_db.DatabaseModels import MemoryPage, Persona
 
 BILLING_MODES = ("token", "request")
@@ -30,6 +31,7 @@ class MemoryBackend(Protocol):
     def user_name(self, user_uid: int, hint: str | None = None) -> str: ...
     def ensure_session(self, persona_uid: int) -> int: ...
     def memory_index(self, persona: Persona) -> str: ...
+    def speaker_memory(self, persona: Persona, user_dict: UserDict) -> str: ...
     def search_memory(
         self, persona: Persona, query: str, speaker_name: str | None = None, top_k: int | None = None
     ) -> list[SearchHit]: ...
@@ -55,7 +57,11 @@ def billing_by_model() -> dict[str, str]:
 
 def _truncate(text: str, budget: int, suffix: str = "…") -> str:
     text = (text or "").strip()
-    return text if len(text) <= budget else text[:budget].rstrip() + suffix
+    if len(text) <= budget:
+        return text
+    cut = text.rfind("\n", budget // 2, budget)
+    head = text[:cut] if cut > 0 else text[:budget]
+    return head.rstrip() + ("\n" + suffix if cut > 0 else suffix)
 
 
 def _first_line(text: str) -> str:
@@ -146,6 +152,13 @@ class MemoryStore:
             rules = cfg("prompt_template", "memory_rules", "") or DEFAULT_MEMORY_RULES
             out = f"{out}\n{rules}" if out else rules
         return out
+
+    def speaker_memory(self, persona: Persona, user_dict: UserDict) -> str:
+        page = self.db.get_memory_page(persona.uid, user_subject(user_dict.uid))
+        if not page:
+            return ""
+        budget = int(cfg("memory", "inject_user_chars", 1500))
+        return f"<關於{user_dict.effective_name}的記憶>\n{_truncate(page.content, budget, self._search_hint())}\n</關於{user_dict.effective_name}的記憶>"
 
     def dream_status(self, persona_uid: int) -> dict[str, Any]:
         unconsolidated = self.db.count_unconsolidated_interactions(persona_uid)

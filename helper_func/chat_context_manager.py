@@ -17,14 +17,18 @@ from config_loader import cfg
 from helper_func.jev_API import JevAPI
 from helper_func.llm_agent_API import LLMAPI, provider_model
 from helper_func.long_term_memory import (
+    DEFAULT_DREAM_OPS_SYSTEM,
     DEFAULT_DREAM_SYSTEM,
     DEFAULT_MEMORY_RULES,
+    FIXED_DREAM_SECTIONS,
     MemoryRetriever,
     SearchHit,
+    build_dream_ops_prompt,
     build_dream_prompt,
     format_hits,
     normalize,
     note_coverage,
+    parse_dream_ops_output,
     parse_dream_output,
     render_template,
     split_page_entries,
@@ -88,7 +92,12 @@ def mem_cfg(key: str, default: Any) -> Any:
 
 def _truncate(text: str, budget: int, suffix: str = "…") -> str:
     text = (text or "").strip()
-    return text if len(text) <= budget else text[:budget].rstrip() + suffix
+    if len(text) <= budget:
+        return text
+    # Prefer cutting at a newline boundary so markdown bullets/tags aren't chopped mid-line.
+    cut = text.rfind("\n", budget // 2, budget)
+    head = text[:cut] if cut > 0 else text[:budget]
+    return head.rstrip() + ("\n" + suffix if cut > 0 else suffix)
 
 
 def _first_line(text: str) -> str:
@@ -96,6 +105,12 @@ def _first_line(text: str) -> str:
         if line.strip():
             return line.strip().lstrip("#").strip()
     return ""
+
+
+@dataclass
+class BonkResult:
+    turns_deleted: int = 0
+    notes_deleted: int = 0
 
 
 @dataclass
@@ -312,11 +327,12 @@ class ChatContextManager:
             print(f"Rehydrated {loaded} turns of session memory for persona #{persona_uid}")
         return loaded
 
-    def bonk(self, persona_uid: int) -> None:
-        """Erase session memory; the DB watermark keeps it erased across restarts."""
+    def bonk(self, persona_uid: int) -> BonkResult:
+        """Erase session memory, pending notes, and unconsolidated turns; watermark survives restarts."""
         self.llm_api.reset_memory(persona_uid)
-        self.db.set_session_reset(persona_uid, time_ns())
+        turns_deleted, notes_deleted = self.db.bonk_persona(persona_uid, time_ns())
         self._hydrated.add(persona_uid)
+        return BonkResult(turns_deleted=turns_deleted, notes_deleted=notes_deleted)
 
     def goback(self, persona_uid: int) -> GobackResult | None:
         """Revert the last turn in memory and atomically delete its transcript row and pending notes."""
@@ -614,26 +630,26 @@ class ChatContextManager:
                 candidates.append(persona_uid)
         return [uid for uid in candidates if not self.is_dreaming(uid) and not self._in_backoff(uid)]
 
-    async def dream(self, persona: Persona) -> DreamResult:
+    async def dream(self, persona: Persona, *, mode: str | None = None) -> DreamResult:
         """One consolidation pass for a persona. Single writer per persona; writes nothing on failure."""
         lock = self._dream_locks.setdefault(persona.uid, asyncio.Lock())
         if lock.locked():
             return DreamResult(ok=False, message="這個角色正在整理記憶中，請稍後再試。")
         async with lock:
-            result = await self._dream_locked(persona)
+            result = await self._dream_locked(persona, mode=mode)
         if result.ok:
             self._dream_failed_at.pop(persona.uid, None)
         else:
             self._dream_failed_at[persona.uid] = time_ns()
         return result
 
-    async def _dream_locked(self, persona: Persona) -> DreamResult:
+    async def _dream_locked(self, persona: Persona, *, mode: str | None = None) -> DreamResult:
         pid = persona.uid
         turns = self.db.list_unconsolidated_interactions(pid, limit=int(mem_cfg("dream_batch_turns", 40)))
         notes = self.db.list_memory_notes(pid, status=NOTE_PENDING, limit=int(mem_cfg("dream_batch_notes", 10)))
         if not turns and not notes:
             return DreamResult(ok=True, message="沒有需要整理的內容。")
-        return await self._consolidate(persona, turns, notes, kind="dream")
+        return await self._consolidate(persona, turns, notes, kind="dream", mode=mode)
 
     def dream_route(self, provider: str | None = None, model: str | None = None) -> tuple[str, str]:
         """(provider, model) for dreaming. The arguments override the config (backfill's --provider / --model).
@@ -660,14 +676,16 @@ class ChatContextManager:
     async def _consolidate(
         self, persona: Persona, turns: list[ChatInteraction], notes: list, *, kind: str,
         route: tuple[str, str] | None = None,
+        mode: str | None = None,
     ) -> DreamResult:
-        """One dreaming pass over `turns` + `notes`: rewrite pages, rule on notes, mark turns consolidated."""
+        """One dreaming pass over `turns` + `notes`: update pages (incremental ops or full rewrite), rule on notes,
+        mark turns consolidated."""
         pid = persona.uid
         provider, model = route or self.dream_route()
         if not model:
             return DreamResult(ok=False, message=f"整理失敗（未寫入任何資料）：[api_token.{provider}] is missing or has no model")
 
-        # Which pages may be rewritten: every page we show the model in full, so it never overwrites unseen text.
+        # Which pages may be updated: every page we show the model in full, so it never overwrites unseen text.
         user_uids = list(dict.fromkeys([*(t.user_uid for t in turns), *(n.user_uid for n in notes if n.user_uid)]))
         if any(n.user_uid is None for n in notes):
             # notes without an owner (legacy /memo summaries) may concern anyone this persona knows
@@ -683,40 +701,71 @@ class ChatContextManager:
             pages[subject] = (label, page.content if page else None)
             versions[subject] = page.version if page else 0
 
+        dream_mode = (mode or str(mem_cfg("dream_mode", "ops") or "ops")).strip().lower()
+        today = datetime.now(TWTZ).strftime("%Y-%m-%d (%a)")
         page_chars = int(mem_cfg("page_chars", 1500))
-        system = render_template(
-            cfg("prompt_template", "dream", "") or DEFAULT_DREAM_SYSTEM,
-            persona=persona.persona_name,
-            today=datetime.now(TWTZ).strftime("%Y-%m-%d (%a)"),
-            page_chars=page_chars,
-        )
         use_hints = bool(mem_cfg("use_jev_hints", True))
-        prompt = build_dream_prompt(
-            persona_name=persona.persona_name,
-            pages=pages,
-            notes=notes,
-            turns=turns,
-            user_names=names,
-            jev_hint_memorable=float(mem_cfg("jev_hint_memorable", 0.55)) if use_hints else None,
-            jev_hint_impact=float(mem_cfg("jev_hint_impact", 1.70)) if use_hints else None,
-        )
+        jev_mem = float(mem_cfg("jev_hint_memorable", 0.55)) if use_hints else None
+        jev_imp = float(mem_cfg("jev_hint_impact", 1.70)) if use_hints else None
+
+        if dream_mode == "ops":
+            system = render_template(
+                cfg("prompt_template", "dream_ops", "") or DEFAULT_DREAM_OPS_SYSTEM,
+                persona=persona.persona_name,
+                today=today,
+                sections="、".join(FIXED_DREAM_SECTIONS),
+            )
+            prompt = build_dream_ops_prompt(
+                persona_name=persona.persona_name,
+                pages=pages,
+                notes=notes,
+                turns=turns,
+                user_names=names,
+                jev_hint_memorable=jev_mem,
+                jev_hint_impact=jev_imp,
+            )
+        else:
+            system = render_template(
+                cfg("prompt_template", "dream", "") or DEFAULT_DREAM_SYSTEM,
+                persona=persona.persona_name,
+                today=today,
+                page_chars=page_chars,
+            )
+            prompt = build_dream_prompt(
+                persona_name=persona.persona_name,
+                pages=pages,
+                notes=notes,
+                turns=turns,
+                user_names=names,
+                jev_hint_memorable=jev_mem,
+                jev_hint_impact=jev_imp,
+            )
+
         response = await self.llm_api.complete(
             system, prompt,
             model=model,
             provider=provider,
-            max_tokens=int(mem_cfg("dream_max_tokens", 16000)),  # page rewrites + reasoning need headroom
+            max_tokens=int(mem_cfg("dream_max_tokens", 16000)),  # page updates + reasoning need headroom
             kind=kind,
         )
         if response._code != 200:
             return DreamResult(ok=False, message=f"整理失敗（未寫入任何資料）：{response.response_text[:300]}",
                                token_usage=response.token_usage)
 
-        plan = parse_dream_output(
-            response.response_text,
-            allowed_subjects=set(subjects),
-            note_uids={n.note_uid for n in notes},
-            max_page_chars=page_chars * 2,
-        )
+        if dream_mode == "ops":
+            plan = parse_dream_ops_output(
+                response.response_text,
+                pages={s: c for s, (_, c) in pages.items()},
+                allowed_subjects=set(subjects),
+                note_uids={n.note_uid for n in notes},
+            )
+        else:
+            plan = parse_dream_output(
+                response.response_text,
+                allowed_subjects=set(subjects),
+                note_uids={n.note_uid for n in notes},
+                max_page_chars=page_chars * 2,
+            )
         if plan is None:
             logger.warning("Unparseable dream output for persona %s:\n%s", pid, response.response_text[:2000])
             return DreamResult(ok=False, message="整理結果無法解析（未寫入任何資料）。", token_usage=response.token_usage)

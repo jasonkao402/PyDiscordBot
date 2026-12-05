@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import itertools
+from dataclasses import replace as dc_replace
 from typing import TYPE_CHECKING, Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -11,6 +12,8 @@ from pydantic import BaseModel, Field
 
 from config_loader import cfg
 from helper_func.long_term_memory import format_hits
+from helper_func.prompt_preset import build_layout_segments, volatile_placeholders
+from helper_func.utilFunc import UserDict
 from persona_db.DatabaseModels import NOTE_INTEGRATED, NOTE_PENDING, NOTE_REJECTED, SHARED_SUBJECT
 from persona_db.PersonaDatabase import PageConflictError
 from webui.deps import StateDep, require_same_origin
@@ -43,6 +46,18 @@ class NoteEdit(BaseModel):
 class InteractionEdit(BaseModel):
     user_prompt: str | None = Field(default=None, max_length=MAX_PAGE_EDIT_CHARS)
     main_content: str | None = Field(default=None, max_length=MAX_PAGE_EDIT_CHARS)
+
+
+class PersonaEdit(BaseModel):
+    persona_name: str | None = Field(default=None, min_length=1, max_length=120)
+    content: str | None = Field(default=None, min_length=1, max_length=40000)
+
+
+class PromptPreviewRequest(BaseModel):
+    persona_name: str | None = Field(default=None, max_length=120)
+    content: str | None = Field(default=None, max_length=40000)
+    speaker_uid: str | None = Field(default=None, pattern=r"^\d{1,20}$")
+    sample_message: str = Field(default="你好呀，最近過得怎麼樣？", max_length=2000)
 
 
 def _persona_or_404(state: ChatContextManager, pid: int) -> Persona:
@@ -92,6 +107,18 @@ def _serialize_note(state: ChatContextManager, note: MemoryNote) -> dict:
     }
 
 
+def _serialize_persona(persona: Persona) -> dict:
+    return {
+        "uid": persona.uid,
+        "name": persona.persona_name,
+        "content": persona.content,
+        "owner_uid": _uid(persona.owner_uid),
+        "is_public": bool(persona.is_public),
+        "updated_at": persona.updated_at,
+        "volatile_placeholders": volatile_placeholders(persona.content),
+    }
+
+
 @router.get("/personas")
 async def list_personas(state: StateDep) -> list[dict]:
     return [{
@@ -114,7 +141,7 @@ async def persona_memory(pid: int, state: StateDep) -> dict:
     notes = state.db.list_memory_notes(pid, limit=NOTE_LIMIT, newest_first=True)
     speakers = state.db.list_users_for_persona(pid, limit=30)
     return {
-        "persona": {"uid": persona.uid, "name": persona.persona_name, "owner_uid": _uid(persona.owner_uid)},
+        "persona": _serialize_persona(persona),
         "memory_index": state.memory_index(persona),  # the memory part of every request's system prompt
         "page_chars": int(cfg("memory", "page_chars", 1500)),
         "dream": state.dream_status(pid),
@@ -294,6 +321,107 @@ async def delete_interaction(pid: int, msg_uid: int, state: StateDep) -> dict:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail=f"persona #{pid} has no interaction {msg_uid}")
     _deleted, notes_deleted, _was_consolidated = state.db.revert_chat_interaction(msg_uid)
     return {"deleted": True, "msg_uid": str(msg_uid), "notes_deleted": notes_deleted}
+
+
+@write_router.patch("/personas/{pid}")
+async def update_persona(pid: int, body: PersonaEdit, state: StateDep) -> dict:
+    """Update a persona's name and/or system card content from the admin dashboard."""
+    _persona_or_404(state, pid)
+    if body.persona_name is None and body.content is None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail="provide persona_name or content")
+    updates: dict[str, str] = {}
+    if body.persona_name is not None:
+        name = body.persona_name.strip()
+        if not name:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail="persona_name cannot be blank")
+        updates["persona_name"] = name
+    if body.content is not None:
+        content = body.content.strip()
+        if not content:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail="content cannot be blank")
+        updates["content"] = content
+    updated = state.db.admin_update_persona(pid, **updates)
+    if updated is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail=f"no persona #{pid}")
+    if hasattr(state, "persona_cache") and pid in state.persona_cache:
+        state.persona_cache[pid] = updated
+    return {"persona": _serialize_persona(updated), "memory_index": state.memory_index(updated)}
+
+
+@router.post("/personas/{pid}/preview_prompt")
+async def preview_prompt(pid: int, body: PromptPreviewRequest, state: StateDep) -> dict:
+    """Read-only preview of the exact message structure (sys / history / user + prompt_preset segments)."""
+    saved = _persona_or_404(state, pid)
+    draft = dc_replace(
+        saved,
+        persona_name=(body.persona_name.strip() if body.persona_name and body.persona_name.strip() else saved.persona_name),
+        content=(body.content if body.content is not None else saved.content),
+    )
+    if body.speaker_uid:
+        uid = int(body.speaker_uid)
+        db_user = state.db.get_discord_user(uid)
+        name = state.user_name(uid)
+        descr = db_user.descr if (db_user and db_user.descr and db_user.descr != "None") else None
+        user_dict = UserDict(uid=uid, name=name, preferred_name=name, descr=descr)
+    else:
+        user_dict = UserDict(uid=0, name="preview_user", preferred_name="預覽使用者")
+
+    memory_index = state.memory_index(draft)
+    speaker_memory = state.speaker_memory(draft, user_dict) if user_dict.uid else ""
+    sys_segments, depth0_segments = build_layout_segments(
+        draft, user_dict, memory_index=memory_index, speaker_memory=speaker_memory,
+    )
+    sys_chars = sum(len(s["content"]) for s in sys_segments)
+    messages: list[dict] = [{
+        "role": "sys",
+        "label": "System Prompt（可快取前綴）",
+        "chars": sys_chars,
+        "segments": sys_segments,
+    }]
+
+    limit = int(cfg("llm_model", "detail_memory_range", 14))
+    history_rows = state.db.list_recent_chat_interactions(pid, limit, state.db.get_session_reset(pid))
+    for ci in history_rows:
+        if not (ci.user_prompt and ci.main_content):
+            continue
+        who = ci.user_display_name or state.user_name(ci.user_uid)
+        stamp = (ci.created_at or "")[:16].replace("T", " ")
+        user_text = f"{ci.user_display_name} said {ci.user_prompt}" if ci.user_display_name else ci.user_prompt
+        messages.extend((
+            {
+                "role": "user",
+                "label": f"歷史對話 · {who}",
+                "chars": len(user_text),
+                "segments": [{"tag": "history", "label": f"{who} · {stamp}", "content": user_text}],
+            },
+            {
+                "role": "bot",
+                "label": f"歷史回覆 · {draft.persona_name}",
+                "chars": len(ci.main_content),
+                "segments": [{"tag": "history", "label": f"{draft.persona_name} · {stamp}", "content": ci.main_content}],
+            },
+        ))
+
+    sample_text = f"{user_dict.effective_name} said {body.sample_message}"
+    latest_segments = [
+        *depth0_segments,
+        {"tag": "user_message", "label": "使用者最新訊息", "content": sample_text},
+    ]
+    messages.append({
+        "role": "user",
+        "label": f"最新訊息（{user_dict.effective_name}，含 depth0）",
+        "chars": sum(len(s["content"]) for s in latest_segments),
+        "segments": latest_segments,
+    })
+
+    return {
+        "persona_name": draft.persona_name,
+        "speaker_name": user_dict.effective_name,
+        "volatile_placeholders": volatile_placeholders(draft.content),
+        "history_turns": len(history_rows),
+        "total_chars": sum(m["chars"] for m in messages),
+        "messages": messages,
+    }
 
 
 router.include_router(write_router)

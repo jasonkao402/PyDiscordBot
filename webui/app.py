@@ -18,6 +18,9 @@ from webui.runtime import LOCAL_HOSTS, WebRuntime, allowed_hosts_for
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from starlette.responses import Response
+    from starlette.types import Scope
+
     from cog_dev.moderation import PendingMessageManager
     from helper_func.turn_trace import TraceRecorder
     from webui.store import MemoryBackend
@@ -55,6 +58,15 @@ async def api_status(runtime: RuntimeDep) -> dict:
     }
 
 
+class _NoCacheStaticFiles(StaticFiles):
+    """Force browsers to revalidate ETag on every reload so edited JS/CSS never gets stuck in heuristic cache."""
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        response = await super().get_response(path, scope)
+        response.headers.setdefault("Cache-Control", "no-cache")
+        return response
+
+
 def create_app(runtime: WebRuntime) -> FastAPI:
     app = FastAPI(title="Hachia dashboard", redoc_url=None)
     app.state.runtime = runtime
@@ -67,7 +79,7 @@ def create_app(runtime: WebRuntime) -> FastAPI:
     app.include_router(health.router)
     app.include_router(memory.router)
     app.include_router(internal.router)
-    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+    app.mount("/static", _NoCacheStaticFiles(directory=STATIC_DIR), name="static")
 
     @app.get("/", include_in_schema=False)
     async def index() -> FileResponse:

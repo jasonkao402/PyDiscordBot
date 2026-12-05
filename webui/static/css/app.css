@@ -154,6 +154,40 @@ table.requests tr.failed td { color: var(--red); }
 }
 .note-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .note-content { word-break: break-word; }
+.note-collapsible { cursor: pointer; white-space: pre-wrap; }
+.note-collapsible:hover { opacity: 0.92; }
+.persona-edit-name { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.persona-name-input { flex: 1; max-width: 360px; }
+
+/* ---- prompt preview dialog */
+dialog.preview-dialog {
+    width: min(920px, 92vw); max-height: 86vh; padding: 16px;
+    background: var(--bg); color: var(--text);
+    border: 1px solid var(--line); border-radius: 10px;
+    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.5);
+}
+dialog.preview-dialog::backdrop { background: rgba(17, 17, 27, 0.72); }
+dialog.preview-dialog[open] { display: flex; flex-direction: column; gap: 10px; }
+.preview-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+.preview-head .spacer { flex: 1; }
+.preview-body { overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding-right: 4px; }
+.preview-msg { background: var(--surface); border-radius: 6px; padding: 8px 10px; margin-top: 0; }
+.preview-msg-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; color: var(--text); }
+.preview-msg-body { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; padding-left: 8px; border-left: 2px solid var(--line); }
+.preview-seg { background: var(--bg); border-radius: 6px; padding: 6px 8px; margin-top: 0; }
+.preview-seg-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 0.88em; color: var(--text); }
+.preview-seg pre { margin-top: 6px; font-size: 0.9rem; max-height: 300px; }
+.chip.role-sys { background: var(--accent); }
+.chip.role-user { background: var(--green); }
+.chip.role-bot { background: var(--yellow); }
+.tag-chip {
+    display: inline-block; padding: 1px 6px; border-radius: 4px;
+    font-family: ui-monospace, monospace; font-size: 0.8em;
+    background: var(--surface); color: var(--accent); border: 1px solid var(--line);
+}
+.tag-chip.tag-prompt_preset-depth0, .tag-chip.tag-speaker_memory { color: var(--yellow); }
+.tag-chip.tag-persona { color: var(--green); }
+.tag-chip.tag-history { color: var(--muted); }
 .chip.note-pending { background: var(--yellow); }
 .chip.note-integrated { background: var(--green); }
 .chip.note-rejected { background: var(--red); }
