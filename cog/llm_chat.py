@@ -264,8 +264,11 @@ class LLMChatCog(commands.Cog):
         if not self._can_manage(_persona, interaction.user.id):
             await interaction.response.send_message("只有角色擁有者或管理員可以清除共用的對話記憶。", ephemeral=True)
             return
-        self.state.bonk(_persona.uid)
-        await interaction.response.send_message(f"Session memory for {_persona.persona_name} has been erased.")
+        result = self.state.bonk(_persona.uid)
+        msg = f"Session memory for {_persona.persona_name} has been erased."
+        if result.turns_deleted or result.notes_deleted:
+            msg += f"（同時清除了 {result.turns_deleted} 輪未整理對話、{result.notes_deleted} 則待整理筆記）"
+        await interaction.response.send_message(msg)
 
     @app_commands.command(name="goback", description="Revert the last interaction for the selected persona")
     async def goback(self, interaction: Interaction):

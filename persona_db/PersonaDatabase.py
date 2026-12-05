@@ -217,6 +217,15 @@ class PersonaDatabase:
         with self.transaction():
             return self.personas.update(persona_uid, **updates)
 
+    def admin_update_persona(self, persona_uid: int, **updates) -> Persona | None:
+        """Local admin dashboard update without Discord role checks."""
+        if not updates:
+            return self.personas.fetch_by_uid(persona_uid)
+        with self.transaction():
+            if not self.personas.update(persona_uid, **updates):
+                return None
+            return self.personas.fetch_by_uid(persona_uid)
+
     def delete_persona(self, persona_uid: int, user_uid: int) -> bool:
         """Delete a persona - only owner can delete"""
         with self.transaction():
@@ -259,6 +268,18 @@ class PersonaDatabase:
     def set_session_reset(self, persona_uid: int, msg_uid: int) -> None:
         with self.transaction():
             self.personas.set_session_reset(persona_uid, msg_uid)
+
+    def bonk_persona(self, persona_uid: int, reset_msg_uid: int) -> tuple[int, int]:
+        """Atomically advance the session watermark and delete unconsolidated turns + pending notes.
+
+        Already-consolidated history (is_memorized=1) and memory pages are preserved.
+        Returns (turns_deleted, pending_notes_deleted).
+        """
+        with self.transaction():
+            notes_deleted = self.memory_notes.delete_pending_for_persona(persona_uid)
+            turns_deleted = self.chat_interactions.delete_unconsolidated_for_persona(persona_uid)
+            self.personas.set_session_reset(persona_uid, reset_msg_uid)
+            return turns_deleted, notes_deleted
 
     # ------------------------------------------------------------------ interaction stats
 
