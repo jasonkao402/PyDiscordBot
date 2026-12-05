@@ -1,62 +1,203 @@
 # Knowledge Transfer: PyDiscordBot
 
-_Last updated 2026-12-05 · see `GEMINI.md` for collaboration habits, safety rules, and dev container conventions._
+_Last updated 2026-12-05 · verified against the codebase. Collaboration habits, safety rules, and dev-container conventions live in `GEMINI.md`._
 
-## 1. Project Snapshot
-- **Goal:** A Discord persona chatbot whose personas remember people across days/months without unbounded prompt growth.
-- **Rollout status:** Real `config.toml` migrated, real DB backed up and backfilled via `backfill_memory_pages.py`, running live.
-- **Completed milestones:**
-  - **Memory hierarchy & cost routing:** `chat_interactions` → `memory_notes` → `memory_pages` (+ `memory_page_history` archive) → cacheable `<記憶索引>` + depth-0 speaker page. Provider-scoped `[api_token.<name>] model`, parallel tool calls, `remember_inline` (1 request/turn), OBS `/peek`, `/usage`.
-  - **Atomic undo/wipe (2026-12-03–05):** `/goback` atomically deletes the reverted turn's `pending` notes (`revert_chat_interaction()`); `/bonk` atomically deletes all `pending` notes and unconsolidated (`is_memorized=0`) turns (`bonk_persona()`) while preserving consolidated history and pages.
-  - **Two-stage Jev semantic dedupe (2026-12-03):** Replaces growing `CHANGE_MARKERS` keyword lists for `remember` deduplication when local Jev is enabled.
-  - **Decoupled Bot & WebUI (2026-12-04):** Split into pure Discord bot (`setup_bot.py`) + standalone WebUI (`run_webui.py`) over SQLite WAL and one-way localhost HTTP.
-  - **WebUI Developer & Memory Tools (2026-12-04–05):** Memory page editor (optimistic lock + version history + one-click restore + oversize badge), pending/rejected note manager (collapsible), search probe transcript cleaner (edit/delete `chat_interactions` + collapsible hits), Persona card editor + Prompt Structure Preview popup (`sys`/`user`/`bot` + `prompt_preset.*` segments), `Cache-Control: no-cache` on `/static`, `jieba` Python 3.12 `SyntaxWarning` silenced cleanly.
-  - **Incremental `ops` dreaming (2026-12-05):** Numbered-entry CRUD ops (`[memory] dream_mode = "ops"`, default) with 5 fixed Jev-aligned sections, byte-for-byte line-span patching, fail-closed validation, and newline-safe truncation.
-  - **Tests:** 177 offline unit tests (`db_unittest`, `memory_unittest`, `webui_unittest`) passing.
+> **Maintenance rule:** When updating this file, edit sections in place rather than regenerating it from scratch, so historical design decisions and benchmarks are never lost.
 
-## 2. Owner's Thought Process & Design Philosophy
-- **Empirical & iterative (game-dev / systems mindset):** Prefers verifying hypotheses on small synthetic benchmarks before hardcoding rules or committing to heavier infrastructure. Always explain the *why* and trade-offs (prompt engineering, NLP, systems mechanics), not just patches.
-- **Anti-bloat / anti-whack-a-mole:** Explicitly pushed back on growing hardcoded keyword lists (`CHANGE_MARKERS`) and unbounded section names → led to reusing local Jev for semantic dedupe and locking dream sections to Jev's 5 coarse topics.
-- **LSM-tree / SillyTavern MVU intuition for memory:** Runs daily dreaming on a free request-billed model via cheap incremental `ops` (zero semantic drift on untouched jargon, 2× faster); reserves full-page `rewrite` compaction on a stronger paid model only when a page genuinely grows past `page_chars`.
-- **Moderation = active-inspection tool:** Realized moderation only matters when sitting at the monitor → drove the clean one-way Bot→WebUI split with 0 s bypass whenever WebUI is off or 0 browser tabs are open.
-- **UX over automation:** Rejected automatic session TTL ("forgetting" after idle) because users would feel the persona suddenly forgot them; manual `/bonk` is preferred for clearing weird topics. Per-persona rehydrate toggle deferred until tool-style personas become common.
+## 1. Project snapshot
+- **Goal:** a Discord persona chat bot whose personas remember people across days and months without the prompt growing without bound.
+- **Phase:** the overhaul is rolled out. The real `config.toml` is migrated, the real DB was backed up, migrated, and backfilled with `backfill_memory_pages.py`, and the bot is running live.
+- **Milestones (oldest first):**
+  - Phase 0, code-review bug fixes: Linux startup, DB migrations, image leak into memory, failed replies being stored, moderation reject, and others.
+  - Phase 1, long-term memory hierarchy: tools, dreaming, Jev hints, usage counters, cache-friendly prompt layout, multi-provider routing.
+  - Phase 2, OBS `/peek`.
+  - `backfill_memory_pages.py`, README rewrite, cost experiments on OpenRouter.
+  - **2026-11-30 config format:** model ids moved into `[api_token.<name>] model`; `[discord_bot].token` fixed in `bf3c7d9`.
+  - **2026-12-01 dashboard as a developer monitor:** turn debugger, billing-aware health strip, docked moderation rail, `webui_dev.py`.
+  - **2026-12-02 fewer requests per tool turn:** `[api_token.<name>] parallel_tool_calls` (sent only next to `tools`) and `[memory] remember_inline` (reply text + only `remember` = 1 request).
+  - **2026-12-02 duplicate notes + search crowding** (found by the owner with the Memory page's search probe): the `/setname` self-introduction sits in every depth 0 and the model noted it again each turn; duplicate pending notes then filled the search top-k. Fixed with a labelled self-intro + a rule line, write-time dedupe `ChatContextManager.already_known()` (upgraded on 12-03), and a content-only BM25 list so a page heading word no longer matches every entry. Decided: the self-intro stays a per-turn profile, not memory (it is user-editable; a copy in pages would go stale).
+  - **2026-12-03 two-stage Jev semantic dedupe:** replaces the growing `CHANGE_MARKERS` keyword list for `remember` dedupe when local Jev is enabled.
+  - **2026-12-03–05 atomic undo/wipe:** `/goback` atomically deletes the reverted turn's `pending` notes (`revert_chat_interaction()`); `/bonk` atomically deletes all `pending` notes and all unconsolidated (`is_memorized=0`) turns (`bonk_persona()`), keeping consolidated history and pages.
+  - **2026-12-04 bot / WebUI split:** pure Discord bot (`setup_bot.py`) + standalone WebUI (`run_webui.py`), sharing SQLite (WAL) and talking over one-way localhost HTTP.
+  - **2026-12-04–05 WebUI developer & memory tools:** Memory page upgraded from read-only to full editor (pages, version restore, pending/rejected notes, search transcript cleaner, persona card editor + prompt structure preview popup, `Cache-Control: no-cache` on `/static`).
+  - **2026-12-05 incremental `ops` dreaming:** numbered-entry CRUD ops (`[memory] dream_mode = "ops"`, the default) over 5 fixed Jev-aligned sections, byte-for-byte line-span patching, fail-closed validation, newline-safe truncation.
+  - **Tests:** 177 offline unit tests (`db_unittest.py`, `memory_unittest.py`, `webui_unittest.py`) pass, apart from one timing flake (section 5).
 
-## 3. Core Architecture & Key Experiments
+## 2. Team and roles
+| Who | Role | Strengths / boundaries |
+|---|---|---|
+| Owner (human, repo author) | Designer and decision maker. Picks models and providers, sets budgets, approves plans, tests in Discord, runs anything touching real user data, merges and pushes. | Learns by doing. Wants the reasoning and trade-offs behind designs (prompt engineering, NLP, systems mechanics), not just patches. Decides cost/quality trade-offs. |
+| AI agent (Claude Code / Gemini) | Implementer, reviewer, tester. Plans, implements on a branch, tests on synthetic data, measures within an explicit budget, reports numbers. | Never reads real chat data. Asks before paid API calls beyond the granted budget. Commits only when asked, split by phase. |
 
-### Memory Hierarchy & Incremental `ops` Dreaming
-- **Layers:** `chat_interactions` (transcripts) → `memory_notes` → `memory_pages` (live) + `memory_page_history` (write-only archive of prior versions) → injected context.
-- **Prompt attribution & state-overwriting rules:** Real backfill revealed the dream model sometimes recorded persona roleplay banter as user facts. Dream prompts now enforce: (1) only user-stated/confirmed facts count, never persona banter/guesses; (2) newer states overwrite older ones (`住在台灣` → `現居美國（原住台灣）`); (3) domain-specific jargon must stay verbatim (crucial for BM25+grep recall).
-- **Numbered-entry `ops` mode (`helper_func/long_term_memory.py`):**
-  - Existing pages are rendered with `[title]` and `[1]..[N]` IDs; the LLM outputs only `set_title` / `replace` / `delete` / `add` across 5 fixed sections (`基本與近況`, `工作與技術`, `興趣與娛樂`, `情緒與關懷`, `互動與約定`).
-  - Applied via exact line-span patching (untouched lines preserved byte-for-byte). Fail-closed: any unknown/duplicate ID rejects the whole batch (prevents partial merges from dropping facts).
-  - **Stress test on free dream model (6 sequential passes, Kyoto/Osaka trip shifts + hallucinations + gear swap, RPM ≤ 4):** 6/6 valid (`errs=[]`), 3.3–4.3 s/pass, 141–398 output tokens, **15/15 untouched jargon anchors preserved verbatim**, 0 hallucinations.
-  - Full-page `rewrite` mode (`dream(persona, mode="rewrite")` or `dream_mode = "rewrite"`) remains available for periodic compaction; truncation now cuts at newline boundaries so bullets/tags are never chopped mid-line.
+**Find your role, stay in it, and flag cross-role issues to the human instead of silently fixing them.**
 
-### Local Jev Deduplication Experiments
-- **Problem:** Pure embedding cosine similarity conflates duplicates with negations/updates (`"準備搬去美國"` vs `"搬去美國了"` ≈ 0.90), and expanding `CHANGE_MARKERS` is unmaintainable.
-- **Empirical findings (5 synthetic benchmarks, 25 cases, `http://host.docker.internal:8017`, `jev-latest`):**
-  - `Choice` classification had strong prior bias toward `duplicate` (11–13/20).
-  - Two short orthogonal `Noul` questions in one `system_one` call (`has_new_info` + `status_change`, ~270 ms median) separated all 8 true duplicates (`has_new_info ≤ 0.29`, `status_change ≤ 0.08`) from negations and plan→completed updates (`status_change ≥ 0.12`).
-- **Live two-stage pipeline (`ChatContextManager.already_known`):**
-  1. Exact normalized match → block (0 ms); else raw lexical overlap (`check_change_markers=False`) filters unrelated news (0 ms, 0 Jev calls).
-  2. Top ≤ 2 high-overlap candidates → `JevAPI.check_note_duplicate()`. Blocked only if `has_new_info < 0.30` (`jev_dedupe_max_new`) AND `status_change < 0.11` (`jev_dedupe_max_change`). Fail-open on error/timeout.
-  3. Offline / `use_jev = false` falls back to frozen `CHANGE_MARKERS`. Verified 9/9 end-to-end against live local Jev.
+**Flow:**
+1. The agent proposes a plan or finding with evidence.
+2. The owner approves or redirects.
+3. The agent implements and tests on synthetic data, then reports results and anything uncertain.
+4. The owner tries it for real and asks for commits.
 
-### Decoupled Bot & WebUI Architecture
-- **`setup_bot.py` (pure Discord bot):** No Uvicorn. Installs `WebUIBridge` (`helper_func/webui_bridge.py`) which delegates moderation via `POST /internal/moderate` (250 ms connect timeout, `read=None` for holds) and pushes `TurnTrace` + bot status (`main_model`, `dreaming`/`backoff` personas) fire-and-forget to `/internal/trace` and `/internal/bot_status`.
-- **`run_webui.py` (standalone server):** Uses `webui/store.py::MemoryStore` directly over SQLite WAL (`busy_timeout=5000`, optimistic locking) with zero import-time dependency on `discord.py`, `openai`, `LLMAPI`, `JevAPI`, or `config.toml`. Owns `PendingMessageManager`, `TraceRecorder`, and `LiveHub`.
-- **Moderation semantics:** WebUI offline → 0 s bypass (`COMPLETED`); WebUI online with 0 `/ws` tabs → 0 s bypass; ≥ 1 `/ws` tab → 6 s queue (Send/Hold/Edit/Reject); WebUI drops mid-moderation → fail-closed (`REJECTED`).
-- **Routing & prompt invariants:** System prompt stays byte-identical across turns/speakers (`main → before_char → card → after_char → memory_index`); depth 0 is merged into latest user message and never stored. Chat runs on OpenRouter `deepseek/deepseek-v4.1-flash-1017` (`wafer/mxfp4`, reasoning off); dreaming on free per-request Gemini proxy.
+## 3. Design intent (why things are the way they are)
 
-## 4. Open Items & Future Directions
-1. **Compaction workflow:** When Dashboard flags a page as oversized (`> page_chars`), consider a CLI flag or one-click WebUI action to run a single `mode="rewrite"` compaction pass on a paid model.
-2. **Local embedding retrieval (deferred):** If lexical BM25+grep misses persist on real chats, add a fast local embedding ranker as a 3rd RRF list (plus optional page-over-old-transcript priority).
-3. **WebUI hardening (deferred):** HOLD timeout and login auth if ever exposed beyond `localhost`.
-4. **Housekeeping:** `db_unittest.py::test_list_visible_for_user` ms timestamp flake; unused `cog_dev/response_parsing.py`.
+### Owner's working style
+- **Empirical and iterative (game-dev / systems mindset):** verify a hypothesis on a small synthetic benchmark before hardcoding a rule or adding heavier infrastructure.
+- **Anti-bloat, anti-whack-a-mole:** pushed back on growing hardcoded keyword lists (`CHANGE_MARKERS`) and unbounded section names → led to reusing local Jev for semantic dedupe and locking dream sections to Jev's 5 coarse topics.
+- **UX over automation:** rejected automatic session TTL ("forgetting" after idle), because users would feel the persona suddenly forgot them; manual `/bonk` clears weird topics instead.
 
-## 5. Critical Gotchas
-- **`memory_pages` vs `memory_page_history`:** Only `memory_pages` is live; `memory_page_history` is a write-only archive for diffs/restore.
-- **Persona edits in standalone WebUI:** Updating `personas` in SQLite via `run_webui.py` requires `/clearcache` in Discord if `setup_bot.py` is running (since `persona_cache` lives in bot RAM).
-- **Real DB & paid APIs:** Never read/modify `llm_character_cards.db` or call paid APIs without explicit owner approval. Use `:memory:` or `seed_test_persona.py`.
-- **Config & dev container:** `model` must sit above `[api_token.<name>.extra_body]`. Local Jev needs `compression=False` and non-empty `api_key`. Call `fake_config.install()` before importing config-at-import modules when no `config/config.toml` is present. Never patch `.venv/lib/`.
-- **WebUI security & frontend:** Strict CSP, zero HTML parsing sinks (`el()` + `textContent` only), `require_same_origin` on all mutating routes, loopback/token guard on `/internal/*`, stringify Discord IDs & `msg_uid` (> `2^53`), use `rem` (not nested `em`) for table textareas.
+### Memory
+- **A memory hierarchy, not "summarize then top-k".** The owner rejected the naive first plan and pointed to Anthropic's "The components of agent memory". Layers: `chat_interactions` (transcripts) → `memory_notes` → `memory_pages` (live) + `memory_page_history` (archive) → a small injected context (cacheable `<記憶索引>` + the speaker's page at depth 0). An offline "dreaming" pass sits between them.
+- **Jev is a hint for salience, never a filter.** Measured: "下週三期中考" scored memorable 0.22 and "芒果過敏" 0.37; a fixed gate would have dropped both. (Jev's dedupe role since 12-03 is separate: it can only block a near-duplicate of something already known, and it fails open.)
+- **The model judges salience.** `remember` is described as "when the user asks or it's clearly worth remembering"; the dream prompt states a purpose, not a procedure.
+- **Mandatory page formats, each with a consumer:**
+  - The page title (first line `# 名字：摘要`; `set_title` in `ops` mode) feeds the memory index.
+  - The 5 fixed sections (12-05), ordered by depth-0 injection priority so agreements are never truncated first if a page temporarily exceeds `inject_user_chars`: `基本與近況`, `互動與約定`, `工作與技術`, `興趣與娛樂`, `情緒與關懷`. Replaced free-form section names to prevent fragmentation.
+  - The `（日期，來源，已確認/未確認）` tags (enforced in both `rewrite` and `ops` prompts) feed the "uncertain tone" rule.
+- **Dream content rules** (added after the real backfill showed the dream model recording persona roleplay banter as user facts):
+  1. Only facts the user stated or confirmed count — never persona banter, jokes, or guesses.
+  2. Newer states overwrite older ones (`住在台灣` → `現居美國（原住台灣）`).
+  3. Domain-specific jargon stays verbatim (BM25 + grep recall depends on exact terms).
+- **Dreaming is fail-closed and checked against evidence.**
+  - Transcripts beat notes; every note gets a verdict with a reason.
+  - `rewrite` mode may only rewrite pages it was shown in full; `ops` mode rejects the whole batch on any unknown or duplicate entry id, so a partial merge can never drop facts.
+  - Unusable output means nothing is written. Writes are version-checked, so the bot, the backfill tool, and WebUI edits can run at the same time.
+  - A neutral "organizer" role, without the persona card, keeps pages factual even when chats are roleplay.
+- **LSM-tree / SillyTavern MVU intuition:** daily dreaming runs cheap incremental `ops` on the free request-billed model (zero semantic drift on untouched lines, ~2× faster). A full-page `rewrite` compaction on a stronger paid model is reserved for when a page genuinely grows past `page_chars`.
+- **Dedupe is semantic, not keyword lists.** Embedding cosine alone conflates duplicates with negations and updates (`"準備搬去美國"` vs `"搬去美國了"` ≈ 0.90). Two orthogonal Jev `Noul` questions separate them (section 4).
+- **Lexical retrieval (owner's choice):**
+  - BM25 + grep fused with RRF; OpenCC t2s only for matching, so jieba segments Traditional Chinese correctly.
+  - Names (people, the persona) only boost a hit, they never qualify it.
+  - The tool description tells the model about vocabulary mismatch so it expands queries itself ("樂器" → "吉他").
+  - Embeddings are deferred, not rejected: they would be a third RRF list, with the model taken from a provider section like every other model.
+- **Session memory is shared per persona** (owner's choice: a persona is a channel member). So `/bonk` and `/goback` are limited to the persona owner and admins.
+
+### Prompt and routing
+- **Prompt layout is designed for prefix caching** (SillyTavern-style):
+  - The system prompt holds only stable text: `main → before_char → card → after_char → memory index`. It stays byte-identical across turns and speakers.
+  - Time, speaker, the speaker's page, and fallback search hits go into a depth-0 block merged into the latest user message. Not a trailing system message (some Gemini-compatible gateways move system messages to the front). Never stored in history.
+  - The session window is trimmed in chunks (`window_chunk`, 14→21→14) instead of sliding one turn at a time.
+- **The model follows the provider (owner, 2026-11-30):** a new provider almost always means a new model id, while picking another model never changes the provider. So no config key names a model apart from its provider.
+  - Chat: `provider_llm` + that section's `model`. `/selectmodel` picks another model on the same provider until restart.
+  - Dreaming: `provider_dream` + that section's `model`, unaffected by `/selectmodel`. Empty `provider_dream` means whatever chat uses, `/selectmodel` included.
+  - `model_dream` was removed on purpose. For another model on the same service, add a second provider section.
+  - No fallbacks: a chat provider without `model` stops startup; a dream provider without one fails the dream rather than billing the chat provider. Old keys and `[llm_model.extra_body]` are not read.
+  - Chat provider/model changes need a restart; `/toml` shows what is in use and what the file says.
+- **Routing (owner, 2026-11-29):**
+  - Chat: OpenRouter `deepseek/deepseek-v4.1-flash-1017`, pinned to `wafer/mxfp4`, reasoning off. Wafer was chosen for latency and throughput, not price.
+  - Dreaming and backfill: a per-request-billed Gemini proxy (200 free requests a day). Few large requests fit per-request billing; many small cacheable requests fit token billing.
+- **Reasoning is off for chat, so the memory rules are strict.** Measured: reasoning tokens were about half the output, and output about 70% of the cost. With reasoning off, the old soft rule skipped `search_memory`; the strict rule "說不記得之前一定要先查過" fixed it.
+
+### Moderation
+- **Moderation is an active-inspection tool:** it only matters when the owner sits at the monitor. That drove the one-way Bot → WebUI split, with a 0 s bypass whenever the WebUI is off or no browser tab is open.
+
+### Rejected or deferred
+| Option | Status | Why |
+|---|---|---|
+| Hard Jev salience gate | rejected | over-filters important facts |
+| Per-user sessions | rejected | owner wants a shared persona |
+| Storing images in memory | rejected | base64 leaked into every later request |
+| Trailing system message for depth 0 | rejected | some gateways move it to the front |
+| One-by-one sliding window | rejected | defeats the prefix cache |
+| Growing `CHANGE_MARKERS` list | rejected (12-03) | unmaintainable; list frozen, used only as offline fallback |
+| Embedding cosine for dedupe | rejected (12-03) | conflates duplicates with negations/updates |
+| Jev `Choice` classification for dedupe | rejected (12-03) | strong prior bias toward `duplicate` (11–13/20) |
+| Free-form dream section names | rejected (12-05) | unbounded fragmentation; locked to 5 Jev-aligned sections |
+| Automatic session TTL | rejected (12-05) | users would feel the persona suddenly forgot them |
+| Per-persona rehydrate toggle | deferred (12-05) | until tool-style personas become common |
+| Moderation HOLD timeout and WebUI auth | deferred | only needed if WebUI is exposed beyond localhost |
+| Pre-retrieval into depth 0 while keeping the tools | deferred (12-02) | parallel tool calls + remember-inline first; revisit if search turns still cost too many requests |
+| Jev as a pre-reply screen ("預審") | deferred (12-02) | typesafe-sdk has no free-text output (can't write queries); would sit on every reply's critical path and send other users' names to Jev |
+
+## 4. Architecture and key mechanics
+- **A chat turn:** `cog/llm_chat.py::_run_persona_chat` → `ChatContextManager.chat` (`helper_func/chat_context_manager.py`).
+  1. `ensure_session` reloads recent turns from the DB if needed.
+  2. `build_prompt_layout` builds the prompt (`helper_func/prompt_preset.py`).
+  3. `LLMAPI.persona_chat_oneshot` runs the tool loop (parallel tool calls allowed), at most `max_tool_rounds`, then forces an answer with `tool_choice=none`.
+  4. Moderation through `WebUIBridge`: bypass if WebUI is offline or has no `/ws` tab, otherwise a 6 s queue (details below).
+  5. On success only: the same `ChatInteraction` object is saved to session and DB (one `msg_uid`), and buffered notes that pass dedupe are written.
+  6. In the background: Jev `analyze_turn` runs, and auto-dream fires if `should_dream`.
+- **Storage** (`persona_db/`, schema in `DDL.txt`):
+  - `chat_interactions` (transcripts, Jev columns, `consolidated_at`), `memory_notes`, `memory_pages` (live) + `memory_page_history` (write-only archive of prior versions, read only for diffs/restore), `llm_usage`.
+  - Migrations: an idempotent `_ensure_column` runs every start; one-time data migrations are tracked with `PRAGMA user_version`. v1 turns old `/memo` summaries into notes and marks old transcripts consolidated.
+- **Search:** `helper_func/long_term_memory.py`. `MemoryRetriever.corpus` covers page entries, *pending* notes only, and transcripts outside the session window. `search` fuses BM25 (with a content-only list ranking direct matches above heading-only matches) and grep with `rrf_fuse`.
+- **Note dedupe** (`ChatContextManager.already_known`), checked against the self-intro, this turn's notes, pending notes, and the speaker's and shared page entries:
+  1. Exact normalized match → block (0 ms). Otherwise raw lexical overlap (`check_change_markers=False`) drops unrelated candidates (0 ms, no Jev call).
+  2. Top ≤ 2 high-overlap candidates → `JevAPI.check_note_duplicate()`: two short orthogonal `Noul` questions in one `system_one` call (`has_new_info`, `status_change`, ~270 ms median). Blocked only if `has_new_info < 0.30` (`jev_dedupe_max_new`) AND `status_change < 0.11` (`jev_dedupe_max_change`). Fail-open on error or timeout.
+  3. Offline or `use_jev = false`: falls back to word coverage ≥ `[memory] note_dedupe_threshold` (0.7) plus the frozen `CHANGE_MARKERS` (a change/negation word the source lacks, e.g. 「不喜」, counts as news).
+  - Benchmarks: 5 synthetic sets, 25 cases, local Jev `jev-latest` at `http://host.docker.internal:8017`. True duplicates scored `has_new_info ≤ 0.29`, `status_change ≤ 0.08`; negations and plan→done updates `status_change ≥ 0.12`. End to end 9/9 against live local Jev.
+- **Dreaming:** `ChatContextManager._consolidate`, shared by `dream()` and `backfill_batch()`. Triggers: `summary_memory_range` unconsolidated turns, the idle loop (`dream_idle_minutes`), `/memo`. Per-persona lock plus retry backoff.
+  - **`ops` mode (default):** existing pages are rendered with `[title]` and `[1]..[N]` entry ids; the model outputs only `set_title` / `replace` / `delete` / `add` across the 5 fixed sections. Applied by exact line-span patching, so untouched lines stay byte-for-byte. Stress test on the free dream model (6 sequential passes: Kyoto/Osaka trip changes, hallucination bait, gear swap; RPM ≤ 4): 6/6 valid (`errs=[]`), 3.3–4.3 s per pass, 141–398 output tokens, 15/15 jargon anchors preserved verbatim, 0 hallucinations.
+  - **`rewrite` mode:** `dream(persona, mode="rewrite")` or `dream_mode = "rewrite"`, for periodic compaction. Truncation cuts at newline boundaries so bullets and tags are never chopped mid-line.
+- **Bot / WebUI split (2026-12-04):**
+  - `setup_bot.py`: pure Discord bot, no Uvicorn. Installs `WebUIBridge` (`helper_func/webui_bridge.py`), which delegates moderation via `POST /internal/moderate` (250 ms connect timeout, `read=None` so holds can wait) and pushes `TurnTrace` and bot status (`main_model`, personas in `dreaming`/`backoff`) fire-and-forget to `/internal/trace` and `/internal/bot_status`.
+  - `run_webui.py`: standalone server (`--db`, `--host`, `--port`, `--window` / `[webui] moderation_window`). Uses `webui/store.py::MemoryStore` directly over SQLite WAL (`busy_timeout=5000`, optimistic locking), with no import-time dependency on `discord.py`, `openai`, `LLMAPI`, `JevAPI`, or `config.toml`. Owns `PendingMessageManager`, `TraceRecorder`, and `LiveHub`.
+  - Moderation semantics: WebUI offline → 0 s bypass (`COMPLETED`); online with 0 `/ws` tabs → 0 s bypass; ≥ 1 tab → 6 s queue (Send / Hold / Edit / Reject); WebUI drops mid-moderation → fail-closed (`REJECTED`).
+  - Turn traces live in WebUI memory since WebUI boot; turns while WebUI is off are not traced.
+- **WebUI features:**
+  - Turns view (turn debugger: requests, full tool results, prompt layout + "system prompt unchanged" check), billing-aware health strip (`/api/health`), moderation rail.
+  - Memory view: page editor (optimistic lock `expected_version` → 409 on conflict, version history, one-click restore, oversize badge > `page_chars`), pending/rejected note manager (collapsible long text), search probe running the real `search_memory` with an inline transcript cleaner (edit/delete `chat_interactions`, collapsible long hits), dream status.
+  - Persona card editor + Prompt Structure Preview popup (`POST /preview_prompt`, read-only, works on unsaved drafts, labels `sys`/`user`/`bot` roles and collapsible `prompt_preset.*` segments).
+  - `Cache-Control: no-cache` on `/static` so browser reloads always revalidate edited JS/CSS.
+- **Providers and cost:** one `_ProviderPool` per `[api_token.<name>]`, which must have a url. `model` and `extra_body` are per provider (`provider_model()`, `LLMAPI.model_for()`, `ChatContextManager.dream_route()`). A usage hook records every request into `llm_usage`; see it with `/usage` and `[usage.daily_limits]`.
+- **Backfill:** `backfill_memory_pages.py` replays transcripts with `is_memorized=1 AND consolidated_at IS NULL`, oldest first; resumable and quota-aware. Already run on the real DB.
+- **Test data & local runners:** `seed_test_persona.py` creates 小橘（測試）, 3 users, and fake October history, and refuses to touch DBs that contain non-test personas. `webui_dev.py` (port 8071) and `headless_runner.py` both still run in-process for synthetic/terminal workflows.
+
+## 5. Current state
+**Works:**
+- `remember` → note → dream → page; `search_memory`, including retrying with synonyms.
+- Wrong notes are rejected; legacy notes are integrated and tagged 未確認.
+- Rehydration after restart; `/bonk` and `/goback` are atomic (cleaning pending notes and, for `/bonk`, unconsolidated turns).
+- Two-stage Jev dedupe (9/9 live); `ops` dreaming stress test (6/6).
+- Prefix caching on Wafer: 72–84% hit rate with the new layout, versus 21% with the old one (synthetic traffic).
+- Backfill CLI end to end, including on the real DB; `/usage`.
+- Real persona cards checked live: no `{{time}}`/`{{user}}` volatile-placeholder warnings triggered.
+- All 5 cogs load on Linux; 27 slash commands; Bot and WebUI run independently and live.
+
+**Partial / unverified:**
+- Roleplay quality with reasoning off: owner tested live and noted it is noticeably dumber as expected, but acceptable for now on a free/cheap bot.
+- Cache hit rate on real traffic and with real cache TTLs (verified, around 70%-90%).
+- Jev dedupe thresholds come from 25 synthetic cases; the `status_change` margin is narrow (duplicates ≤ 0.08, threshold 0.11, updates ≥ 0.12). Worth monitoring on real notes.
+
+**Not done / known issues:**
+- Moderation HOLD has no timeout (a held reply waits forever), and the WebUI has no auth. Fine while localhost-only.
+- `cog_dev/response_parsing.py` is unused.
+- `db_unittest.py::test_list_visible_for_user` is flaky: it expects the first public persona first, but the query sorts by `updated_at DESC` (ms timestamps), so it fails when inserts straddle a millisecond.
+- `ruff check .` with the repo's strict config reports pre-existing style findings in older files/tests; keep all newly added/edited files clean.
+- Oversized pages are flagged with a Dashboard badge; compaction (`mode="rewrite"`) is not yet wired to a one-click button or CLI flag.
+
+## 6. Open items and next steps
+1. **Compaction workflow:** when a page is flagged oversized (`> page_chars`), add a CLI flag or one-click WebUI action to run one `mode="rewrite"` pass on a paid model.
+2. **Local embedding retrieval (deferred):** if BM25 + grep misses persist on real chats, first build an evaluation harness ("probe": memory on vs off), then add a fast local embedding ranker as a third RRF list (plus optional page-over-old-transcript priority).
+3. **WebUI hardening (deferred):** HOLD timeout and login/token auth if the WebUI is ever exposed beyond localhost (`--window` / `[webui] moderation_window` is already configurable).
+4. **Housekeeping:** fix the `db_unittest.py::test_list_visible_for_user` ms timestamp flake; remove unused `cog_dev/response_parsing.py`.
+
+## 7. Gotchas
+- **Real DB and paid APIs:** never read or modify `llm_character_cards.db` or call paid APIs without the owner's explicit OK. Test with `:memory:` or `seed_test_persona.py` (the only source of test DBs) and the free dream model (200 requests/day). The OpenRouter test key has a hard $0.1 limit (~$0.0103 used).
+- **`memory_pages` vs `memory_page_history`:** only `memory_pages` is live; history is an archive used only for diffs and restore.
+- **Persona edits in the standalone WebUI:** `persona_cache` lives in bot RAM, so after editing `personas` through `run_webui.py`, run `/clearcache` in Discord if `setup_bot.py` is running.
+- **Prompt invariants:** depth 0 must stay out of stored history, and the system prompt must stay byte-identical between turns. `memory_unittest.py::test_prefix_is_stable_across_turns_and_speakers` guards this.
+- **Config:**
+  - In `config.toml`, `model` must come before any `[api_token.<name>.extra_body]` header; after it, TOML reads it as `extra_body.model`.
+  - An empty provider `url` used to make the OpenAI SDK send that key to api.openai.com. It now raises; keep that check.
+  - Jev and typesafe urls are base urls; the SDK appends `/v1/systemone` itself.
+  - Local Jev needs `compression=False` (on Python 3.14 typesafe-sdk zstd-compresses bodies and the server answers 415) and a non-empty `api_key` (e.g. `"local"`).
+- **Offline test imports:** call `fake_config.install()` before importing modules that read `config_toml` at import time (`llm_agent_API`, `jev_API`, `setup_bot`) so offline tests never depend on or touch a real `config/config.toml`.
+- **Python env:** never patch `.venv/lib/`. `jieba`'s Python 3.12 `SyntaxWarning` is silenced via `warnings.catch_warnings()` around import in `helper_func/long_term_memory.py`.
+- **Dev container (`.devcontainer/`):** the container's `.venv` is a named volume over the workspace `.venv`. The WSL `.venv` points at a uv Python under `/home/rabbi/.local/share/uv/python` that the container doesn't have, so a shared `.venv` would be rebuilt by `uv sync` and break on the host.
+- **WebUI security and frontend:** strict CSP; zero HTML parsing sinks (`el()` + `textContent` only, enforced by `TestNoHtmlParsingInFrontend`); `require_same_origin` on all mutating routes; loopback/token guard on `/internal/*`; stringify Discord ids and `msg_uid` (> `2^53`); use `rem` (not nested `em`) for table textareas.
+- **discord.py:** `app_commands.check` (`is_admin_check`) is for slash commands; hybrid commands need `commands.check`.
+- **Shell is zsh on host (bash in container):** in zsh, `$VAR` does not word-split (use `${=VAR}`), and an unmatched glob aborts the command (use `find … -delete`).
+- **`webui_dev.py`:** still exists and runs in-process on port 8071; don't stop it with `pkill -f "<its args>"` from a shell whose own command line contains that pattern (it kills the shell too) — use the PID. SIGTERM is handled and the temp dir is deleted.
+- **Commits:** split by phase, and every intermediate commit must still run (check in temporary worktrees if needed).
+
+## 8. Glossary
+| Term | Meaning |
+|---|---|
+| Dreaming / dream | Offline LLM pass that turns transcripts and notes into memory pages |
+| `ops` mode | Incremental dreaming: numbered-entry `set_title`/`replace`/`delete`/`add` ops, patched line by line |
+| `rewrite` mode / compaction | Full-page dreaming; meant for shrinking pages past `page_chars` |
+| Depth 0 | Volatile prompt block merged into the user's latest message; never stored |
+| Legacy turns | History marked consolidated by migration v1 but never dreamed (`consolidated_at IS NULL`) |
+| Jev | Local typesafe-sdk classifier (intent, topic, memorable, decision_impact; dedupe questions) |
+| hydrogen | `gemini-4-hydrogen` on a proxy (per-request billing, the free dream model) |
+| Wafer | The OpenRouter provider endpoint `wafer/mxfp4` used for chat |
+| `WebUIBridge` | Bot-side client that delegates moderation to and pushes traces/status to the WebUI |

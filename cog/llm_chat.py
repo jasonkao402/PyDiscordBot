@@ -64,6 +64,37 @@ class _ForgetConfirmView(discord.ui.View):
         )
 
 
+class _BonkConfirmView(discord.ui.View):
+    def __init__(self, state: ChatContextManager, persona: Persona, user_id: int):
+        super().__init__(timeout=60)
+        self.state, self.persona, self.user_id = state, persona, user_id
+
+    @discord.ui.button(label="只清空短期記憶（保留待整理）", style=ButtonStyle.secondary)
+    async def soft_bonk(self, interaction: Interaction, _button: discord.ui.Button) -> None:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("這不是你的確認按鈕喔。", ephemeral=True)
+            return
+        self.state.bonk(self.persona.uid, purge_unconsolidated=False)
+        self.stop()
+        await interaction.response.edit_message(
+            content=f"已清空 {self.persona.persona_name} 的短期對話視窗（未整理對話與筆記已保留）。",
+            view=None,
+        )
+
+    @discord.ui.button(label="連同未整理對話與筆記清除", style=ButtonStyle.danger)
+    async def hard_bonk(self, interaction: Interaction, _button: discord.ui.Button) -> None:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("這不是你的確認按鈕喔。", ephemeral=True)
+            return
+        result = self.state.bonk(self.persona.uid, purge_unconsolidated=True)
+        self.stop()
+        await interaction.response.edit_message(
+            content=(f"已清除 {self.persona.persona_name} 的短期記憶，同時刪除了 "
+                     f"{result.turns_deleted} 輪未整理對話與 {result.notes_deleted} 則待整理筆記。"),
+            view=None,
+        )
+
+
 class LLMChatCog(commands.Cog):
     def __init__(self, bot: MyBot):
         self.bot = bot
@@ -264,11 +295,21 @@ class LLMChatCog(commands.Cog):
         if not self._can_manage(_persona, interaction.user.id):
             await interaction.response.send_message("只有角色擁有者或管理員可以清除共用的對話記憶。", ephemeral=True)
             return
-        result = self.state.bonk(_persona.uid)
-        msg = f"Session memory for {_persona.persona_name} has been erased."
-        if result.turns_deleted or result.notes_deleted:
-            msg += f"（同時清除了 {result.turns_deleted} 輪未整理對話、{result.notes_deleted} 則待整理筆記）"
-        await interaction.response.send_message(msg)
+        preview = self.state.bonk_preview(_persona.uid)
+        if not preview["turns"] and not preview["notes"]:
+            self.state.bonk(_persona.uid, purge_unconsolidated=False)
+            await interaction.response.send_message(f"Session memory for {_persona.persona_name} has been erased.")
+            return
+        users_text = "、".join(preview["users"]) if preview["users"] else "（無）"
+        await interaction.response.send_message(
+            (f"⚠️ {_persona.persona_name} 的記憶為頻道共用，目前有以下尚未做夢整理的資料：\n"
+             f"- 影響使用者（{len(preview['users'])} 位）：{users_text}\n"
+             f"- 未整理對話：{preview['turns']} 輪\n"
+             f"- 待整理筆記：{preview['notes']} 則\n"
+             "（已整理進記憶頁的長期記憶不受影響）\n請選擇清除方式："),
+            view=_BonkConfirmView(self.state, _persona, interaction.user.id),
+            ephemeral=True,
+        )
 
     @app_commands.command(name="goback", description="Revert the last interaction for the selected persona")
     async def goback(self, interaction: Interaction):

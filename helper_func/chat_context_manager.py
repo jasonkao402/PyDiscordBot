@@ -327,10 +327,24 @@ class ChatContextManager:
             print(f"Rehydrated {loaded} turns of session memory for persona #{persona_uid}")
         return loaded
 
-    def bonk(self, persona_uid: int) -> BonkResult:
-        """Erase session memory, pending notes, and unconsolidated turns; watermark survives restarts."""
+    def bonk_preview(self, persona_uid: int) -> dict[str, Any]:
+        """Inspect what a hard /bonk would remove (read-only): unconsolidated turns, pending notes, affected users."""
+        turns = self.db.list_unconsolidated_interactions(persona_uid)
+        notes = self.db.list_memory_notes(persona_uid, status=NOTE_PENDING)
+        hint_names = {t.user_uid: t.user_display_name for t in turns if t.user_display_name}
+        user_uids = list(dict.fromkeys([*(t.user_uid for t in turns), *(n.user_uid for n in notes if n.user_uid)]))
+        users = [self.user_name(uid, hint_names.get(uid)) for uid in user_uids]
+        return {"turns": len(turns), "notes": len(notes), "users": users}
+
+    def bonk(self, persona_uid: int, *, purge_unconsolidated: bool = True) -> BonkResult:
+        """Erase session memory (and optionally unconsolidated turns + pending notes); watermark survives restarts."""
         self.llm_api.reset_memory(persona_uid)
-        turns_deleted, notes_deleted = self.db.bonk_persona(persona_uid, time_ns())
+        reset_at = time_ns()
+        if purge_unconsolidated:
+            turns_deleted, notes_deleted = self.db.bonk_persona(persona_uid, reset_at)
+        else:
+            self.db.set_session_reset(persona_uid, reset_at)
+            turns_deleted, notes_deleted = 0, 0
         self._hydrated.add(persona_uid)
         return BonkResult(turns_deleted=turns_deleted, notes_deleted=notes_deleted)
 

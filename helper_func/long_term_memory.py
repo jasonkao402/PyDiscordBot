@@ -385,12 +385,14 @@ def format_hits(hits: Sequence[SearchHit]) -> str:
 # ---------------------------------------------------------------------- dreaming (offline consolidation)
 
 # Fixed coarse sections aligned with Jev's topic taxonomy (prevents section proliferation in incremental ops mode).
+# Ordered by injection priority: if a page temporarily exceeds `inject_user_chars` before compaction, bio/status
+# and agreements/rules stay at the top instead of getting truncated out of depth 0.
 FIXED_DREAM_SECTIONS: tuple[str, ...] = (
     "基本與近況",  # life_routine + bio
+    "互動與約定",  # intimacy + agreements / rules / memes (high priority: never truncated)
     "工作與技術",  # tech_work
     "興趣與娛樂",  # entertainment
     "情緒與關懷",  # venting_care
-    "互動與約定",  # intimacy + shared rules / memes
 )
 
 DEFAULT_DREAM_SYSTEM = """你是「{persona}」的記憶整理者。

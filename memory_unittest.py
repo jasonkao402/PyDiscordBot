@@ -551,7 +551,19 @@ class TestChatContextManager(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.db.count_unconsolidated_interactions(self.persona.uid), 2)
         self.assertEqual(len(self.db.list_memory_notes(self.persona.uid, status=NOTE_PENDING)), 1)
 
-        res = self.state.bonk(self.persona.uid)
+        # bonk_preview reports exact blast radius without modifying the DB
+        preview = self.state.bonk_preview(self.persona.uid)
+        self.assertEqual((preview["turns"], preview["notes"], preview["users"]), (2, 1, ["石蓮"]))
+
+        # soft bonk resets RAM session + watermark while keeping unconsolidated turns & pending notes
+        soft = self.state.bonk(self.persona.uid, purge_unconsolidated=False)
+        self.assertEqual((soft.turns_deleted, soft.notes_deleted), (0, 0))
+        self.assertEqual(self.state.llm_api.inspect_memory(self.persona.uid), [])
+        self.assertEqual(self.db.count_unconsolidated_interactions(self.persona.uid), 2)
+        self.assertEqual(len(self.db.list_memory_notes(self.persona.uid, status=NOTE_PENDING)), 1)
+
+        # hard bonk removes unconsolidated turns & pending notes while preserving consolidated history + page
+        res = self.state.bonk(self.persona.uid, purge_unconsolidated=True)
         self.assertEqual((res.turns_deleted, res.notes_deleted), (2, 1))
         self.assertEqual(self.db.count_unconsolidated_interactions(self.persona.uid), 0)
         self.assertEqual(self.db.list_memory_notes(self.persona.uid, status=NOTE_PENDING), [])
