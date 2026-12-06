@@ -36,6 +36,7 @@ agent_tools = true            # persona gets search_memory / remember tools; fal
 max_tool_rounds = 2           # tool rounds per turn; one turn costs at most max_tool_rounds + 1 requests
 remember_inline = true        # reply text + only `remember` calls ends the turn (no request to read "已記下")
 note_dedupe_threshold = 0.7   # skip a note when this share of its words is already in the speaker's self-intro, pending notes or pages; 0 = off
+dedupe_log = true             # record every pair the note dedupe compares (scores + decision) for scripts/eval_dedupe.py
 window_chunk = 7              # session grows to detail_memory_range + window_chunk turns, then drops back at once
                               # (keeps the history prefix cacheable); 0 = classic one-by-one sliding window
 auto_dream = true             # dream after summary_memory_range unconsolidated turns

@@ -934,19 +934,19 @@ class TestRequestsPerTurn(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("parallel_tool_calls", dream_client.completions.calls[0])  # a dream request has no tools
 
 
-class TestNoteDedupe(unittest.IsolatedAsyncioTestCase):
-    """Seen live: the /setname self-introduction sits in every depth 0, and the model noted it again every turn."""
+class _DedupeCase(unittest.IsolatedAsyncioTestCase):
+    """A persona and a speaker with a /setname self-introduction; `_remember` runs one turn of `remember` calls."""
 
     INTRO = "我是資工系大三學生，養了一隻叫麻糬的貓，平常喜歡吃漢堡"
 
-    async def asyncSetUp(self):
+    async def asyncSetUp(self) -> None:
         _install_moderation()
         self._saved = copy.deepcopy(config_loader.config_toml)
         self.state = ChatContextManager(db_path=":memory:")
         self.persona = _persona(self.state.db)
         self.user = UserDict(uid=5, name="shilian", preferred_name="石蓮", descr=self.INTRO)
 
-    async def asyncTearDown(self):
+    async def asyncTearDown(self) -> None:
         config_loader.config_toml.clear()
         config_loader.config_toml.update(self._saved)
 
@@ -960,6 +960,10 @@ class TestNoteDedupe(unittest.IsolatedAsyncioTestCase):
 
     def _notes(self) -> list[str]:
         return [n.content for n in self.state.db.list_memory_notes(self.persona.uid)]
+
+
+class TestNoteDedupe(_DedupeCase):
+    """Seen live: the /setname self-introduction sits in every depth 0, and the model noted it again every turn."""
 
     async def test_the_self_introduction_is_labelled_and_not_noted_again(self):
         depth0 = self.state.build_prompt_layout(self.persona, self.user).depth0
@@ -1035,6 +1039,86 @@ class TestNoteDedupe(unittest.IsolatedAsyncioTestCase):
         usage = {(r.model, r.kind): (r.requests, r.errors)
                  for r in self.state.db.list_llm_usage(self.state.usage_day())}
         self.assertEqual(usage[("jev-fake", "jev")], (3, 1))
+
+
+class _ScriptedJev:
+    """check_note_duplicate answers from a script: a scores dict, or None for a Jev failure."""
+
+    jev_model = "jev-fake"
+
+    def __init__(self, script: list[dict[str, float] | None]):
+        self.script = list(script)
+
+    async def check_note_duplicate(self, *_args: str) -> dict[str, float] | None:
+        return self.script.pop(0)
+
+
+class TestDedupeLog(_DedupeCase):
+    """Every compared pair is logged with its scores, so the thresholds can be evaluated on real notes later."""
+
+    def _log(self) -> list[tuple]:
+        return [(r.stage, r.blocked, r.source_label, r.note) for r in self.state.db.list_dedupe_log(self.persona.uid)]
+
+    async def test_jev_pairs_are_logged_with_scores_and_limits(self):
+        config_loader.config_toml["memory"].update(use_jev=True, jev_dedupe_max_new=0.3, jev_dedupe_max_change=0.11)
+        self.state.db.commit_dream(self.persona.uid, [(user_subject(5), "# 石蓮\n- 拿到簽證，準備搬去美國")], [], [])
+        self.state.jev_api = _ScriptedJev([  # type: ignore[assignment]
+            {"has_new_info": 0.05, "status_change": 0.12},  # plan -> done: kept
+            {"has_new_info": 0.06, "status_change": 0.04},  # duplicate: blocked
+            None,  # Jev down: kept
+        ])
+        await self._remember("石蓮搬去美國了")
+        await self._remember("石蓮喜歡吃漢堡")
+        await self._remember("石蓮是資工系大三學生")
+        rows = self.state.db.list_dedupe_log(self.persona.uid)
+        jev_rows = [r for r in rows if r.stage != "below"]
+        self.assertEqual([(r.stage, r.blocked) for r in jev_rows], [("jev", False), ("jev", True), ("jev_error", False)])
+        self.assertEqual((jev_rows[0].has_new_info, jev_rows[0].status_change), (0.05, 0.12))
+        self.assertEqual((jev_rows[0].max_new, jev_rows[0].max_change, jev_rows[0].coverage_threshold), (0.3, 0.11, 0.7))
+        self.assertEqual(jev_rows[1].source_label, "自我介紹（每輪都會附上）")
+        self.assertIsNone(jev_rows[2].has_new_info)
+        self.assertTrue(all(r.user_uid == 5 and r.subject == "石蓮" and r.label is None for r in rows))
+
+    async def test_exact_lexical_and_below_threshold_pairs(self):
+        await self._remember("石蓮下週三要考微積分")  # no overlap with anything yet: nothing to log
+        self.assertEqual(self._log(), [])
+        await self._remember("石蓮下週三要考微積分")  # Jev off: lexical fallback blocks
+        await self._remember("石蓮的微積分期中考延期了")  # some overlap, under 0.7: the closest pair is logged
+        self.assertEqual(self._log(), [
+            ("lexical", True, "待整理的筆記", "石蓮下週三要考微積分"),
+            ("below", False, "待整理的筆記", "石蓮的微積分期中考延期了"),
+        ])
+        config_loader.config_toml["memory"]["use_jev"] = True
+        self.state.jev_api = _ScriptedJev([])  # type: ignore[assignment]
+        await self._remember("石蓮下週三要考微積分")  # identical text: blocked before Jev
+        self.assertEqual(self._log()[-1], ("exact", True, "待整理的筆記", "石蓮下週三要考微積分"))
+
+    async def test_logging_can_be_turned_off_and_never_changes_the_decision(self):
+        config_loader.config_toml["memory"]["dedupe_log"] = False
+        await self._remember("石蓮喜歡吃漢堡")
+        self.assertEqual(self._log(), [])
+        config_loader.config_toml["memory"]["dedupe_log"] = True
+
+        def broken(*_args: object, **_kwargs: object) -> int:
+            msg = "database is locked"
+            raise sqlite3.OperationalError(msg)
+
+        self.state.db.record_dedupe = broken  # type: ignore[method-assign]
+        with self.assertLogs("helper_func.chat_context_manager", level="ERROR"):
+            [result] = await self._remember("石蓮喜歡吃漢堡")
+        self.assertIn("自我介紹", result)
+
+    async def test_labels(self):
+        await self._remember("石蓮喜歡吃漢堡")
+        [row] = self.state.db.list_dedupe_log(self.persona.uid)
+        self.assertTrue(self.state.db.set_dedupe_label(row.log_uid, "duplicate"))
+        self.assertEqual(len(self.state.db.list_dedupe_log(labeled=True)), 1)
+        self.assertEqual(self.state.db.list_dedupe_log(labeled=False), [])
+        self.assertEqual(self.state.db.list_dedupe_log()[0].labeled_by, "owner")
+        with self.assertRaises(ValueError):
+            self.state.db.set_dedupe_label(row.log_uid, "maybe")
+        self.state.db.set_dedupe_label(row.log_uid, None)
+        self.assertIsNone(self.state.db.list_dedupe_log()[0].labeled_by)
 
 
 class TestPromptLayoutAndRouting(unittest.IsolatedAsyncioTestCase):
