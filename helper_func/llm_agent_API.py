@@ -56,7 +56,7 @@ def provider_billing(name: str) -> str:
 
 def provider_parallel_tools(name: str) -> bool:
     """[api_token.<name>] parallel_tool_calls: let the model return several tool calls in one response.
-    Off unless set: some providers reject the field (helper_func/probe.py reports which models support it)."""
+    Off unless set: some providers reject the field (scripts/provider_probe.py reports which models support it)."""
     return bool(config_toml.get("api_token", {}).get(name, {}).get("parallel_tool_calls", False))
 
 

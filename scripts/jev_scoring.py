@@ -9,7 +9,7 @@ from tqdm import tqdm
 from helper_func.chat_context_manager import ChatContextManager
 from helper_func.jev_API import chat_formatting
 
-jev_output_dir = pathlib.Path("./jev_outputs")
+jev_output_dir = pathlib.Path("output/jev")
 start_index = 0
 end_index = 30
 
@@ -64,7 +64,7 @@ if __name__ == "__main__":
         print("\nKeyboardInterrupt received. Shutting down...")
 
     else:
-        jev_output_dir.mkdir(exist_ok=True)
+        jev_output_dir.mkdir(parents=True, exist_ok=True)
         text_log = jev_output_dir / f"scoring_log_{start_index:03d}_{end_index:03d}.txt"
         text_log.write_text("\n".join(log_full), encoding="utf-8")
         scoring_log = jev_output_dir / f"scoring_jev_{start_index:03d}_{end_index:03d}.txt"

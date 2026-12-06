@@ -324,7 +324,7 @@ async def main() -> None:
     parser.add_argument("-c", "--config", default="config/config.toml", help="設定檔路徑（預設 config/config.toml）")
     parser.add_argument("-f", "--filter", default="", help="依關鍵字過濾顯示的模型（不分大小寫）")
     parser.add_argument("-j", "--concurrency", type=int, default=3, help="最大並發請求數（預設 3）")
-    parser.add_argument("-o", "--output", help="輸出 TOML 路徑（預設為 provider_survey/test_<provider>.toml）")
+    parser.add_argument("-o", "--output", help="輸出 TOML 路徑（預設為 output/provider_survey/test_<provider>.toml）")
     parser.add_argument("--force", action="store_true", help="強制重測已存在於 TOML 中的模型並覆寫該筆紀錄")
     parser.add_argument("--retry-failed", action="store_true", help="僅重測先前狀態非 PASS 的模型，其餘已測項目仍跳過")
     parser.add_argument("--no-save", action="store_true", help="僅在終端機顯示，不寫入檔案")
@@ -340,7 +340,7 @@ async def main() -> None:
     raw_url = cfg.get("url", "")
     billing = cfg.get("billing", "unknown")
 
-    out_path = Path(args.output) if args.output else Path(f"provider_survey/test_{provider_name}.toml")
+    out_path = Path(args.output) if args.output else Path(f"output/provider_survey/test_{provider_name}.toml")
     existing_models = load_existing_models(out_path)
     if existing_models:
         print(f"[INFO] 已載入歷史結果檔 {out_path}（已有 {len(existing_models)} 筆模型紀錄）。")
@@ -415,6 +415,7 @@ async def main() -> None:
             merged_models[r["model"]] = entry
 
         toml_text = serialize_merged_to_toml(provider_name, resolved_url, billing, merged_models)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(toml_text, encoding="utf-8")
         print(
             f"\n[INFO] 測試結果已累加存檔至：{out_path}（本次新增/更新 {len(results)} 筆，累計共 {len(merged_models)} 筆）"
