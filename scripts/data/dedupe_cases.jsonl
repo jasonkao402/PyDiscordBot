@@ -1,0 +1,69 @@
+{"id": "move_abroad-1", "group": "move_abroad", "kind": "paraphrase", "label": "duplicate", "subject": "石蓮", "existing": "基本與近況 / 拿到簽證，準備搬去美國（2026-03-02，對話，已確認）", "note": "石蓮簽證下來了，打算搬到美國"}
+{"id": "move_abroad-2", "group": "move_abroad", "kind": "subset", "label": "duplicate", "subject": "石蓮", "existing": "基本與近況 / 拿到簽證，準備搬去美國（2026-03-02，對話，已確認）", "note": "石蓮準備搬去美國"}
+{"id": "move_abroad-3", "group": "move_abroad", "kind": "plan_done", "label": "update", "subject": "石蓮", "existing": "基本與近況 / 拿到簽證，準備搬去美國（2026-03-02，對話，已確認）", "note": "石蓮已經搬到美國了"}
+{"id": "move_abroad-4", "group": "move_abroad", "kind": "cancel", "label": "update", "subject": "石蓮", "existing": "基本與近況 / 拿到簽證，準備搬去美國（2026-03-02，對話，已確認）", "note": "石蓮決定不搬去美國了"}
+{"id": "move_abroad-5", "group": "move_abroad", "kind": "added_detail", "label": "new_info", "subject": "石蓮", "existing": "基本與近況 / 拿到簽證，準備搬去美國（2026-03-02，對話，已確認）", "note": "石蓮準備搬去美國的西雅圖"}
+{"id": "allergy-1", "group": "allergy", "kind": "paraphrase", "label": "duplicate", "subject": "小明", "existing": "基本與近況 / 對芒果過敏（2026-11-20，對話，已確認）", "note": "小明吃芒果會過敏"}
+{"id": "allergy-2", "group": "allergy", "kind": "synonym", "label": "duplicate", "subject": "小明", "existing": "基本與近況 / 對芒果過敏（2026-11-20，對話，已確認）", "note": "小明有芒果過敏"}
+{"id": "allergy-3", "group": "allergy", "kind": "related_new", "label": "new_info", "subject": "小明", "existing": "基本與近況 / 對芒果過敏（2026-11-20，對話，已確認）", "note": "小明除了芒果，對奇異果也會過敏"}
+{"id": "allergy-4", "group": "allergy", "kind": "negation", "label": "update", "subject": "小明", "existing": "基本與近況 / 對芒果過敏（2026-11-20，對話，已確認）", "note": "小明說他其實對芒果不過敏，是之前誤會"}
+{"id": "self_intro-1", "group": "self_intro", "kind": "subset", "label": "duplicate", "subject": "石蓮", "existing": "我是資工系大三學生，養了一隻叫麻糬的貓，平常喜歡吃漢堡", "note": "石蓮養了一隻叫麻糬的貓"}
+{"id": "self_intro-2", "group": "self_intro", "kind": "subset", "label": "duplicate", "subject": "石蓮", "existing": "我是資工系大三學生，養了一隻叫麻糬的貓，平常喜歡吃漢堡", "note": "石蓮是資工系大三的學生"}
+{"id": "self_intro-3", "group": "self_intro", "kind": "related_new", "label": "new_info", "subject": "石蓮", "existing": "我是資工系大三學生，養了一隻叫麻糬的貓，平常喜歡吃漢堡", "note": "石蓮的貓麻糬生病了，在看獸醫"}
+{"id": "self_intro-4", "group": "self_intro", "kind": "count_change", "label": "update", "subject": "石蓮", "existing": "我是資工系大三學生，養了一隻叫麻糬的貓，平常喜歡吃漢堡", "note": "石蓮又養了第二隻貓"}
+{"id": "self_intro-5", "group": "self_intro", "kind": "negation", "label": "update", "subject": "石蓮", "existing": "我是資工系大三學生，養了一隻叫麻糬的貓，平常喜歡吃漢堡", "note": "石蓮不喜歡吃漢堡了"}
+{"id": "exam-1", "group": "exam", "kind": "paraphrase", "label": "duplicate", "subject": "小明", "existing": "小明下週三要考微積分", "note": "小明下週三有微積分考試"}
+{"id": "exam-2", "group": "exam", "kind": "reorder", "label": "duplicate", "subject": "小明", "existing": "小明下週三要考微積分", "note": "小明下週三考微積分"}
+{"id": "exam-3", "group": "exam", "kind": "plan_done", "label": "update", "subject": "小明", "existing": "小明下週三要考微積分", "note": "小明微積分考完了，覺得考得不錯"}
+{"id": "exam-4", "group": "exam", "kind": "value_change", "label": "update", "subject": "小明", "existing": "小明下週三要考微積分", "note": "小明的微積分考試延到下週五"}
+{"id": "exam-5", "group": "exam", "kind": "added_detail", "label": "new_info", "subject": "小明", "existing": "小明下週三要考微積分", "note": "小明下週三考完微積分後，週四還要考統計"}
+{"id": "guitar-1", "group": "guitar", "kind": "paraphrase", "label": "duplicate", "subject": "阿哲", "existing": "興趣與娛樂 / 正在學吉他，F 和弦卡關（2026-10-12，對話，已確認）", "note": "阿哲在學吉他，F 和弦一直按不好"}
+{"id": "guitar-2", "group": "guitar", "kind": "subset", "label": "duplicate", "subject": "阿哲", "existing": "興趣與娛樂 / 正在學吉他，F 和弦卡關（2026-10-12，對話，已確認）", "note": "阿哲在學吉他"}
+{"id": "guitar-3", "group": "guitar", "kind": "plan_done", "label": "update", "subject": "阿哲", "existing": "興趣與娛樂 / 正在學吉他，F 和弦卡關（2026-10-12，對話，已確認）", "note": "阿哲終於學會 F 和弦了"}
+{"id": "guitar-4", "group": "guitar", "kind": "ended", "label": "update", "subject": "阿哲", "existing": "興趣與娛樂 / 正在學吉他，F 和弦卡關（2026-10-12，對話，已確認）", "note": "阿哲放棄學吉他了"}
+{"id": "guitar-5", "group": "guitar", "kind": "related_new", "label": "new_info", "subject": "阿哲", "existing": "興趣與娛樂 / 正在學吉他，F 和弦卡關（2026-10-12，對話，已確認）", "note": "阿哲買了一把新的電吉他"}
+{"id": "job-1", "group": "job", "kind": "paraphrase", "label": "duplicate", "subject": "小美", "existing": "工作與技術 / 在台北的新創公司當後端工程師（2026-09-01，對話，已確認）", "note": "小美在台北一家新創做後端工程師"}
+{"id": "job-2", "group": "job", "kind": "value_change", "label": "update", "subject": "小美", "existing": "工作與技術 / 在台北的新創公司當後端工程師（2026-09-01，對話，已確認）", "note": "小美跳槽到台積電當軟體工程師了"}
+{"id": "job-3", "group": "job", "kind": "ended", "label": "update", "subject": "小美", "existing": "工作與技術 / 在台北的新創公司當後端工程師（2026-09-01，對話，已確認）", "note": "小美離職了，目前在休息"}
+{"id": "job-4", "group": "job", "kind": "added_detail", "label": "new_info", "subject": "小美", "existing": "工作與技術 / 在台北的新創公司當後端工程師（2026-09-01，對話，已確認）", "note": "小美最近在公司負責導入 Kubernetes"}
+{"id": "game-1", "group": "game", "kind": "paraphrase", "label": "duplicate", "subject": "阿華", "existing": "興趣與娛樂 / 最近在玩艾爾登法環，卡在女武神（2026-11-02，對話，未確認）", "note": "阿華在玩艾爾登法環，打不過女武神"}
+{"id": "game-2", "group": "game", "kind": "plan_done", "label": "update", "subject": "阿華", "existing": "興趣與娛樂 / 最近在玩艾爾登法環，卡在女武神（2026-11-02，對話，未確認）", "note": "阿華終於打贏女武神了"}
+{"id": "game-3", "group": "game", "kind": "value_change", "label": "update", "subject": "阿華", "existing": "興趣與娛樂 / 最近在玩艾爾登法環，卡在女武神（2026-11-02，對話，未確認）", "note": "阿華不玩艾爾登法環了，改玩魔物獵人"}
+{"id": "game-4", "group": "game", "kind": "added_detail", "label": "new_info", "subject": "阿華", "existing": "興趣與娛樂 / 最近在玩艾爾登法環，卡在女武神（2026-11-02，對話，未確認）", "note": "阿華玩艾爾登法環用的是法師流派"}
+{"id": "dog-1", "group": "dog", "kind": "paraphrase", "label": "duplicate", "subject": "阿華", "existing": "基本與近況 / 養了一隻柯基叫豆豆，剛滿三歲（2026-10-05，對話，已確認）", "note": "阿華的柯基叫豆豆，三歲了"}
+{"id": "dog-2", "group": "dog", "kind": "subset", "label": "duplicate", "subject": "阿華", "existing": "基本與近況 / 養了一隻柯基叫豆豆，剛滿三歲（2026-10-05，對話，已確認）", "note": "阿華養了柯基"}
+{"id": "dog-3", "group": "dog", "kind": "added_detail", "label": "new_info", "subject": "阿華", "existing": "基本與近況 / 養了一隻柯基叫豆豆，剛滿三歲（2026-10-05，對話，已確認）", "note": "阿華的柯基豆豆很怕打雷"}
+{"id": "dog-4", "group": "dog", "kind": "ended", "label": "update", "subject": "阿華", "existing": "基本與近況 / 養了一隻柯基叫豆豆，剛滿三歲（2026-10-05，對話，已確認）", "note": "阿華的柯基豆豆過世了，阿華很難過"}
+{"id": "relationship-1", "group": "relationship", "kind": "paraphrase", "label": "duplicate", "subject": "小凱", "existing": "情緒與關懷 / 跟交往三年的女友住在一起（2026-08-15，對話，已確認）", "note": "小凱和交往三年的女朋友同居"}
+{"id": "relationship-2", "group": "relationship", "kind": "ended", "label": "update", "subject": "小凱", "existing": "情緒與關懷 / 跟交往三年的女友住在一起（2026-08-15，對話，已確認）", "note": "小凱跟女友分手了"}
+{"id": "relationship-3", "group": "relationship", "kind": "value_change", "label": "update", "subject": "小凱", "existing": "情緒與關懷 / 跟交往三年的女友住在一起（2026-08-15，對話，已確認）", "note": "小凱和女友訂婚了"}
+{"id": "relationship-4", "group": "relationship", "kind": "added_detail", "label": "new_info", "subject": "小凱", "existing": "情緒與關懷 / 跟交往三年的女友住在一起（2026-08-15，對話，已確認）", "note": "小凱的女友叫小雨，是護理師"}
+{"id": "running-1", "group": "running", "kind": "paraphrase", "label": "duplicate", "subject": "小凱", "existing": "小凱每天早上去跑步五公里", "note": "小凱每天早上跑五公里"}
+{"id": "running-2", "group": "running", "kind": "value_change", "label": "update", "subject": "小凱", "existing": "小凱每天早上去跑步五公里", "note": "小凱現在每天改跑十公里"}
+{"id": "running-3", "group": "running", "kind": "ended", "label": "update", "subject": "小凱", "existing": "小凱每天早上去跑步五公里", "note": "小凱膝蓋受傷，暫時不跑步了"}
+{"id": "running-4", "group": "running", "kind": "related_new", "label": "new_info", "subject": "小凱", "existing": "小凱每天早上去跑步五公里", "note": "小凱報名了明年的台北馬拉松"}
+{"id": "appointment-1", "group": "appointment", "kind": "paraphrase", "label": "duplicate", "subject": "小美", "existing": "互動與約定 / 約好週末一起看《沙丘》第三部（2026-12-01，對話，已確認）", "note": "小美約了週末要一起看沙丘第三部"}
+{"id": "appointment-2", "group": "appointment", "kind": "cancel", "label": "update", "subject": "小美", "existing": "互動與約定 / 約好週末一起看《沙丘》第三部（2026-12-01，對話，已確認）", "note": "小美說週末不能去看沙丘了"}
+{"id": "appointment-3", "group": "appointment", "kind": "value_change", "label": "update", "subject": "小美", "existing": "互動與約定 / 約好週末一起看《沙丘》第三部（2026-12-01，對話，已確認）", "note": "看沙丘的約改到下週六"}
+{"id": "appointment-4", "group": "appointment", "kind": "added_detail", "label": "new_info", "subject": "小美", "existing": "互動與約定 / 約好週末一起看《沙丘》第三部（2026-12-01，對話，已確認）", "note": "小美說看完沙丘想去吃火鍋"}
+{"id": "housing-1", "group": "housing", "kind": "paraphrase", "label": "duplicate", "subject": "小明", "existing": "基本與近況 / 住在台中，在逢甲附近租房（2026-07-10，對話，已確認）", "note": "小明住台中，租屋在逢甲附近"}
+{"id": "housing-2", "group": "housing", "kind": "value_change", "label": "update", "subject": "小明", "existing": "基本與近況 / 住在台中，在逢甲附近租房（2026-07-10，對話，已確認）", "note": "小明搬回高雄老家了"}
+{"id": "housing-3", "group": "housing", "kind": "related_new", "label": "new_info", "subject": "小明", "existing": "基本與近況 / 住在台中，在逢甲附近租房（2026-07-10，對話，已確認）", "note": "小明的房東說明年要漲房租"}
+{"id": "housing-4", "group": "housing", "kind": "new_plan", "label": "new_info", "subject": "小明", "existing": "基本與近況 / 住在台中，在逢甲附近租房（2026-07-10，對話，已確認）", "note": "小明打算下個月搬到台北"}
+{"id": "side_project-1", "group": "side_project", "kind": "paraphrase", "label": "duplicate", "subject": "石蓮", "existing": "工作與技術 / 用 Rust 寫一個 Discord bot（2026-11-28，對話，未確認）", "note": "石蓮最近在用 Rust 寫 Discord 機器人"}
+{"id": "side_project-2", "group": "side_project", "kind": "plan_done", "label": "update", "subject": "石蓮", "existing": "工作與技術 / 用 Rust 寫一個 Discord bot（2026-11-28，對話，未確認）", "note": "石蓮的 Rust Discord bot 已經上線了"}
+{"id": "side_project-3", "group": "side_project", "kind": "value_change", "label": "update", "subject": "石蓮", "existing": "工作與技術 / 用 Rust 寫一個 Discord bot（2026-11-28，對話，未確認）", "note": "石蓮把 bot 從 Rust 改成用 Python 寫"}
+{"id": "side_project-4", "group": "side_project", "kind": "added_detail", "label": "new_info", "subject": "石蓮", "existing": "工作與技術 / 用 Rust 寫一個 Discord bot（2026-11-28，對話，未確認）", "note": "石蓮的 bot 用 SQLite 存資料"}
+{"id": "stress-1", "group": "stress", "kind": "paraphrase", "label": "duplicate", "subject": "小美", "existing": "情緒與關懷 / 最近工作壓力很大，常常失眠（2026-11-25，對話，已確認）", "note": "小美工作壓力大，晚上睡不著"}
+{"id": "stress-2", "group": "stress", "kind": "subset", "label": "duplicate", "subject": "小美", "existing": "情緒與關懷 / 最近工作壓力很大，常常失眠（2026-11-25，對話，已確認）", "note": "小美最近常失眠"}
+{"id": "stress-3", "group": "stress", "kind": "negation", "label": "update", "subject": "小美", "existing": "情緒與關懷 / 最近工作壓力很大，常常失眠（2026-11-25，對話，已確認）", "note": "小美說最近睡得比較好了，不太失眠"}
+{"id": "stress-4", "group": "stress", "kind": "related_new", "label": "new_info", "subject": "小美", "existing": "情緒與關懷 / 最近工作壓力很大，常常失眠（2026-11-25，對話，已確認）", "note": "小美開始去看身心科"}
+{"id": "food_intro-1", "group": "food_intro", "kind": "subset", "label": "duplicate", "subject": "阿哲", "existing": "喜歡拉麵和咖啡，不吃香菜", "note": "阿哲不吃香菜"}
+{"id": "food_intro-2", "group": "food_intro", "kind": "subset", "label": "duplicate", "subject": "阿哲", "existing": "喜歡拉麵和咖啡，不吃香菜", "note": "阿哲喜歡吃拉麵"}
+{"id": "food_intro-3", "group": "food_intro", "kind": "negation", "label": "update", "subject": "阿哲", "existing": "喜歡拉麵和咖啡，不吃香菜", "note": "阿哲現在可以吃香菜了"}
+{"id": "food_intro-4", "group": "food_intro", "kind": "added_detail", "label": "new_info", "subject": "阿哲", "existing": "喜歡拉麵和咖啡，不吃香菜", "note": "阿哲最喜歡的拉麵店是一蘭"}
+{"id": "trip-1", "group": "trip", "kind": "paraphrase", "label": "duplicate", "subject": "小凱", "existing": "小凱十二月要去京都旅行五天", "note": "小凱12月會去京都玩五天"}
+{"id": "trip-2", "group": "trip", "kind": "value_change", "label": "update", "subject": "小凱", "existing": "小凱十二月要去京都旅行五天", "note": "小凱的京都行改成去大阪"}
+{"id": "trip-3", "group": "trip", "kind": "plan_done", "label": "update", "subject": "小凱", "existing": "小凱十二月要去京都旅行五天", "note": "小凱從京都回來了，買了很多御守"}
+{"id": "trip-4", "group": "trip", "kind": "added_detail", "label": "new_info", "subject": "小凱", "existing": "小凱十二月要去京都旅行五天", "note": "小凱去京都想去伏見稻荷"}
+{"id": "trip-5", "group": "trip", "kind": "cancel", "label": "update", "subject": "小凱", "existing": "小凱十二月要去京都旅行五天", "note": "小凱取消了十二月的京都旅行"}

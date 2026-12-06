@@ -298,8 +298,16 @@ Run everything from the repository root: `config/config.toml` and the default da
 | `persona_db/` | SQLite repositories and schema migrations (`DDL.txt` documents the schema) |
 | `webui/` | Dashboard: FastAPI app (`app.py`), standalone `store.py`, `/internal/*` bridge (`internal.py`), live websocket + moderation, `/api/traces`, `/api/health`, `/api/memory` (pages/notes/transcripts/persona editor + prompt preview), static page (`static/`, no build step) |
 | `tests/` | Offline unit tests (`test_memory.py`, `test_db.py`, `test_webui.py`) plus `fake_config.py` (fake LLM provider) and `fake_llm.py` (scripted fake OpenAI client) |
-| `scripts/` | Hand-run CLIs: `seed_test_persona.py` (test data), `headless_runner.py` (terminal chat), `webui_dev.py` (dashboard on synthetic data, port 8071), `backfill_memory_pages.py` (history backfill), `provider_probe.py` (provider/model feature survey), `jev_scoring.py` · `jev_postprocess.py` (Jev analysis), `peek_screen/` (OBS frame-grid service) |
+| `scripts/` | Hand-run CLIs: `seed_test_persona.py` (test data), `headless_runner.py` (terminal chat), `webui_dev.py` (dashboard on synthetic data, port 8071), `backfill_memory_pages.py` (history backfill), `provider_probe.py` (provider/model feature survey), `eval_dedupe.py` · `build_dedupe_set.py` (measure the note dedupe thresholds; labeled pairs in `data/`), `jev_scoring.py` · `jev_postprocess.py` (Jev analysis), `peek_screen/` (OBS frame-grid service) |
 | `docs/` | Developer notes |
 | `output/` | Script outputs (gitignored) |
 
 Test with made-up data (`scripts/seed_test_persona.py`), not real users' chats.
+
+**Measuring the note dedupe.** Every pair the `remember` dedupe compares is stored in `dedupe_log` (`[memory] dedupe_log`), with its word coverage, Jev scores and decision; blocked notes are recorded nowhere else. `scripts/eval_dedupe.py` replays labeled pairs (`duplicate` / `new_info` / `update`) through the same rule and prints catch rate, false blocks (the costly error: a lost fact) with a 95% upper bound, per-kind results and a threshold sweep. The summary contains no note text, so it is safe to share.
+```sh
+uv run python -m scripts.eval_dedupe                                   # the synthetic set in scripts/data/
+uv run python -m scripts.build_dedupe_set --from-db --limit 40 --print # rewrite real entries in known ways (labels by construction)
+uv run python -m scripts.eval_dedupe --cases output/dedupe_sets/<file>.jsonl --cases scripts/data/dedupe_cases.jsonl
+uv run python -m scripts.eval_dedupe --from-log                        # labeled rows of dedupe_log
+```
