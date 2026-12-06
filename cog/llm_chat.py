@@ -16,8 +16,8 @@ if TYPE_CHECKING:
 
     from discord.abc import Messageable
 
-    from cog_dev.moderation import TrimedResponse
     from helper_func.chat_context_manager import ChatContextManager, DreamResult
+    from helper_func.moderation import TrimedResponse
     from persona_db.DatabaseModels import ChatInteraction, Persona
     from setup_bot import MyBot
 
@@ -392,7 +392,7 @@ class LLMChatCog(commands.Cog):
         await ctx.defer()
         image_b64 = await fetch_obs_grid()
         if image_b64 is None:
-            await ctx.send("看不到畫面耶…OBS peek 服務好像沒有開（peek_screen/obs_peek.py）。")
+            await ctx.send("看不到畫面耶…OBS peek 服務好像沒有開（scripts/peek_screen/obs_peek.py）。")
             return
         prompt = prompt.strip() or PEEK_DEFAULT_PROMPT
         user_dict = UserDict(uid=ctx.author.id, name=ctx.author.name, preferred_name=ctx.author.display_name)

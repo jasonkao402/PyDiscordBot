@@ -10,9 +10,9 @@ from uuid import uuid4
 import openai
 from openai import AsyncOpenAI
 
-from cog_dev import moderation
-from cog_dev.moderation import ActionState, PendingMessage, TrimedResponse
 from config_loader import cfg, config_toml
+from helper_func import moderation
+from helper_func.moderation import ActionState, PendingMessage, TrimedResponse
 from helper_func.utilFunc import PlaceholderReplacer, UserDict, wcformat
 from persona_db.DatabaseModels import ChatInteraction
 from persona_db.helper_func import iso_timestamp
@@ -56,7 +56,7 @@ def provider_billing(name: str) -> str:
 
 def provider_parallel_tools(name: str) -> bool:
     """[api_token.<name>] parallel_tool_calls: let the model return several tool calls in one response.
-    Off unless set: some providers reject the field (helper_func/probe.py reports which models support it)."""
+    Off unless set: some providers reject the field (scripts/provider_probe.py reports which models support it)."""
     return bool(config_toml.get("api_token", {}).get(name, {}).get("parallel_tool_calls", False))
 
 

@@ -131,3 +131,6 @@ llm_character_cards.db
 llm_character_cards.db-shm
 llm_character_cards.db-wal
 startBot.bat
+
+# Script outputs (Jev scoring logs, provider survey TOMLs)
+/output/

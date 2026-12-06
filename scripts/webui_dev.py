@@ -1,8 +1,8 @@
 """Dashboard dev server: the real web UI and chat path on a synthetic temp-file DB, without Discord or any LLM.
 
-    .venv/bin/python webui_dev.py                 # http://localhost:8071
-    .venv/bin/python webui_dev.py --starting 10   # the "bot" takes 10 s to start: shows the starting banner
-    .venv/bin/python webui_dev.py --every 8       # a synthetic chat turn every 8 s (default 20)
+    .venv/bin/python -m scripts.webui_dev                 # http://localhost:8071
+    .venv/bin/python -m scripts.webui_dev --starting 10   # the "bot" takes 10 s to start: shows the starting banner
+    .venv/bin/python -m scripts.webui_dev --every 8       # a synthetic chat turn every 8 s (default 20)
 
 A fake LLM (no network) answers every turn: often a search_memory / remember round first, with random latency,
 cached tokens and now and then an API error. Turns go through the real ChatContextManager.chat() and the moderation
@@ -14,7 +14,7 @@ in every status, for the Memory view) in a temp dir, deleted on exit.
 """
 from __future__ import annotations
 
-import fake_config
+from tests import fake_config
 
 fake_config.install()  # before anything imports helper_func.llm_agent_API
 
@@ -34,13 +34,13 @@ import httpx  # ruff: ignore[module-import-not-at-top-of-file]
 import openai  # ruff: ignore[module-import-not-at-top-of-file]
 
 import config_loader  # ruff: ignore[module-import-not-at-top-of-file]
-from cog_dev import moderation  # ruff: ignore[module-import-not-at-top-of-file]
-from cog_dev.moderation import TIME_WINDOW, PendingMessageManager  # ruff: ignore[module-import-not-at-top-of-file]
-from fake_llm import resp, tool_call  # ruff: ignore[module-import-not-at-top-of-file]
+from helper_func import moderation  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.chat_context_manager import ChatContextManager  # ruff: ignore[module-import-not-at-top-of-file]
+from helper_func.moderation import TIME_WINDOW, PendingMessageManager  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.turn_trace import TraceRecorder  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.utilFunc import UserDict  # ruff: ignore[module-import-not-at-top-of-file]
-from seed_test_persona import HUA, MING, add_memory_history, seed  # ruff: ignore[module-import-not-at-top-of-file]
+from scripts.seed_test_persona import HUA, MING, add_memory_history, seed  # ruff: ignore[module-import-not-at-top-of-file]
+from tests.fake_llm import resp, tool_call  # ruff: ignore[module-import-not-at-top-of-file]
 from webui.app import build_server  # ruff: ignore[module-import-not-at-top-of-file]
 
 XSS_USER = (2**60 + 7, "xss", "<img src=x onerror=alert(1)>")  # also past 2^53: must stay a string in JS

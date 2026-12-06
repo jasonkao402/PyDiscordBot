@@ -12,8 +12,8 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
-from cog_dev.moderation import ActionState, PendingMessage
 from config_loader import cfg
+from helper_func.moderation import ActionState, PendingMessage
 
 if TYPE_CHECKING:
     from helper_func.chat_context_manager import ChatContextManager

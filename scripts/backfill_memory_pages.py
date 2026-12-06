@@ -4,9 +4,9 @@ The v1 migration marked all old transcripts as consolidated without dreaming the
 summaries were carried over, as notes). This tool replays that history through the normal dreaming pass,
 oldest first, batch by batch, so every persona gets pages built from what was actually said.
 
-    uv run python backfill_memory_pages.py                       # plan + estimate for all personas, no LLM calls
-    uv run python backfill_memory_pages.py --persona 21          # one persona (asks before starting)
-    uv run python backfill_memory_pages.py --all --yes --max-batches 20
+    uv run python -m scripts.backfill_memory_pages                # plan + estimate for all personas, no LLM calls
+    uv run python -m scripts.backfill_memory_pages --persona 21   # one persona (asks before starting)
+    uv run python -m scripts.backfill_memory_pages --all --yes --max-batches 20
 
 * Resumable: each batch marks its turns (consolidated_at), so a rerun continues where it stopped.
 * Quota-aware: stops before exceeding [usage.daily_limits] for the dream model.

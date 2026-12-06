@@ -65,7 +65,7 @@ Every other option is commented in the example file. The config file is git-igno
 uv run python setup_bot.py     # Discord bot (runs on its own; 0 s moderation delay when WebUI is off)
 uv run python run_webui.py     # Optional standalone dashboard & memory editor at http://localhost:8070
 ```
-The console prints `Bot is online as …`. The SQLite database (`llm_character_cards.db`, WAL mode) is created on first start and migrates itself in later versions, so back it up before upgrading. You can start, stop, or restart `setup_bot.py` and `run_webui.py` independently.
+The console prints `Bot is online as …`. The SQLite database (`config/llm_character_cards.db`, WAL mode; set by `[database] path`) is created on first start and migrates itself in later versions, so back it up before upgrading. You can start, stop, or restart `setup_bot.py` and `run_webui.py` independently.
 
 ### 6. Say hi
 In one of the allowed channels:
@@ -73,7 +73,7 @@ In one of the allowed channels:
 2. Run `/selectpersona` and pick the persona from the list.
 3. Send `@YourBot hello!`
 
-> Want to try it without Discord first? `uv run python seed_test_persona.py` creates a made-up persona with some fake chat history. Then `uv run python headless_runner.py` lets you chat with it in the terminal. It still needs the LLM settings in your config.
+> Want to try it without Discord first? `uv run python -m scripts.seed_test_persona` creates a made-up persona with some fake chat history. Then `uv run python -m scripts.headless_runner` lets you chat with it in the terminal. It still needs the LLM settings in your config.
 
 ---
 
@@ -101,7 +101,7 @@ Two things that surprise people:
 | `/mymemory` | Privately shows what your selected persona remembers about you. |
 | `/forgetme` | Deletes the persona's memory page and notes about you (raw chat logs are kept). |
 | `/memo` | Makes the persona "dream" now, i.e. consolidate recent chats into its memory pages. This also happens on its own. |
-| `/bonk` | Wipe the persona's current conversation, unconsolidated turns, and pending notes (persona owner or admins only; consolidated history and memory pages stay intact). |
+| `/bonk` | Clear the persona's current conversation (persona owner or admins only). If there are not-yet-dreamed turns or pending notes, it shows who is affected and asks: clear only the conversation, or also delete those turns and notes. Consolidated history and memory pages always stay intact. |
 | `/goback` | Undo the persona's last exchange and delete any pending notes it wrote (persona owner or admins only). |
 
 ### Other commands
@@ -175,8 +175,8 @@ chat logs ──► notes ──► memory pages ──► what the persona sees
 
 **Upgrading from an older version?** Chats from before the memory system don't have pages yet. Build them with:
 ```sh
-uv run python backfill_memory_pages.py                # plan and estimate, no LLM calls
-uv run python backfill_memory_pages.py --persona 21   # replay one persona's history, oldest first
+uv run python -m scripts.backfill_memory_pages                # plan and estimate, no LLM calls
+uv run python -m scripts.backfill_memory_pages --persona 21   # replay one persona's history, oldest first
 ```
 The backfill can be resumed, stops at `[usage.daily_limits]`, and can run while the bot is running. Back up the database first. It uses the same provider and model as dreaming; for one run, `--provider <name>` switches provider (and takes its model), and `--model <id>` picks another model on the provider.
 
@@ -192,7 +192,7 @@ More background is in [KNOWLEDGE_TRANSFER.md](KNOWLEDGE_TRANSFER.md).
   - **1:** no tool call, or a reply plus a `remember` call. A note's result is just "noted", so the reply is sent without asking the model again (`[memory] remember_inline`, on by default).
   - **2:** one round of tools the answer depends on, such as a `search_memory` (with or without a `remember` next to it), then the answer. A `remember` with no reply text also takes 2.
   - **3:** the second round depends on the first one's result, for example an empty search retried with other words, or a search whose result the persona then takes a note about. After `max_tool_rounds` (2) rounds the model has to answer.
-  - Set `parallel_tool_calls = true` in a provider's section so the model can make independent calls (search and note) in the same round. Check first with `helper_func/probe.py`, since some providers reject it. If you override `[prompt_template] memory_rules`, copy the two lines about combining tool calls from `DEFAULT_MEMORY_RULES` in `helper_func/chat_context_manager.py`.
+  - Set `parallel_tool_calls = true` in a provider's section so the model can make independent calls (search and note) in the same round. Check first with `uv run python scripts/provider_probe.py <provider>`, since some providers reject it. If you override `[prompt_template] memory_rules`, copy the two lines about combining tool calls from `DEFAULT_MEMORY_RULES` in `helper_func/chat_context_manager.py`.
 - **Per-provider request options** go in `[api_token.<name>.extra_body]`, for example OpenRouter's `reasoning = { enabled = false }` or `provider = { order = [...] }`.
 - **Dreaming can use a different provider**: set `[memory] provider_dream`, and dreaming uses that section's `model`. With `""`, it uses the same provider and model as chat. For a different dream model on the same service, add a second section (such as `[api_token.openrouter_dream]`) with the same `url` and `keys`. Dreams are rare but large, so a provider that bills per request, or a free daily quota, fits them well.
 - **Watch spending** with `/usage`. Set `[usage.daily_limits]` to get warnings in the debug channel at 90% and 100% of a model's daily limit.
@@ -208,7 +208,7 @@ A standalone developer monitor and memory/persona editor that runs in its own pr
 
 ```sh
 uv run python run_webui.py                                      # uses config.toml defaults
-uv run python run_webui.py --db ./llm_character_cards.db --port 8070 --window 6
+uv run python run_webui.py --db config/llm_character_cards.db --port 8070 --window 6
 ```
 
 It has four parts:
@@ -227,7 +227,7 @@ Traces live in memory only (`[webui] trace_limit`, default 200 turns). Static as
 
 The page has **no login**, so keep `[webui] host = "localhost"`. All mutating routes enforce same-origin checks, and `/internal/*` (bot → WebUI bridge) only accepts loopback clients (or a matching `[webui] internal_token` via `X-Internal-Token`).
 
-To work on the dashboard without Discord or an LLM, run `uv run python webui_dev.py` and open http://localhost:8071.
+To work on the dashboard without Discord or an LLM, run `uv run python -m scripts.webui_dev` and open http://localhost:8071.
 
 ### Jev scorer
 An optional local classifier (it uses the `typesafe-sdk` package) that scores each turn for intent, topic and how memorable it is. Its scores are only hints for dreaming. Configure it with `[llm_model] provider_jev` and the matching `[api_token.jev_local]` section: `url` is the server's base URL and `model` is the Jev model id (such as `jev-latest`). If you don't run Jev, set `[memory] use_jev = false`.
@@ -235,13 +235,13 @@ An optional local classifier (it uses the `typesafe-sdk` package) that scores ea
 ### OBS screen peek (`/peek`)
 ```sh
 uv sync --extra obs
-uv run python peek_screen/obs_debug.py   # find the camera index of the OBS virtual camera
-uv run python peek_screen/obs_peek.py    # serves a grid of recent frames on http://127.0.0.1:8900/grid
+uv run python scripts/peek_screen/obs_debug.py   # find the camera index of the OBS virtual camera
+uv run python scripts/peek_screen/obs_peek.py    # serves a grid of recent frames on http://127.0.0.1:8900/grid
 ```
 Then set `[obs_peek] enabled = true`. `/peek` sends the frame grid to the selected persona. Only the text `[畫面截圖] <prompt>` is remembered, never the image.
 
-### Terminal chat (`headless_runner.py`)
-This runs the whole memory stack without Discord. It uses these environment variables:
+### Terminal chat (`scripts/headless_runner.py`)
+`uv run python -m scripts.headless_runner` runs the whole memory stack without Discord. It uses these environment variables:
 - `HEADLESS_DB`: the database file.
 - `HEADLESS_PERSONA_ID`: defaults to 1.
 - `HEADLESS_USER_ID`: defaults to the first admin.
@@ -278,9 +278,10 @@ Besides chatting, you can type these commands:
 
 ## Development
 ```sh
-uv run python -m unittest db_unittest memory_unittest webui_unittest   # offline: in-memory DB, fake LLM client
+uv run python -m unittest discover -s tests -t .   # offline: in-memory DB, fake LLM client
 uv run ruff check .
 ```
+Run everything from the repository root: `config/config.toml` and the default database path are relative to it, and the CLIs in `scripts/` run as modules (`uv run python -m scripts.<name>`) so they can import the project packages.
 
 | Path | What's inside |
 |---|---|
@@ -293,12 +294,12 @@ uv run ruff check .
 | `helper_func/prompt_preset.py` | Prompt layout (cache-friendly order, depth 0, labelled preview segments) |
 | `helper_func/turn_trace.py` | Per-turn traces for the dashboard (local + remote ingestion) |
 | `helper_func/webui_bridge.py` | Bot → WebUI HTTP bridge (`RemotePendingMessageManager` + best-effort trace/status push) |
+| `helper_func/moderation.py` | Moderation queue (`PendingMessageManager`; the process-wide `pending_manager` is installed by each entry point) |
 | `persona_db/` | SQLite repositories and schema migrations (`DDL.txt` documents the schema) |
-| `cog_dev/` | Moderation queue (`moderation.py`) |
 | `webui/` | Dashboard: FastAPI app (`app.py`), standalone `store.py`, `/internal/*` bridge (`internal.py`), live websocket + moderation, `/api/traces`, `/api/health`, `/api/memory` (pages/notes/transcripts/persona editor + prompt preview), static page (`static/`, no build step) |
-| `fake_config.py` · `fake_llm.py` | Offline config (fake LLM provider) and a scripted fake OpenAI client, shared by the tests |
-| `webui_dev.py` | Dashboard dev server on synthetic data (port 8071) |
-| `peek_screen/` | OBS frame-grid service |
-| `seed_test_persona.py` · `backfill_memory_pages.py` · `jev_scoring.py` | Test data · history backfill · Jev analysis scripts |
+| `tests/` | Offline unit tests (`test_memory.py`, `test_db.py`, `test_webui.py`) plus `fake_config.py` (fake LLM provider) and `fake_llm.py` (scripted fake OpenAI client) |
+| `scripts/` | Hand-run CLIs: `seed_test_persona.py` (test data), `headless_runner.py` (terminal chat), `webui_dev.py` (dashboard on synthetic data, port 8071), `backfill_memory_pages.py` (history backfill), `provider_probe.py` (provider/model feature survey), `jev_scoring.py` · `jev_postprocess.py` (Jev analysis), `peek_screen/` (OBS frame-grid service) |
+| `docs/` | Developer notes |
+| `output/` | Script outputs (gitignored) |
 
-Test with made-up data (`seed_test_persona.py`), not real users' chats.
+Test with made-up data (`scripts/seed_test_persona.py`), not real users' chats.

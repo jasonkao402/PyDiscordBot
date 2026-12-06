@@ -7,7 +7,7 @@ import textwrap
 import pandas as pd
 import plotly.express as px
 
-jev_output_dir = pathlib.Path("./jev_outputs")
+jev_output_dir = pathlib.Path("output/jev")
 target_file = "scoring_jev_000_030.txt"
 log_jev = jev_output_dir / target_file
 target_file_stem = log_jev.stem

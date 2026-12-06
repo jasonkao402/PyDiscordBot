@@ -16,8 +16,8 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
-from cog_dev.moderation import ActionState, PendingMessage
 from config_loader import cfg
+from helper_func.moderation import ActionState, PendingMessage
 from webui.deps import RuntimeDep
 
 LOOPBACK_CLIENTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})

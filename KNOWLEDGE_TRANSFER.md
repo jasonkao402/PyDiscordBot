@@ -1,12 +1,12 @@
 # Knowledge Transfer: PyDiscordBot
 
-_Last updated 2026-12-05 · verified against the codebase. Collaboration habits, safety rules, and dev-container conventions live in `GEMINI.md`._
+_Last updated 2026-12-06 · verified against the codebase. Collaboration habits, safety rules, and dev-container conventions live in `GEMINI.md`._
 
 > **Maintenance rule:** When updating this file, edit sections in place rather than regenerating it from scratch, so historical design decisions and benchmarks are never lost.
 
 ## 1. Project snapshot
 - **Goal:** a Discord persona chat bot whose personas remember people across days and months without the prompt growing without bound.
-- **Phase:** the overhaul is rolled out. The real `config.toml` is migrated, the real DB was backed up, migrated, and backfilled with `backfill_memory_pages.py`, and the bot is running live.
+- **Phase:** the overhaul is rolled out. The real `config.toml` is migrated, the real DB was backed up, migrated, and backfilled with `scripts/backfill_memory_pages.py`, and the bot is running live.
 - **Milestones (oldest first):**
   - Phase 0, code-review bug fixes: Linux startup, DB migrations, image leak into memory, failed replies being stored, moderation reject, and others.
   - Phase 1, long-term memory hierarchy: tools, dreaming, Jev hints, usage counters, cache-friendly prompt layout, multi-provider routing.
@@ -18,10 +18,13 @@ _Last updated 2026-12-05 · verified against the codebase. Collaboration habits,
   - **2026-12-02 duplicate notes + search crowding** (found by the owner with the Memory page's search probe): the `/setname` self-introduction sits in every depth 0 and the model noted it again each turn; duplicate pending notes then filled the search top-k. Fixed with a labelled self-intro + a rule line, write-time dedupe `ChatContextManager.already_known()` (upgraded on 12-03), and a content-only BM25 list so a page heading word no longer matches every entry. Decided: the self-intro stays a per-turn profile, not memory (it is user-editable; a copy in pages would go stale).
   - **2026-12-03 two-stage Jev semantic dedupe:** replaces the growing `CHANGE_MARKERS` keyword list for `remember` dedupe when local Jev is enabled.
   - **2026-12-03–05 atomic undo/wipe:** `/goback` atomically deletes the reverted turn's `pending` notes (`revert_chat_interaction()`); `/bonk` atomically deletes all `pending` notes and all unconsolidated (`is_memorized=0`) turns (`bonk_persona()`), keeping consolidated history and pages.
+  - **2026-12-05 `/bonk` confirmation (`f0127af`):** because session memory is channel-shared, `/bonk` first shows a read-only `bonk_preview()` (affected users, unconsolidated turns, pending notes) and asks: *soft* (`purge_unconsolidated=False`: clear only the session window, keep the data for the next dream) or *hard* (the atomic wipe above). Nothing to lose → soft bonk without asking. Same commit: the dream sections keep their fixed order.
+  - **2026-12-06 `ops` parser fix (`bc0780d`):** `parse_dream_ops_output` builds output lines from `line_map.items()`, so deleted (`None`) lines are skipped correctly.
   - **2026-12-04 bot / WebUI split:** pure Discord bot (`setup_bot.py`) + standalone WebUI (`run_webui.py`), sharing SQLite (WAL) and talking over one-way localhost HTTP.
   - **2026-12-04–05 WebUI developer & memory tools:** Memory page upgraded from read-only to full editor (pages, version restore, pending/rejected notes, search transcript cleaner, persona card editor + prompt structure preview popup, `Cache-Control: no-cache` on `/static`).
   - **2026-12-05 incremental `ops` dreaming:** numbered-entry CRUD ops (`[memory] dream_mode = "ops"`, the default) over 5 fixed Jev-aligned sections, byte-for-byte line-span patching, fail-closed validation, newline-safe truncation.
-  - **Tests:** 177 offline unit tests (`db_unittest.py`, `memory_unittest.py`, `webui_unittest.py`) pass, apart from one timing flake (section 5).
+  - **2026-12-06 repo layout:** loose root files sorted by purpose (section 4, "Repo layout"): tests → `tests/` (renamed `test_*.py`), hand-run CLIs → `scripts/`, notes → `docs/`, script outputs → gitignored `output/`; `cog_dev/` dissolved (`moderation.py` → `helper_func/`, unused `response_parsing.py` deleted); the `test_list_visible_for_user` ms-timestamp flake fixed (compares sets, not order).
+  - **Tests:** 177 offline unit tests (`tests/test_db.py`, `tests/test_memory.py`, `tests/test_webui.py`) pass.
 
 ## 2. Team and roles
 | Who | Role | Strengths / boundaries |
@@ -138,14 +141,19 @@ _Last updated 2026-12-05 · verified against the codebase. Collaboration habits,
   - Persona card editor + Prompt Structure Preview popup (`POST /preview_prompt`, read-only, works on unsaved drafts, labels `sys`/`user`/`bot` roles and collapsible `prompt_preset.*` segments).
   - `Cache-Control: no-cache` on `/static` so browser reloads always revalidate edited JS/CSS.
 - **Providers and cost:** one `_ProviderPool` per `[api_token.<name>]`, which must have a url. `model` and `extra_body` are per provider (`provider_model()`, `LLMAPI.model_for()`, `ChatContextManager.dream_route()`). A usage hook records every request into `llm_usage`; see it with `/usage` and `[usage.daily_limits]`.
-- **Backfill:** `backfill_memory_pages.py` replays transcripts with `is_memorized=1 AND consolidated_at IS NULL`, oldest first; resumable and quota-aware. Already run on the real DB.
-- **Test data & local runners:** `seed_test_persona.py` creates 小橘（測試）, 3 users, and fake October history, and refuses to touch DBs that contain non-test personas. `webui_dev.py` (port 8071) and `headless_runner.py` both still run in-process for synthetic/terminal workflows.
+- **Backfill:** `scripts/backfill_memory_pages.py` replays transcripts with `is_memorized=1 AND consolidated_at IS NULL`, oldest first; resumable and quota-aware. Already run on the real DB.
+- **Test data & local runners:** `scripts/seed_test_persona.py` creates 小橘（測試）, 3 users, and fake October history, and refuses to touch DBs that contain non-test personas. `scripts/webui_dev.py` (port 8071) and `scripts/headless_runner.py` both still run in-process for synthetic/terminal workflows.
+- **Repo layout (2026-12-06):**
+  - Runtime, unchanged: entry points `setup_bot.py` / `run_webui.py`, `config_loader.py`, and the packages `cog/`, `helper_func/` (now also `moderation.py`), `persona_db/`, `webui/`, `config/`.
+  - `tests/`: `test_*.py` plus the test doubles `fake_config.py` / `fake_llm.py`. `scripts/`: hand-run CLIs (`seed_test_persona`, `headless_runner`, `webui_dev`, `backfill_memory_pages`, `provider_probe` (ex `helper_func/probe.py`), `jev_scoring` / `jev_postprocess`, `peek_screen/`). `docs/`: notes. `output/` (gitignored): `jev/`, `provider_survey/`.
+  - Light-touch on purpose (owner, 12-06): a `src/` package layout was rejected because it would rename every import and the cog extension names in `[discord_bot] preload` for an app, not a library.
+  - The real DB lives in `config/llm_character_cards.db` (owner, 12-06; `[database] path` and `DB_DEFAULT_PATH`), next to the other gitignored local state (`config/.gitignore` ignores everything but the example).
 
 ## 5. Current state
 **Works:**
 - `remember` → note → dream → page; `search_memory`, including retrying with synonyms.
 - Wrong notes are rejected; legacy notes are integrated and tagged 未確認.
-- Rehydration after restart; `/bonk` and `/goback` are atomic (cleaning pending notes and, for `/bonk`, unconsolidated turns).
+- Rehydration after restart; `/bonk` and `/goback` are atomic (cleaning pending notes and, for a hard `/bonk`, unconsolidated turns).
 - Two-stage Jev dedupe (9/9 live); `ops` dreaming stress test (6/6).
 - Prefix caching on Wafer: 72–84% hit rate with the new layout, versus 21% with the old one (synthetic traffic).
 - Backfill CLI end to end, including on the real DB; `/usage`.
@@ -159,8 +167,6 @@ _Last updated 2026-12-05 · verified against the codebase. Collaboration habits,
 
 **Not done / known issues:**
 - Moderation HOLD has no timeout (a held reply waits forever), and the WebUI has no auth. Fine while localhost-only.
-- `cog_dev/response_parsing.py` is unused.
-- `db_unittest.py::test_list_visible_for_user` is flaky: it expects the first public persona first, but the query sorts by `updated_at DESC` (ms timestamps), so it fails when inserts straddle a millisecond.
 - `ruff check .` with the repo's strict config reports pre-existing style findings in older files/tests; keep all newly added/edited files clean.
 - Oversized pages are flagged with a Dashboard badge; compaction (`mode="rewrite"`) is not yet wired to a one-click button or CLI flag.
 
@@ -168,25 +174,27 @@ _Last updated 2026-12-05 · verified against the codebase. Collaboration habits,
 1. **Compaction workflow:** when a page is flagged oversized (`> page_chars`), add a CLI flag or one-click WebUI action to run one `mode="rewrite"` pass on a paid model.
 2. **Local embedding retrieval (deferred):** if BM25 + grep misses persist on real chats, first build an evaluation harness ("probe": memory on vs off), then add a fast local embedding ranker as a third RRF list (plus optional page-over-old-transcript priority).
 3. **WebUI hardening (deferred):** HOLD timeout and login/token auth if the WebUI is ever exposed beyond localhost (`--window` / `[webui] moderation_window` is already configurable).
-4. **Housekeeping:** fix the `db_unittest.py::test_list_visible_for_user` ms timestamp flake; remove unused `cog_dev/response_parsing.py`.
+4. ~~Housekeeping~~: done 2026-12-06 with the repo layout (flake fixed, `response_parsing.py` removed).
 
 ## 7. Gotchas
-- **Real DB and paid APIs:** never read or modify `llm_character_cards.db` or call paid APIs without the owner's explicit OK. Test with `:memory:` or `seed_test_persona.py` (the only source of test DBs) and the free dream model (200 requests/day). The OpenRouter test key has a hard $0.1 limit (~$0.0103 used).
+- **Real DB and paid APIs:** never read or modify `llm_character_cards.db` or call paid APIs without the owner's explicit OK. Test with `:memory:` or `scripts/seed_test_persona.py` (the only source of test DBs) and the free dream model (200 requests/day). The OpenRouter test key has a hard $0.1 limit (~$0.0103 used).
 - **`memory_pages` vs `memory_page_history`:** only `memory_pages` is live; history is an archive used only for diffs and restore.
 - **Persona edits in the standalone WebUI:** `persona_cache` lives in bot RAM, so after editing `personas` through `run_webui.py`, run `/clearcache` in Discord if `setup_bot.py` is running.
-- **Prompt invariants:** depth 0 must stay out of stored history, and the system prompt must stay byte-identical between turns. `memory_unittest.py::test_prefix_is_stable_across_turns_and_speakers` guards this.
+- **Prompt invariants:** depth 0 must stay out of stored history, and the system prompt must stay byte-identical between turns. `tests/test_memory.py::test_prefix_is_stable_across_turns_and_speakers` guards this.
 - **Config:**
   - In `config.toml`, `model` must come before any `[api_token.<name>.extra_body]` header; after it, TOML reads it as `extra_body.model`.
   - An empty provider `url` used to make the OpenAI SDK send that key to api.openai.com. It now raises; keep that check.
   - Jev and typesafe urls are base urls; the SDK appends `/v1/systemone` itself.
   - Local Jev needs `compression=False` (on Python 3.14 typesafe-sdk zstd-compresses bodies and the server answers 415) and a non-empty `api_key` (e.g. `"local"`).
-- **Offline test imports:** call `fake_config.install()` before importing modules that read `config_toml` at import time (`llm_agent_API`, `jev_API`, `setup_bot`) so offline tests never depend on or touch a real `config/config.toml`.
+- **Run from the repo root:** `config/config.toml` and the default DB path are CWD-relative, and `scripts/` CLIs must run as modules (`uv run python -m scripts.<name>`; `python scripts/x.py` puts `scripts/` on `sys.path` and the project imports fail). Tests: `python -m unittest discover -s tests -t .`. Exceptions: `scripts/peek_screen/*` and `scripts/provider_probe.py` import nothing from the project, so a plain path works too.
+- **One moderation module path:** `helper_func.moderation.pending_manager` is a process-wide global; importing the module under any other path would create a second copy that never sees the installed queue.
+- **Offline test imports:** call `tests.fake_config.install()` before importing modules that read `config_toml` at import time (`llm_agent_API`, `jev_API`, `setup_bot`) so offline tests never depend on or touch a real `config/config.toml`.
 - **Python env:** never patch `.venv/lib/`. `jieba`'s Python 3.12 `SyntaxWarning` is silenced via `warnings.catch_warnings()` around import in `helper_func/long_term_memory.py`.
 - **Dev container (`.devcontainer/`):** the container's `.venv` is a named volume over the workspace `.venv`. The WSL `.venv` points at a uv Python under `/home/rabbi/.local/share/uv/python` that the container doesn't have, so a shared `.venv` would be rebuilt by `uv sync` and break on the host.
 - **WebUI security and frontend:** strict CSP; zero HTML parsing sinks (`el()` + `textContent` only, enforced by `TestNoHtmlParsingInFrontend`); `require_same_origin` on all mutating routes; loopback/token guard on `/internal/*`; stringify Discord ids and `msg_uid` (> `2^53`); use `rem` (not nested `em`) for table textareas.
 - **discord.py:** `app_commands.check` (`is_admin_check`) is for slash commands; hybrid commands need `commands.check`.
 - **Shell is zsh on host (bash in container):** in zsh, `$VAR` does not word-split (use `${=VAR}`), and an unmatched glob aborts the command (use `find … -delete`).
-- **`webui_dev.py`:** still exists and runs in-process on port 8071; don't stop it with `pkill -f "<its args>"` from a shell whose own command line contains that pattern (it kills the shell too) — use the PID. SIGTERM is handled and the temp dir is deleted.
+- **`scripts/webui_dev.py`:** still exists and runs in-process on port 8071 (`python -m scripts.webui_dev`); don't stop it with `pkill -f "<its args>"` from a shell whose own command line contains that pattern (it kills the shell too) — use the PID. SIGTERM is handled and the temp dir is deleted.
 - **Commits:** split by phase, and every intermediate commit must still run (check in temporary worktrees if needed).
 
 ## 8. Glossary

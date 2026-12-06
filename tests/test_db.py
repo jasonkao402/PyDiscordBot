@@ -127,14 +127,13 @@ class TestPersonaRepository(BaseTestWithDB):
         self.assertIn(uid2, uids)
         self.assertIn(uid3, uids)
 
-        # User 200 sees only public (own persona not created yet)
+        # User 200 owns uid2..uid4, so it sees exactly those, with or without matching roles.
+        # Compare sets: the query orders by updated_at DESC (ms timestamps), so the order depends on timing.
         visible = self.repo.list_visible_for_user(200, set())
-        self.assertEqual(len(visible), 3)
-        self.assertEqual(visible[0].uid, uid2)
+        self.assertEqual({p.uid for p in visible}, {uid2, uid3, uid4})
 
         visible = self.repo.list_visible_for_user(200, {888})
-        self.assertEqual(len(visible), 3)
-        self.assertEqual(visible[0].uid, uid2)
+        self.assertEqual({p.uid for p in visible}, {uid2, uid3, uid4})
         
     def test_update_success(self):
         uid = self.repo.create("MyABC", "", 100, False)

@@ -1,5 +1,5 @@
 """Tests for the admin dashboard (webui/). Offline: fake config, no Discord, no LLM, no real database.
-    python -m unittest webui_unittest
+    python -m unittest tests.test_webui
 """
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import config_loader
-import fake_config
+from tests import fake_config
 
 fake_config.install()  # before anything imports helper_func.llm_agent_API
 
@@ -22,12 +22,12 @@ from fastapi.testclient import TestClient  # ruff: ignore[module-import-not-at-t
 from starlette.testclient import WebSocketDenialResponse  # ruff: ignore[module-import-not-at-top-of-file]
 from starlette.websockets import WebSocketDisconnect  # ruff: ignore[module-import-not-at-top-of-file]
 
-import seed_test_persona  # ruff: ignore[module-import-not-at-top-of-file]
-from cog_dev.moderation import ActionState, PendingMessage, PendingMessageManager  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.chat_context_manager import ChatContextManager  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.long_term_memory import format_hits  # ruff: ignore[module-import-not-at-top-of-file]
+from helper_func.moderation import ActionState, PendingMessage, PendingMessageManager  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.turn_trace import TraceRecorder  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.webui_bridge import RemotePendingMessageManager, WebUIBridge  # ruff: ignore[module-import-not-at-top-of-file]
+from scripts import seed_test_persona  # ruff: ignore[module-import-not-at-top-of-file]
 from webui.app import STATIC_DIR, create_app  # ruff: ignore[module-import-not-at-top-of-file]
 from webui.runtime import LOCAL_HOSTS, LiveHub, WebRuntime, allowed_hosts_for  # ruff: ignore[module-import-not-at-top-of-file]
 from webui.store import MemoryStore  # ruff: ignore[module-import-not-at-top-of-file]

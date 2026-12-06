@@ -42,7 +42,7 @@ from persona_db.PersonaDatabase import DB_DEFAULT_PATH, PageConflictError, Perso
 if TYPE_CHECKING:
     from collections.abc import Coroutine, Sequence
 
-    from cog_dev.moderation import TrimedResponse
+    from helper_func.moderation import TrimedResponse
     from helper_func.turn_trace import TurnTrace
     from helper_func.utilFunc import UserDict
     from persona_db.DatabaseModels import ChatInteraction, MemoryPage, Persona

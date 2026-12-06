@@ -11,5 +11,5 @@ typesafe-sdk>=0.7.5
 uvicorn[standard]
 wcwidth
 # Optional
-# pandas plotly tqdm   -> jev_scoring.py / jev_postprocess.py
-# opencv-python        -> peek_screen/obs_peek.py
+# pandas plotly tqdm   -> scripts/jev_scoring.py / scripts/jev_postprocess.py
+# opencv-python        -> scripts/peek_screen/obs_peek.py

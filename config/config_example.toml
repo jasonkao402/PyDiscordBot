@@ -14,7 +14,7 @@ preload = [
 ]
 
 [database]
-path = "llm_character_cards.db"
+path = "config/llm_character_cards.db"
 
 [webui]
 host = "localhost"
@@ -111,7 +111,7 @@ model = "EXAMPLE_MODEL_gemini-4-hydrogen"
 url = "https://my_proxy.ai/api/v1"
 keys = ["EXAMPLE_MY_PROXY_API_KEY"]
 billing = "request"
-parallel_tool_calls = true # 一次回應可同時呼叫多個工具（search_memory + remember 同一輪）；先用 helper_func/probe.py 確認模型支援
+parallel_tool_calls = true # 一次回應可同時呼叫多個工具（search_memory + remember 同一輪）；先用 scripts/provider_probe.py 確認模型支援
 
 [api_token.openrouter]
 model = "EXAMPLE_MODEL_deepseek-v4.1-flash-1017"

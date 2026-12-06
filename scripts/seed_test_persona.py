@@ -1,8 +1,8 @@
 """Create a synthetic test persona + fake chat history for trying out `remember` / `search_memory`.
 
-    uv run python seed_test_persona.py            # into config [database] path (must be empty or test-only)
-    uv run python seed_test_persona.py --db x.db  # into another file
-    uv run python seed_test_persona.py --reset    # wipe a test-only DB and seed again
+    uv run python -m scripts.seed_test_persona              # into config [database] path (must be empty or test-only)
+    uv run python -m scripts.seed_test_persona --db x.db    # into another file
+    uv run python -m scripts.seed_test_persona --reset      # wipe a test-only DB and seed again
 
 Everything here is made up. The script refuses to write into a database that contains any
 persona other than the test persona, so it can never mix fake data into real conversations.
@@ -15,7 +15,7 @@ What gets seeded (persona「小橘（測試）」):
       - 阿華: the corgi is called 豆豆 and just turned three
       - 測試主人: learning guitar, stuck on the F chord
   * a dreamed page for 小明 (exam on 12/2, mango allergy, maybe moving to 台中) and a small shared page
-Try (headless_runner.py, or @mention in Discord as the admin):
+Try (scripts/headless_runner.py, or @mention in Discord as the admin):
   - 「記住喔，我下週六要去看演唱會」      -> remember -> `notes` shows a pending note
   - 「我之前說我在學什麼樂器？」           -> search_memory hits an old transcript
   - 「小明對什麼過敏？」                   -> search_memory hits 小明's page
@@ -135,7 +135,7 @@ def main() -> None:
     _ensure_safe(path, args.reset)
     pid, admin_uid = seed(path)
     print(f"Seeded {path}: persona #{pid} {TEST_PERSONA_NAME}, admin user {admin_uid} (測試主人), users 1001 小明 / 1002 阿華")
-    print(f"Run: HEADLESS_DB={path} HEADLESS_PERSONA_ID={pid} uv run python headless_runner.py")
+    print(f"Run: HEADLESS_DB={path} HEADLESS_PERSONA_ID={pid} uv run python -m scripts.headless_runner")
 
 
 if __name__ == "__main__":

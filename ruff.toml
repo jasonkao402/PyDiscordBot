@@ -86,7 +86,6 @@ ignore = [
 [lint.per-file-ignores]
 "**/__init__.py" = ["undefined-local-with-import-star", "unused-import"]
 "./migrations/*.py" = ["ALL"]
-"test_*.py" = ["ALL"]
 "test.py" = ["ALL"]
 "restart.py" = ["print", "subprocess-popen-with-shell-equals-true", "suspicious-subprocess-import", "subprocess-without-shell-equals-true"]
 # FastAPI runs plain `def` handlers/dependencies in a threadpool; ours touch event-loop state, so they stay async.

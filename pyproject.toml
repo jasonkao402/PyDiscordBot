@@ -19,8 +19,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-analysis = ["pandas", "plotly", "tqdm"]  # jev_scoring.py / jev_postprocess.py
-obs = ["opencv-python"]                  # peek_screen/obs_peek.py
+analysis = ["pandas", "plotly", "tqdm"]  # scripts/jev_scoring.py / scripts/jev_postprocess.py
+obs = ["opencv-python"]                  # scripts/peek_screen/obs_peek.py
 
 [tool.pyright]
 enableTypeIgnoreComments = false

@@ -41,7 +41,7 @@ __all__ = [
     "UsageRow",
 ]
 
-DB_DEFAULT_PATH = "llm_character_cards.db"
+DB_DEFAULT_PATH = "config/llm_character_cards.db"
 
 
 class PageConflictError(RuntimeError):

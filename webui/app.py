@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from starlette.responses import Response
     from starlette.types import Scope
 
-    from cog_dev.moderation import PendingMessageManager
+    from helper_func.moderation import PendingMessageManager
     from helper_func.turn_trace import TraceRecorder
     from webui.store import MemoryBackend
 

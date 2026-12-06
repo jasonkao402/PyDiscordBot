@@ -10,8 +10,8 @@ from pathlib import Path
 import discord
 from discord.ext import commands
 
-from cog_dev import moderation
 from config_loader import cfg, config_toml, load_toml
+from helper_func import moderation
 from helper_func.chat_context_manager import ChatContextManager
 from helper_func.turn_trace import TraceRecorder
 from helper_func.webui_bridge import WebUIBridge
