@@ -57,7 +57,7 @@
 
 ## 5. Dev Container & Verification
 
-- **Offline test suite**: `.venv/bin/python -m unittest discover -s tests -t .` (currently 177 tests).
+- **Offline test suite**: `.venv/bin/python -m unittest discover -s tests -t .` (currently 196 tests).
 - **Lint**: run `.venv/bin/ruff check <modified files>` before finishing; keep all added/edited lines warning-free.
 - **No `config/config.toml` in dev container**: call `tests.fake_config.install()` before importing modules that read config at import time (`llm_agent_API`, `jev_API`, `setup_bot`).
 - **`.venv` isolation**: the container's `.venv` is a named Docker volume separate from host WSL; never patch third-party files under `.venv/lib/` (handle library quirks in repo code, e.g. `warnings.catch_warnings()` around `import jieba` in `helper_func/long_term_memory.py`).

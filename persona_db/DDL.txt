@@ -113,3 +113,24 @@ CREATE TABLE IF NOT EXISTS llm_usage (
     cost REAL NOT NULL DEFAULT 0,
     PRIMARY KEY (day, model, kind)
 )
+
+CREATE TABLE IF NOT EXISTS dedupe_log (            -- every pair `remember` dedupe compared (scripts/eval_dedupe.py)
+    log_uid INTEGER PRIMARY KEY AUTOINCREMENT,
+    persona_uid INTEGER NOT NULL,
+    user_uid INTEGER DEFAULT NULL,
+    subject TEXT NOT NULL DEFAULT '',           -- the speaker's name as Jev saw it
+    note TEXT NOT NULL,                         -- the candidate note
+    source_label TEXT NOT NULL,                 -- where the existing text came from (自我介紹, 待整理的筆記, …的記憶頁)
+    source_text TEXT NOT NULL,                  -- the existing memory it was compared with
+    stage TEXT NOT NULL,                        -- exact | jev | jev_error | lexical | below
+    coverage REAL DEFAULT NULL,                 -- lexical word coverage of the note by source_text
+    has_new_info REAL DEFAULT NULL,             -- Jev scores (stage jev only)
+    status_change REAL DEFAULT NULL,
+    blocked INTEGER NOT NULL,                   -- 1 = this pair blocked the note
+    coverage_threshold REAL DEFAULT NULL,       -- the limits in force at the time
+    max_new REAL DEFAULT NULL,
+    max_change REAL DEFAULT NULL,
+    label TEXT DEFAULT NULL,                    -- duplicate | new_info | update (ground truth, once labeled)
+    labeled_by TEXT DEFAULT NULL,               -- owner | judge:<model> | …
+    created_at TEXT NOT NULL
+)

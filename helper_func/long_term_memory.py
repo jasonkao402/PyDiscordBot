@@ -31,7 +31,7 @@ with warnings.catch_warnings():
 from persona_db.DatabaseModels import NOTE_PENDING
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
 
     from persona_db.DatabaseModels import ChatInteraction, MemoryNote, MemoryPage
     from persona_db.PersonaDatabase import PersonaDatabase
@@ -112,6 +112,15 @@ def note_coverage(note: str, reference: str, names: Iterable[str] = (), *, check
     if not words:
         return 0.0
     return len(words & set(_tokenize_normalized(ref_n))) / len(words)
+
+
+def jev_says_duplicate(scores: Mapping[str, float] | None, max_new: float, max_change: float) -> bool:
+    """Jev's verdict on one high-overlap pair: a duplicate only if it adds nothing AND changes no status.
+
+    None (Jev failed or timed out) is never a duplicate, so dedupe fails open. Shared by live dedupe
+    (ChatContextManager.already_known) and the threshold evaluation (scripts/eval_dedupe.py).
+    """
+    return scores is not None and scores["has_new_info"] < max_new and scores["status_change"] < max_change
 
 
 @dataclass(frozen=True)

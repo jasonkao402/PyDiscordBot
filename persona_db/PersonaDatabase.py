@@ -17,6 +17,7 @@ from persona_db.DatabaseModels import (
     PersonaMemories,
     user_subject,
 )
+from persona_db.DedupeLogRepository import DedupeLogRepository, DedupeLogRow
 from persona_db.DiscordUserRepository import DiscordUserRepository
 from persona_db.InteractionRepository import InteractionRepository
 from persona_db.MemoryNoteRepository import MemoryNoteRepository
@@ -31,6 +32,7 @@ if TYPE_CHECKING:
 # Re-exported so callers (headless_runner, tests) can import models from here at runtime.
 __all__ = [
     "ChatInteraction",
+    "DedupeLogRow",
     "DiscordUser",
     "MemoryNote",
     "MemoryPage",
@@ -71,6 +73,7 @@ class PersonaDatabase:
         self.memory_pages = MemoryPageRepository(self._conn)
         self.memory_notes = MemoryNoteRepository(self._conn)
         self.usage = UsageRepository(self._conn)
+        self.dedupe_log = DedupeLogRepository(self._conn)
 
         self.init_db()
 
@@ -108,6 +111,7 @@ class PersonaDatabase:
             self.memory_pages.create_tables(self._conn)
             self.memory_notes.create_tables(self._conn)
             self.usage.create_tables(self._conn)
+            self.dedupe_log.create_tables(self._conn)
 
             # Column migrations (safe on both fresh and existing databases)
             self._ensure_column("discord_users", "descr", "TEXT DEFAULT NULL")
@@ -546,6 +550,23 @@ class PersonaDatabase:
 
     def llm_requests_for(self, day: str, model: str) -> int:
         return self.usage.requests_for(day, model)
+
+    # ------------------------------------------------------------------ remember dedupe log
+
+    def record_dedupe(self, persona_uid: int, user_uid: int | None, subject: str, note: str, source_label: str,
+                      source_text: str, stage: str, **values) -> int:
+        """One compared pair of `remember` dedupe (see DedupeLogRepository.record for `values`)."""
+        with self.transaction():
+            return self.dedupe_log.record(persona_uid, user_uid, subject, note, source_label, source_text, stage,
+                                          **values)
+
+    def list_dedupe_log(self, persona_uid: int | None = None, *, labeled: bool | None = None,
+                        limit: int | None = None) -> list[DedupeLogRow]:
+        return self.dedupe_log.list(persona_uid, labeled=labeled, limit=limit)
+
+    def set_dedupe_label(self, log_uid: int, label: str | None, labeled_by: str | None = "owner") -> bool:
+        with self.transaction():
+            return self.dedupe_log.set_label(log_uid, label, labeled_by)
 
     # ------------------------------------------------------------------ discord users
 

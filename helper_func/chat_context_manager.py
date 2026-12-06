@@ -26,6 +26,7 @@ from helper_func.long_term_memory import (
     build_dream_ops_prompt,
     build_dream_prompt,
     format_hits,
+    jev_says_duplicate,
     normalize,
     note_coverage,
     parse_dream_ops_output,
@@ -37,6 +38,7 @@ from helper_func.prompt_preset import PromptLayout, build_layout, volatile_place
 from helper_func.turn_trace import TraceRecorder, outcome
 from helper_func.utilFunc import TWTZ
 from persona_db.DatabaseModels import NOTE_PENDING, SHARED_SUBJECT, user_subject
+from persona_db.DedupeLogRepository import STAGE_BELOW, STAGE_EXACT, STAGE_JEV, STAGE_JEV_ERROR, STAGE_LEXICAL
 from persona_db.PersonaDatabase import DB_DEFAULT_PATH, PageConflictError, PersonaDatabase
 
 if TYPE_CHECKING:
@@ -453,30 +455,84 @@ class ChatContextManager:
                 sources += [(label, entry) for entry in split_page_entries(page.content)]
         names = (user_dict.effective_name, persona.persona_name)
         use_jev = self.jev_api is not None and bool(mem_cfg("use_jev", True))
-        if not use_jev:
-            return next((label for label, text in sources if note_coverage(note, text, names) >= threshold), None)
+        # Every compared pair goes to dedupe_log ([memory] dedupe_log), so the thresholds can be evaluated on real
+        # notes later (scripts/eval_dedupe.py). Written after the decision; a logging failure never changes it.
+        logged: list[tuple[str, str, str, dict[str, Any]]] = []
+        try:
+            if not use_jev:
+                return self._lexical_known(note, sources, names, threshold, logged)
+            return await self._jev_known(note, sources, names, threshold, user_dict.effective_name, logged)
+        finally:
+            self._write_dedupe_log(persona, user_dict, note, logged)
 
+    @staticmethod
+    def _lexical_known(
+        note: str, sources: list[tuple[str, str]], names: tuple[str, str], threshold: float,
+        logged: list[tuple[str, str, str, dict[str, Any]]],
+    ) -> str | None:
+        """Offline fallback: word coverage plus the frozen CHANGE_MARKERS decide alone."""
+        best: tuple[float, str, str] | None = None
+        for label, text in sources:
+            cov = note_coverage(note, text, names)
+            if cov >= threshold:
+                logged.append((label, text, STAGE_LEXICAL, {"coverage": cov, "blocked": True,
+                                                            "coverage_threshold": threshold}))
+                return label
+            if cov > 0 and (best is None or cov > best[0]):
+                best = (cov, label, text)
+        if best is not None:
+            logged.append((best[1], best[2], STAGE_BELOW, {"coverage": best[0], "blocked": False,
+                                                          "coverage_threshold": threshold}))
+        return None
+
+    async def _jev_known(
+        self, note: str, sources: list[tuple[str, str]], names: tuple[str, str], threshold: float, subject: str,
+        logged: list[tuple[str, str, str, dict[str, Any]]],
+    ) -> str | None:
+        """Two-stage: lexical overlap picks candidates, Jev judges novelty and status change (fails open)."""
         note_norm = normalize(note).strip()
         candidates: list[tuple[float, str, str]] = []
+        best_below: tuple[float, str, str] | None = None
         for label, text in sources:
             if note_norm and note_norm == normalize(text).strip():
+                logged.append((label, text, STAGE_EXACT, {"coverage": 1.0, "blocked": True}))
                 return label  # identical text: no need to call Jev
             cov = note_coverage(note, text, names, check_change_markers=False)
             if cov >= threshold:
                 candidates.append((cov, label, text))
-        if not candidates:
-            return None
-
-        candidates.sort(key=lambda item: -item[0])
+            elif cov > 0 and (best_below is None or cov > best_below[0]):
+                best_below = (cov, label, text)
         max_new = float(mem_cfg("jev_dedupe_max_new", 0.30))
         max_change = float(mem_cfg("jev_dedupe_max_change", 0.11))
-        assert self.jev_api is not None
-        for _, label, text in candidates[:2]:
-            scores = await self.jev_api.check_note_duplicate(text, note, user_dict.effective_name)
+        limits = {"coverage_threshold": threshold, "max_new": max_new, "max_change": max_change}
+        if best_below is not None:  # the closest pair stage 1 let through without Jev: shows paraphrases it misses
+            logged.append((best_below[1], best_below[2], STAGE_BELOW,
+                           {"coverage": best_below[0], "blocked": False, **limits}))
+
+        candidates.sort(key=lambda item: -item[0])
+        assert self.jev_api is not None or not candidates
+        for cov, label, text in candidates[:2]:
+            assert self.jev_api is not None
+            scores = await self.jev_api.check_note_duplicate(text, note, subject)
             self.db.record_llm_usage(self.usage_day(), self.jev_api.jev_model or "jev", "jev", error=scores is None)
-            if scores is not None and scores["has_new_info"] < max_new and scores["status_change"] < max_change:
+            blocked = jev_says_duplicate(scores, max_new, max_change)
+            logged.append((label, text, STAGE_JEV if scores is not None else STAGE_JEV_ERROR,
+                           {"coverage": cov, "blocked": blocked, **(scores or {}), **limits}))
+            if blocked:
                 return label
         return None
+
+    def _write_dedupe_log(
+        self, persona: Persona, user_dict: UserDict, note: str, logged: list[tuple[str, str, str, dict[str, Any]]]
+    ) -> None:
+        if not logged or not mem_cfg("dedupe_log", True):
+            return
+        try:
+            for label, text, stage, values in logged:
+                self.db.record_dedupe(persona.uid, user_dict.uid, user_dict.effective_name, note, label, text,
+                                      stage, **values)
+        except Exception:
+            logger.exception("dedupe_log write failed (the dedupe decision is unaffected)")
 
     def build_memory_context(self, persona: Persona, user_dict: UserDict) -> str:
         """Everything memory-related that one request sees (for debugging / tests)."""

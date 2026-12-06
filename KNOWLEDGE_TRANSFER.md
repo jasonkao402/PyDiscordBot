@@ -24,6 +24,7 @@ _Last updated 2026-12-06 · verified against the codebase. Collaboration habits,
   - **2026-12-04–05 WebUI developer & memory tools:** Memory page upgraded from read-only to full editor (pages, version restore, pending/rejected notes, search transcript cleaner, persona card editor + prompt structure preview popup, `Cache-Control: no-cache` on `/static`).
   - **2026-12-05 incremental `ops` dreaming:** numbered-entry CRUD ops (`[memory] dream_mode = "ops"`, the default) over 5 fixed Jev-aligned sections, byte-for-byte line-span patching, fail-closed validation, newline-safe truncation.
   - **2026-12-06 repo layout:** loose root files sorted by purpose (section 4, "Repo layout"): tests → `tests/` (renamed `test_*.py`), hand-run CLIs → `scripts/`, notes → `docs/`, script outputs → gitignored `output/`; `cog_dev/` dissolved (`moderation.py` → `helper_func/`, unused `response_parsing.py` deleted); the `test_list_visible_for_user` ms-timestamp flake fixed (compares sets, not order).
+  - **2026-12-06 dedupe made measurable:** `dedupe_log` records every pair the `remember` dedupe compares (scores, limits, decision); `scripts/eval_dedupe.py` evaluates labeled pairs; `scripts/build_dedupe_set.py` labels pairs by construction. First finding: the current limits wrongly block high-overlap value changes and appended details (section 4).
   - **Tests:** 177 offline unit tests (`tests/test_db.py`, `tests/test_memory.py`, `tests/test_webui.py`) pass.
 
 ## 2. Team and roles
@@ -109,6 +110,7 @@ _Last updated 2026-12-06 · verified against the codebase. Collaboration habits,
 | Moderation HOLD timeout and WebUI auth | deferred | only needed if WebUI is exposed beyond localhost |
 | Pre-retrieval into depth 0 while keeping the tools | deferred (12-02) | parallel tool calls + remember-inline first; revisit if search turns still cost too many requests |
 | Jev as a pre-reply screen ("預審") | deferred (12-02) | typesafe-sdk has no free-text output (can't write queries); would sit on every reply's critical path and send other users' names to Jev |
+| Replaying pre-deploy history to evaluate dedupe | rejected (12-06) | dreaming switched from `rewrite` to incremental `ops` (MVU) mid-way, so page history is discontinuous; blocked notes were never stored anyway. Evaluate on `dedupe_log` (from deploy on) + constructed pairs |
 
 ## 4. Architecture and key mechanics
 - **A chat turn:** `cog/llm_chat.py::_run_persona_chat` → `ChatContextManager.chat` (`helper_func/chat_context_manager.py`).
@@ -127,6 +129,15 @@ _Last updated 2026-12-06 · verified against the codebase. Collaboration habits,
   2. Top ≤ 2 high-overlap candidates → `JevAPI.check_note_duplicate()`: two short orthogonal `Noul` questions in one `system_one` call (`has_new_info`, `status_change`, ~270 ms median). Blocked only if `has_new_info < 0.30` (`jev_dedupe_max_new`) AND `status_change < 0.11` (`jev_dedupe_max_change`). Fail-open on error or timeout.
   3. Offline or `use_jev = false`: falls back to word coverage ≥ `[memory] note_dedupe_threshold` (0.7) plus the frozen `CHANGE_MARKERS` (a change/negation word the source lacks, e.g. 「不喜」, counts as news).
   - Benchmarks: 5 synthetic sets, 25 cases, local Jev `jev-latest` at `http://host.docker.internal:8017`. True duplicates scored `has_new_info ≤ 0.29`, `status_change ≤ 0.08`; negations and plan→done updates `status_change ≥ 0.12`. End to end 9/9 against live local Jev.
+  - **Logging (12-06):** every compared pair goes to `dedupe_log` (`stage` exact / jev / jev_error / lexical, plus `below` = the closest pair under the overlap threshold, which never reached Jev), with the speaker name Jev saw, the scores and the limits in force. Written after the decision in a `finally`; a logging failure is logged and never changes it. `label` / `labeled_by` hold ground truth later. Blocked notes exist nowhere else, so this is the only way to see a wrongly blocked update.
+  - **Evaluation (12-06, `scripts/eval_dedupe.py`):** pair-level replay of the live rule (shared `jev_says_duplicate()`); reports pipeline vs Jev-alone confusion, false-block rate with a Wilson 95% upper bound, stage-1 misses, per-label score ranges, per-axis margins, Jev jitter, per-kind results, a `(max_new, max_change)` sweep and a per-coverage sweep, optional group holdout. Printed summary has no note text.
+  - **Measured (12-06, local `jev-latest`, 111 pairs = 69 hand-written in `scripts/data/dedupe_cases.jsonl` + 42 constructed by the dream model from 6 seeds):**
+    - Jev is deterministic (std 0 over 3 repeats): the narrow margins are real, not noise.
+    - Jev's `has_new_info` misses appended details (e.g. 「柯基很怕打雷」 0.09). Alone it would block 14/75 keepers; stage 1 (new words → coverage < 0.7) is what protects them. So the overlap stage carries "new words = new info", and Jev's real job is "same words, changed status" (negations at coverage 1.0 score `status_change` 0.77+).
+    - Current limits (0.7 / 0.30 / 0.11): 15/36 duplicates blocked, **2/75 false blocks** — 「學鋼琴，C 和弦卡關」 vs 「學吉他，F 和弦卡關」 (coverage 0.80, Jev 0.06 / 0.07) and 「…漢堡，尤其是牛肉口味」 (0.81, 0.065). Their Jev scores sit among true duplicates, so no Jev threshold separates them.
+    - Coverage 0.9 with the same Jev limits: 9/36 blocked, 0/75 false blocks (95% upper 4.9%); best sweep point at 0.9 is `max_new` 0.40: 13/36, 0 false blocks, slack 0.66. Lowering coverage below 0.7 sends appended details to Jev and makes things worse (0.4 → 9 blocked at best).
+    - A missed duplicate only costs a pending note that dreaming merges; a false block loses a fact. Group holdout picks unstable limits (`max_change` 0.06 vs 0.05–0.16 across halves): 111 pairs are not enough to fine-tune; real labeled pairs are.
+    - Spot check of the constructed pairs: about 2–3 of 42 labels are doubtful (≈5% noise), e.g. a "cancel" that introduces a rule the seed never had.
 - **Dreaming:** `ChatContextManager._consolidate`, shared by `dream()` and `backfill_batch()`. Triggers: `summary_memory_range` unconsolidated turns, the idle loop (`dream_idle_minutes`), `/memo`. Per-persona lock plus retry backoff.
   - **`ops` mode (default):** existing pages are rendered with `[title]` and `[1]..[N]` entry ids; the model outputs only `set_title` / `replace` / `delete` / `add` across the 5 fixed sections. Applied by exact line-span patching, so untouched lines stay byte-for-byte. Stress test on the free dream model (6 sequential passes: Kyoto/Osaka trip changes, hallucination bait, gear swap; RPM ≤ 4): 6/6 valid (`errs=[]`), 3.3–4.3 s per pass, 141–398 output tokens, 15/15 jargon anchors preserved verbatim, 0 hallucinations.
   - **`rewrite` mode:** `dream(persona, mode="rewrite")` or `dream_mode = "rewrite"`, for periodic compaction. Truncation cuts at newline boundaries so bullets and tags are never chopped mid-line.
@@ -163,7 +174,7 @@ _Last updated 2026-12-06 · verified against the codebase. Collaboration habits,
 **Partial / unverified:**
 - Roleplay quality with reasoning off: owner tested live and noted it is noticeably dumber as expected, but acceptable for now on a free/cheap bot. (user verified, marginally worse than the old reasoning-on model, but still coherent and on-topic)
 - Cache hit rate on real traffic and with real cache TTLs. (user verified, around 70%-90%)
-- Jev dedupe thresholds come from 25 synthetic cases; the `status_change` margin is narrow (duplicates ≤ 0.08, threshold 0.11, updates ≥ 0.12). Worth monitoring on real notes.
+- Jev dedupe limits: measured on 111 synthetic/constructed pairs (section 4) — the current limits wrongly block high-overlap value changes and appended details; raising `note_dedupe_threshold` to 0.9 removed both at the cost of fewer duplicates caught. Not changed yet: waiting for labeled real pairs from `dedupe_log` (owner's decision).
 
 **Not done / known issues:**
 - Moderation HOLD has no timeout (a held reply waits forever), and the WebUI has no auth. Fine while localhost-only.
@@ -171,6 +182,7 @@ _Last updated 2026-12-06 · verified against the codebase. Collaboration habits,
 - Oversized pages are flagged with a Dashboard badge; compaction (`mode="rewrite"`) is not yet wired to a one-click button or CLI flag.
 
 ## 6. Open items and next steps
+0. **Dedupe evaluation on real data:** let `dedupe_log` collect live pairs; run `build_dedupe_set --from-db` for constructed pairs from real pages; label a gold set (~50) by hand, then let an LLM judge (the dream proxy, or local Gemma 4 ~30 tok/s) label the rest and send only judge-vs-Jev disagreements to the owner; decide `note_dedupe_threshold` / `jev_dedupe_max_*` from `eval_dedupe` on ≥100 real keepers (0 false blocks → 95% upper ≈ 3.7%). A WebUI labeling view is not built yet.
 1. **Compaction workflow:** when a page is flagged oversized (`> page_chars`), add a CLI flag or one-click WebUI action to run one `mode="rewrite"` pass on a paid model.
 2. **Local embedding retrieval (deferred):** if BM25 + grep misses persist on real chats, first build an evaluation harness ("probe": memory on vs off), then add a fast local embedding ranker as a third RRF list (plus optional page-over-old-transcript priority).
 3. **WebUI hardening (deferred):** HOLD timeout and login/token auth if the WebUI is ever exposed beyond localhost (`--window` / `[webui] moderation_window` is already configurable).
@@ -187,6 +199,7 @@ _Last updated 2026-12-06 · verified against the codebase. Collaboration habits,
   - Jev and typesafe urls are base urls; the SDK appends `/v1/systemone` itself.
   - Local Jev needs `compression=False` (on Python 3.14 typesafe-sdk zstd-compresses bodies and the server answers 415) and a non-empty `api_key` (e.g. `"local"`).
 - **Run from the repo root:** `config/config.toml` and the default DB path are CWD-relative, and `scripts/` CLIs must run as modules (`uv run python -m scripts.<name>`; `python scripts/x.py` puts `scripts/` on `sys.path` and the project imports fail). Tests: `python -m unittest discover -s tests -t .`. Exceptions: `scripts/peek_screen/*` and `scripts/provider_probe.py` import nothing from the project, so a plain path works too.
+- **Dedupe eval from the dev container:** pass `--jev-url http://host.docker.internal:8017 --jev-model jev-latest` (the config's Jev URL is the host's `localhost`; the override also turns compression off). `build_dedupe_set` counts its requests in `--usage-db` (default: the real DB); point it at a temp DB for agent-side tests.
 - **One moderation module path:** `helper_func.moderation.pending_manager` is a process-wide global; importing the module under any other path would create a second copy that never sees the installed queue.
 - **Offline test imports:** call `tests.fake_config.install()` before importing modules that read `config_toml` at import time (`llm_agent_API`, `jev_API`, `setup_bot`) so offline tests never depend on or touch a real `config/config.toml`.
 - **Python env:** never patch `.venv/lib/`. `jieba`'s Python 3.12 `SyntaxWarning` is silenced via `warnings.catch_warnings()` around import in `helper_func/long_term_memory.py`.
