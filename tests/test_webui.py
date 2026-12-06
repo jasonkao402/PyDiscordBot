@@ -1,5 +1,5 @@
 """Tests for the admin dashboard (webui/). Offline: fake config, no Discord, no LLM, no real database.
-    python -m unittest webui_unittest
+    python -m unittest tests.test_webui
 """
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import config_loader
-import fake_config
+from tests import fake_config
 
 fake_config.install()  # before anything imports helper_func.llm_agent_API
 

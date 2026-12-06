@@ -14,7 +14,7 @@ in every status, for the Memory view) in a temp dir, deleted on exit.
 """
 from __future__ import annotations
 
-import fake_config
+from tests import fake_config
 
 fake_config.install()  # before anything imports helper_func.llm_agent_API
 
@@ -34,13 +34,13 @@ import httpx  # ruff: ignore[module-import-not-at-top-of-file]
 import openai  # ruff: ignore[module-import-not-at-top-of-file]
 
 import config_loader  # ruff: ignore[module-import-not-at-top-of-file]
-from fake_llm import resp, tool_call  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func import moderation  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.chat_context_manager import ChatContextManager  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.moderation import TIME_WINDOW, PendingMessageManager  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.turn_trace import TraceRecorder  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.utilFunc import UserDict  # ruff: ignore[module-import-not-at-top-of-file]
 from seed_test_persona import HUA, MING, add_memory_history, seed  # ruff: ignore[module-import-not-at-top-of-file]
+from tests.fake_llm import resp, tool_call  # ruff: ignore[module-import-not-at-top-of-file]
 from webui.app import build_server  # ruff: ignore[module-import-not-at-top-of-file]
 
 XSS_USER = (2**60 + 7, "xss", "<img src=x onerror=alert(1)>")  # also past 2^53: must stay a string in JS

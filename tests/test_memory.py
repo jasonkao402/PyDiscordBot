@@ -1,7 +1,7 @@
 """Tests for the memory hierarchy (search, dreaming, tool loop) and the Phase 0 fixes.
 
 Runs offline: an in-memory DB, a fake OpenAI client, and an in-memory config.
-    python -m unittest memory_unittest
+    python -m unittest tests.test_memory
 """
 from __future__ import annotations
 
@@ -15,15 +15,12 @@ import unittest
 from types import SimpleNamespace
 
 import config_loader
-import fake_config
+from tests import fake_config
 
 # Must be set before importing modules that read config at import time.
 fake_config.install()
 
 from cog.llm_chat import turn_debug_lines  # ruff: ignore[module-import-not-at-top-of-file]
-from fake_llm import FakeClient  # ruff: ignore[module-import-not-at-top-of-file]
-from fake_llm import resp as _resp  # ruff: ignore[module-import-not-at-top-of-file]
-from fake_llm import tool_call as _tool_call  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func import long_term_memory as ltm  # noqa: E402
 from helper_func import moderation  # noqa: E402
 from helper_func.chat_context_manager import ChatContextManager  # noqa: E402
@@ -42,6 +39,9 @@ from persona_db.DatabaseModels import (  # noqa: E402
     user_subject,
 )
 from persona_db.PersonaDatabase import ChatInteraction, PersonaDatabase  # noqa: E402
+from tests.fake_llm import FakeClient  # ruff: ignore[module-import-not-at-top-of-file]
+from tests.fake_llm import resp as _resp  # ruff: ignore[module-import-not-at-top-of-file]
+from tests.fake_llm import tool_call as _tool_call  # ruff: ignore[module-import-not-at-top-of-file]
 
 # ---------------------------------------------------------------------- fakes
 
