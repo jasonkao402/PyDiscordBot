@@ -153,8 +153,8 @@ _Last updated 2026-12-05 · verified against the codebase. Collaboration habits,
 - All 5 cogs load on Linux; 27 slash commands; Bot and WebUI run independently and live.
 
 **Partial / unverified:**
-- Roleplay quality with reasoning off: owner tested live and noted it is noticeably dumber as expected, but acceptable for now on a free/cheap bot.
-- Cache hit rate on real traffic and with real cache TTLs (verified, around 70%-90%).
+- Roleplay quality with reasoning off: owner tested live and noted it is noticeably dumber as expected, but acceptable for now on a free/cheap bot. (user verified, marginally worse than the old reasoning-on model, but still coherent and on-topic)
+- Cache hit rate on real traffic and with real cache TTLs. (user verified, around 70%-90%)
 - Jev dedupe thresholds come from 25 synthetic cases; the `status_change` margin is narrow (duplicates ≤ 0.08, threshold 0.11, updates ≥ 0.12). Worth monitoring on real notes.
 
 **Not done / known issues:**

@@ -1,7 +1,18 @@
 {
-  "permissions": {
-    "allow": [
-      "Bash(git switch *)"
-    ]
-  }
+  "model": "opus",
+  "availableModels": [
+    "opus",
+    "sonnet",
+    "haiku"
+  ],
+  "modelSettings": {
+    "claude-opus-5-5": {
+      "effortLevel": "xhigh"
+    },
+    "claude-sonnet-5-5": {
+      "effortLevel": "xhigh"
+    }
+  },
+  "remoteControlAtStartup": true,
+  "agentPushNotifEnabled": true
 }
