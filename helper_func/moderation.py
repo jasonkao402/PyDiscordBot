@@ -172,6 +172,6 @@ pending_manager: PendingMessageManager | None = None
 
 def get_pending_manager() -> PendingMessageManager:
     if pending_manager is None:
-        msg = "No moderation queue installed: set cog_dev.moderation.pending_manager at startup"
+        msg = "No moderation queue installed: set helper_func.moderation.pending_manager at startup"
         raise RuntimeError(msg)
     return pending_manager

@@ -23,9 +23,9 @@ from starlette.testclient import WebSocketDenialResponse  # ruff: ignore[module-
 from starlette.websockets import WebSocketDisconnect  # ruff: ignore[module-import-not-at-top-of-file]
 
 import seed_test_persona  # ruff: ignore[module-import-not-at-top-of-file]
-from cog_dev.moderation import ActionState, PendingMessage, PendingMessageManager  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.chat_context_manager import ChatContextManager  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.long_term_memory import format_hits  # ruff: ignore[module-import-not-at-top-of-file]
+from helper_func.moderation import ActionState, PendingMessage, PendingMessageManager  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.turn_trace import TraceRecorder  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.webui_bridge import RemotePendingMessageManager, WebUIBridge  # ruff: ignore[module-import-not-at-top-of-file]
 from webui.app import STATIC_DIR, create_app  # ruff: ignore[module-import-not-at-top-of-file]

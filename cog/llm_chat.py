@@ -16,8 +16,8 @@ if TYPE_CHECKING:
 
     from discord.abc import Messageable
 
-    from cog_dev.moderation import TrimedResponse
     from helper_func.chat_context_manager import ChatContextManager, DreamResult
+    from helper_func.moderation import TrimedResponse
     from persona_db.DatabaseModels import ChatInteraction, Persona
     from setup_bot import MyBot
 

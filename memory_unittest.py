@@ -21,15 +21,15 @@ import fake_config
 fake_config.install()
 
 from cog.llm_chat import turn_debug_lines  # ruff: ignore[module-import-not-at-top-of-file]
-from cog_dev import moderation  # noqa: E402
-from cog_dev.moderation import ActionState, PendingMessageManager, TrimedResponse  # noqa: E402
 from fake_llm import FakeClient  # ruff: ignore[module-import-not-at-top-of-file]
 from fake_llm import resp as _resp  # ruff: ignore[module-import-not-at-top-of-file]
 from fake_llm import tool_call as _tool_call  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func import long_term_memory as ltm  # noqa: E402
+from helper_func import moderation  # noqa: E402
 from helper_func.chat_context_manager import ChatContextManager  # noqa: E402
 from helper_func.jev_API import JevAPI  # noqa: E402
 from helper_func.llm_agent_API import LLMAPI, _attach_image, model_billing, provider_billing, usage_numbers  # noqa: E402
+from helper_func.moderation import ActionState, PendingMessageManager, TrimedResponse  # noqa: E402
 from helper_func.turn_trace import TraceRecorder, TurnTrace  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.utilFunc import UserDict  # noqa: E402
 from persona_db.DatabaseModels import (  # noqa: E402

@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from cog_dev.moderation import ActionState
+from helper_func.moderation import ActionState
 from helper_func.turn_trace import TraceRecorder
 
 if TYPE_CHECKING:
@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
     from fastapi import WebSocket
 
-    from cog_dev.moderation import PendingMessageManager
+    from helper_func.moderation import PendingMessageManager
     from webui.store import MemoryBackend
 
 # Host headers the dashboard answers to. There is no login, so it must stay unreachable from other machines and

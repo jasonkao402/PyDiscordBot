@@ -19,10 +19,10 @@ import os
 import sys
 import threading
 
-from cog_dev import moderation
-from cog_dev.moderation import PendingMessageManager
 from config_loader import cfg
+from helper_func import moderation
 from helper_func.chat_context_manager import ChatContextManager
+from helper_func.moderation import PendingMessageManager
 from helper_func.turn_trace import TraceRecorder
 from helper_func.utilFunc import UserDict
 from persona_db.DatabaseModels import SHARED_SUBJECT, user_subject

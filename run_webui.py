@@ -16,8 +16,8 @@ import signal
 
 import uvicorn
 
-from cog_dev.moderation import TIME_WINDOW, PendingMessageManager
 from config_loader import cfg
+from helper_func.moderation import TIME_WINDOW, PendingMessageManager
 from helper_func.turn_trace import TraceRecorder
 from persona_db.PersonaDatabase import DB_DEFAULT_PATH
 from webui.app import create_app
