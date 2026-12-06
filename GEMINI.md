@@ -14,7 +14,7 @@
 
 ## 2. Safety, Privacy & Cost Boundaries
 
-- **Never read or modify real chat databases** (`llm_character_cards.db`). Always test against `:memory:` or synthetic temp DBs built with `seed_test_persona.py` (which refuses to touch DBs with non-test personas).
+- **Never read or modify real chat databases** (`llm_character_cards.db`). Always test against `:memory:` or synthetic temp DBs built with `scripts/seed_test_persona.py` (which refuses to touch DBs with non-test personas).
 - **Never make paid LLM API calls without explicit owner approval.**
 - **Local Jev** in the dev container is free and reachable at `http://host.docker.internal:8017` (`model = "jev-latest"`, see `jev_curl`). Remember `compression=False` for `AsyncTypeSafeClient` and pass a non-empty `api_key` (e.g. `"local"`).
 
@@ -37,7 +37,7 @@
   - WebUI running, **0 browser tabs on `/ws`** → WebUI immediately returns `send` (**0 s bypass**).
   - Browser tab connected on `/ws` → enters moderation queue (Send / Hold / Edit / Reject).
   - WebUI drops *mid-moderation* → **fail-closed (`REJECTED`)** by default so a HELD reply is never accidentally sent.
-- Keep `webui_dev.py` and `headless_runner.py` working in-process.
+- Keep `scripts/webui_dev.py` and `scripts/headless_runner.py` working in-process (run them as `python -m scripts.<name>` from the repo root).
 
 ### Memory Hierarchy
 - Layers: `chat_interactions` (transcripts) → `memory_notes` → `memory_pages` → injected context (`memory_index` in cacheable system prompt, speaker page in depth 0).
@@ -57,7 +57,7 @@
 
 ## 5. Dev Container & Verification
 
-- **Offline test suite**: `.venv/bin/python -m unittest memory_unittest db_unittest webui_unittest` (currently 174 tests; `db_unittest.py::test_list_visible_for_user` has a known millisecond timestamp flake).
+- **Offline test suite**: `.venv/bin/python -m unittest discover -s tests -t .` (currently 177 tests).
 - **Lint**: run `.venv/bin/ruff check <modified files>` before finishing; keep all added/edited lines warning-free.
-- **No `config/config.toml` in dev container**: call `fake_config.install()` before importing modules that read config at import time (`llm_agent_API`, `jev_API`, `setup_bot`).
+- **No `config/config.toml` in dev container**: call `tests.fake_config.install()` before importing modules that read config at import time (`llm_agent_API`, `jev_API`, `setup_bot`).
 - **`.venv` isolation**: the container's `.venv` is a named Docker volume separate from host WSL; never patch third-party files under `.venv/lib/` (handle library quirks in repo code, e.g. `warnings.catch_warnings()` around `import jieba` in `helper_func/long_term_memory.py`).
