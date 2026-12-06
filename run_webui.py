@@ -1,7 +1,7 @@
 """Standalone dashboard & memory editor server (decoupled from the Discord bot process).
 
     uv run python run_webui.py
-    uv run python run_webui.py --db ./llm_character_cards.db --port 8070
+    uv run python run_webui.py --db config/llm_character_cards.db --port 8070
 
 * Works even when setup_bot.py is stopped: browse/edit memory pages, version history, notes, search probe, and usage.
 * When setup_bot.py IS running alongside it, the bot pushes live turn traces here and delegates moderation here

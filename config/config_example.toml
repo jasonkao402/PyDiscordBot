@@ -14,7 +14,7 @@ preload = [
 ]
 
 [database]
-path = "llm_character_cards.db"
+path = "config/llm_character_cards.db"
 
 [webui]
 host = "localhost"

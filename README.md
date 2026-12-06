@@ -65,7 +65,7 @@ Every other option is commented in the example file. The config file is git-igno
 uv run python setup_bot.py     # Discord bot (runs on its own; 0 s moderation delay when WebUI is off)
 uv run python run_webui.py     # Optional standalone dashboard & memory editor at http://localhost:8070
 ```
-The console prints `Bot is online as …`. The SQLite database (`llm_character_cards.db`, WAL mode) is created on first start and migrates itself in later versions, so back it up before upgrading. You can start, stop, or restart `setup_bot.py` and `run_webui.py` independently.
+The console prints `Bot is online as …`. The SQLite database (`config/llm_character_cards.db`, WAL mode; set by `[database] path`) is created on first start and migrates itself in later versions, so back it up before upgrading. You can start, stop, or restart `setup_bot.py` and `run_webui.py` independently.
 
 ### 6. Say hi
 In one of the allowed channels:
@@ -208,7 +208,7 @@ A standalone developer monitor and memory/persona editor that runs in its own pr
 
 ```sh
 uv run python run_webui.py                                      # uses config.toml defaults
-uv run python run_webui.py --db ./llm_character_cards.db --port 8070 --window 6
+uv run python run_webui.py --db config/llm_character_cards.db --port 8070 --window 6
 ```
 
 It has four parts:

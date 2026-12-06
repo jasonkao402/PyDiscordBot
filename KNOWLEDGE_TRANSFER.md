@@ -147,7 +147,7 @@ _Last updated 2026-12-06 · verified against the codebase. Collaboration habits,
   - Runtime, unchanged: entry points `setup_bot.py` / `run_webui.py`, `config_loader.py`, and the packages `cog/`, `helper_func/` (now also `moderation.py`), `persona_db/`, `webui/`, `config/`.
   - `tests/`: `test_*.py` plus the test doubles `fake_config.py` / `fake_llm.py`. `scripts/`: hand-run CLIs (`seed_test_persona`, `headless_runner`, `webui_dev`, `backfill_memory_pages`, `provider_probe` (ex `helper_func/probe.py`), `jev_scoring` / `jev_postprocess`, `peek_screen/`). `docs/`: notes. `output/` (gitignored): `jev/`, `provider_survey/`.
   - Light-touch on purpose (owner, 12-06): a `src/` package layout was rejected because it would rename every import and the cog extension names in `[discord_bot] preload` for an app, not a library.
-  - The real DB stays at the root (`[database] path`); moving it is the owner's call.
+  - The real DB lives in `config/llm_character_cards.db` (owner, 12-06; `[database] path` and `DB_DEFAULT_PATH`), next to the other gitignored local state (`config/.gitignore` ignores everything but the example).
 
 ## 5. Current state
 **Works:**
