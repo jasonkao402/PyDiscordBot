@@ -73,7 +73,7 @@ ignore = [
   "missing-type-args",  # Missing type annotation for *args
   "missing-type-kwargs",  # Missing type annotation for **kwargs
   "missing-return-type-special-method",  # Missing return type for special method
-  "missing-return-type-undocumented-public-function",  # Missing return type for undocumented public function
+  "missing-return-type-public-function",  # Missing return type for undocumented public function
 
   # Refactor related ignores
   "complex-structure",    # Function is too complex
