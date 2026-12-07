@@ -16,6 +16,7 @@ from helper_func.chat_context_manager import ChatContextManager
 from helper_func.turn_trace import TraceRecorder
 from helper_func.webui_bridge import WebUIBridge
 
+discord.VoiceClient.warn_nacl = False
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("setup_bot")
 
@@ -83,7 +84,8 @@ class MyBot(commands.Bot):
         else:
             cmds = await self.tree.sync()
 
-        print(f"Synced {len(cmds)} commands: {[c.name for c in cmds]}")
+        print(f"Synced {len(cmds)} commands")
+        # print(f"Synced {len(cmds)} commands: {[c.name for c in cmds]}")
 
     async def setup_hook(self):
         # 1. Attach shared state singleton
