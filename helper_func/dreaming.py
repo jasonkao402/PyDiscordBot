@@ -27,7 +27,7 @@ from helper_func.memory_page_format import (
     strip_markers,
     with_marker,
 )
-from persona_db.DatabaseModels import SHARED_SUBJECT
+from persona_db.DatabaseModels import ORIGIN_PROACTIVE, SHARED_SUBJECT
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -264,10 +264,12 @@ def _render_inputs(
         else:
             who = ci.user_display_name or user_names.get(ci.user_uid) or f"User{ci.user_uid % 10000}"
             ref = ref_of(ci.user_uid)
-        line = (
-            f"[{(ci.created_at or '')[:16].replace('T', ' ')}] {who}（{ref}）：{_clip(ci.user_prompt, turn_chars)}\n"
-            f"  {persona_name}：{_clip(ci.main_content, turn_chars)}"
-        )
+        stamp = f"[{(ci.created_at or '')[:16].replace('T', ' ')}]"
+        if ci.origin == ORIGIN_PROACTIVE:  # the persona spoke first: the prompt is a synthetic line, not the user's
+            line = f"{stamp} {_clip(ci.user_prompt, turn_chars)}（對象：{who}（{ref}））\n"
+        else:
+            line = f"{stamp} {who}（{ref}）：{_clip(ci.user_prompt, turn_chars)}\n"
+        line += f"  {persona_name}：{_clip(ci.main_content, turn_chars)}"
         hints = []
         if jev_hint_memorable is not None and (ci.jev_memorable or 0) >= jev_hint_memorable:
             hints.append("可能值得記住")

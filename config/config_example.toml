@@ -106,6 +106,25 @@ passive_jitter_seconds = 60       # plus up to this many random seconds, so it d
 passive_flush_count = 5           # passive: answer early once this many messages are waiting
 max_batch = 10                    # at most this many messages in one turn; the rest become the next turn
 
+[proactive]
+# Personas starting conversations (helper_func/proactive.py). Needs both switches: /proactive persona on (owner or
+# admin) and /proactive me on (each user). Code finds a reason first (a date near today in the user's memory page,
+# or matching news from [rss]); no reason = no LLM call. The model may answer SKIP, which is not a try.
+enabled = false
+check_minutes = 5
+start_hours = 12                  # first interval between proactive messages
+min_hours = 2                     # an answer (the user @mentions the persona within reply_window_hours) shortens
+step_hours = 2                    #   the interval by step_hours, down to min_hours
+max_hours = 72                    # silence doubles it, up to max_hours
+max_tries = 3                     # this many ignored in a row: stop until the user talks to the persona again
+reply_window_hours = 6
+min_idle_minutes = 60             # never interrupt a user who mentioned the persona this recently
+quiet_hours = ["00:00", "09:00"]  # Taiwan time; nothing is sent in between
+date_window_days = 1              # "a date near today": within this many days
+news_days = 3                     # only news this recent
+news_min_score = 3.0              # BM25 of the user's 興趣與娛樂 / 工作與技術 entries against one news item
+max_per_tick = 2                  # LLM calls per check at most
+
 [prompt_template]
 # Optional overrides; defaults live in helper_func/long_term_memory.py (memory_rules)
 # and helper_func/dreaming.py (dream / dream_ops; placeholders: {persona} {today} {page_chars} {sections} {rules_limit}).

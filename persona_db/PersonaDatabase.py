@@ -4,7 +4,7 @@ import sqlite3
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
-from persona_db.ChatFlowRepository import PERSONA_COLUMNS, USER_COLUMNS, ChatFlowRepository, MailItem
+from persona_db.ChatFlowRepository import PERSONA_COLUMNS, USER_COLUMNS, ChatFlowRepository, MailItem, ProactiveState
 from persona_db.ChatInteractionRepository import MIGRATION_COLUMNS as CHAT_MIGRATION_COLUMNS
 from persona_db.ChatInteractionRepository import ChatInteractionRepository
 from persona_db.DatabaseModels import (
@@ -37,6 +37,7 @@ __all__ = [
     "DedupeLogRow",
     "FeedItem",
     "MailItem",
+    "ProactiveState",
     "FeedState",
     "DiscordUser",
     "MemoryNote",
@@ -569,6 +570,30 @@ class PersonaDatabase:
         with self.transaction():
             return self.chat_flow.purge_processed_before(cutoff_iso)
 
+    def last_mail_at(self, persona_uid: int, user_uid: int) -> str | None:
+        return self.chat_flow.last_mail_at(persona_uid, user_uid)
+
+    def proactive_targets(self) -> list[tuple[int, int, int]]:
+        return self.chat_flow.proactive_targets()
+
+    def get_proactive_state(self, user_uid: int, persona_uid: int) -> ProactiveState | None:
+        return self.chat_flow.get_proactive_state(user_uid, persona_uid)
+
+    def save_proactive_state(self, state: ProactiveState) -> None:
+        with self.transaction():
+            self.chat_flow.save_proactive_state(state)
+
+    def offered_reasons(self, user_uid: int, persona_uid: int) -> set[str]:
+        return self.chat_flow.offered_reasons(user_uid, persona_uid)
+
+    def mark_offered(self, user_uid: int, persona_uid: int, keys: Iterable[str]) -> None:
+        with self.transaction():
+            self.chat_flow.mark_offered(user_uid, persona_uid, keys)
+
+    def purge_offered_reasons(self, cutoff_iso: str) -> int:
+        with self.transaction():
+            return self.chat_flow.purge_offered_before(cutoff_iso)
+
     def get_persona_flow(self, persona_uid: int) -> tuple[str, bool]:
         return self.chat_flow.get_persona_flow(persona_uid)
 
@@ -611,6 +636,7 @@ class PersonaDatabase:
         with self.transaction():
             page_deleted = self.memory_pages.delete(persona_uid, user_subject(user_uid))
             notes_deleted = self.memory_notes.delete_for_user(persona_uid, user_uid)
+            self.chat_flow.forget_user(persona_uid, user_uid)
         return page_deleted, notes_deleted
 
     # ------------------------------------------------------------------ LLM usage counters

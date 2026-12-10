@@ -10,7 +10,7 @@ if TYPE_CHECKING:
 
 _COLUMNS = (
     "msg_uid, user_uid, persona_uid, created_at, is_memorized, main_content, summary, user_prompt, "
-    "user_internal_name, user_display_name, jev_intent, jev_topic, jev_memorable, jev_impact, participant_uids"
+    "user_internal_name, user_display_name, jev_intent, jev_topic, jev_memorable, jev_impact, participant_uids, origin"
 )
 
 # Columns added after the original schema; applied with PersonaDatabase._ensure_column
@@ -26,6 +26,7 @@ MIGRATION_COLUMNS: dict[str, str] = {
     "consolidated_at": "TEXT DEFAULT NULL",
     # a mailbox batch with several speakers: every sender in order (user_uid is the first); NULL = one speaker
     "participant_uids": "TEXT DEFAULT NULL",
+    "origin": "TEXT DEFAULT NULL",  # ORIGIN_PROACTIVE when the persona started the conversation
 }
 
 
@@ -46,6 +47,7 @@ def _chat_interaction_from_row(row: tuple) -> ChatInteraction:
         jev_memorable=row[12],
         jev_impact=row[13],
         participant_uids=split_uid_list(row[14]) if row[14] else [],
+        origin=row[15],
     )
 
 class ChatInteractionRepository(SQLiteRepository):
@@ -96,7 +98,7 @@ class ChatInteractionRepository(SQLiteRepository):
         """Persist the exact ChatInteraction object that lives in session memory (single msg_uid source)."""
         with self.connection() as conn:
             cursor = conn.execute(
-                f"INSERT INTO chat_interactions ({_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                f"INSERT INTO chat_interactions ({_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     ci.msg_uid,
                     ci.user_uid,
@@ -113,6 +115,7 @@ class ChatInteractionRepository(SQLiteRepository):
                     ci.jev_memorable,
                     ci.jev_impact,
                     join_uid_list(ci.participant_uids) if len(ci.participant_uids) > 1 else None,
+                    ci.origin,
                 ),
             )
             return cursor.rowcount > 0

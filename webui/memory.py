@@ -146,6 +146,7 @@ async def list_personas(state: StateDep) -> list[dict]:
         "dream": state.dream_status(p.uid),
         "last_interaction": p.last_interaction_recv_at,
         "reply_mode": state.db.get_persona_flow(p.uid)[0],
+        "proactive": state.db.get_persona_flow(p.uid)[1],
     } for p in state.db.list_all_personas()]
 
 
@@ -403,7 +404,9 @@ async def preview_prompt(pid: int, body: PromptPreviewRequest, state: StateDep) 
             continue
         who = ci.user_display_name or state.user_name(ci.user_uid)
         stamp = (ci.created_at or "")[:16].replace("T", " ")
-        user_text = f"{ci.user_display_name} said {ci.user_prompt}" if ci.user_display_name else ci.user_prompt
+        # same as LLMAPI.expand_chat_interaction_to_messages: batches and proactive turns are shown as stored
+        raw = ci.raw_prompt or not ci.user_display_name
+        user_text = ci.user_prompt if raw else f"{ci.user_display_name} said {ci.user_prompt}"
         messages.extend((
             {
                 "role": "user",

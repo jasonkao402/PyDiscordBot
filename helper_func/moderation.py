@@ -31,6 +31,7 @@ class TrimedResponse:
     # (tool name, arguments, result preview) for each tool call made while producing this response
     tool_log: list[tuple[str, dict, str]] = field(default_factory=list)
     rejected: bool = False  # True when an admin rejected it in the moderation web UI
+    skipped: bool = False  # a proactive turn where the model chose to say nothing (SKIP); never moderated
 
     def __str__(self):
         return f"Response:\n{self.response_text}\nThinking:\n{self.thinking_content}\nTokens:\n{' '.join(f'{k}: {v}' for k, v in self.token_usage.items())}"

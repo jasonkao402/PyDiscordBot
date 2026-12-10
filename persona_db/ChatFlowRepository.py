@@ -24,6 +24,9 @@ USER_COLUMNS = {
     "proactive_opt_in": "INTEGER NOT NULL DEFAULT 0",
 }
 
+_PROACTIVE_COLUMNS = ("user_uid, persona_uid, interval_hours, next_at, ignored, pending_since, pending_msg_uid, "
+                      "stopped, last_sent_at")
+
 _MAIL_COLUMNS = ("item_uid, persona_uid, channel_id, user_uid, user_name, display_name, discord_msg_id, content, "
                  "image_url, created_at")
 
@@ -42,6 +45,21 @@ class MailItem:
     content: str
     image_url: str | None  # first image attachment (downloaded when the batch is answered)
     created_at: str
+
+
+@dataclass
+class ProactiveState:
+    """Backoff of proactive messages from one persona to one user (helper_func/proactive.py)."""
+
+    user_uid: int
+    persona_uid: int
+    interval_hours: float
+    next_at: str  # ISO; no proactive message before this
+    ignored: int = 0  # proactive messages ignored in a row
+    pending_since: str | None = None  # a sent message still waiting for an answer
+    pending_msg_uid: int | None = None
+    stopped: bool = False  # max_tries ignored in a row: wait until the user talks to the persona again
+    last_sent_at: str | None = None
 
 
 class ChatFlowRepository(SQLiteRepository):
@@ -66,6 +84,35 @@ class ChatFlowRepository(SQLiteRepository):
             """
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_mailbox_pending ON mailbox (processed_at, persona_uid, channel_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_mailbox_speaker ON mailbox (persona_uid, user_uid, created_at)")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS proactive_state (
+                user_uid INTEGER NOT NULL,
+                persona_uid INTEGER NOT NULL,
+                interval_hours REAL NOT NULL,
+                next_at TEXT NOT NULL,
+                ignored INTEGER NOT NULL DEFAULT 0,
+                pending_since TEXT DEFAULT NULL,
+                pending_msg_uid INTEGER DEFAULT NULL,
+                stopped INTEGER NOT NULL DEFAULT 0,
+                last_sent_at TEXT DEFAULT NULL,
+                PRIMARY KEY (user_uid, persona_uid)
+            )
+            """
+        )
+        # reasons already used (or skipped) for a proactive message: each one is offered once
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS proactive_offered (
+                user_uid INTEGER NOT NULL,
+                persona_uid INTEGER NOT NULL,
+                reason_key TEXT NOT NULL,
+                offered_at TEXT NOT NULL,
+                PRIMARY KEY (user_uid, persona_uid, reason_key)
+            )
+            """
+        )
 
     # ---------------------------------------------------------------- mailbox
 
@@ -161,3 +208,63 @@ class ChatFlowRepository(SQLiteRepository):
     def set_proactive_opt_in(self, user_uid: int, opt_in: bool) -> None:
         with self.connection() as conn:
             conn.execute("UPDATE discord_users SET proactive_opt_in = ? WHERE user_uid = ?", (int(opt_in), user_uid))
+
+    # ---------------------------------------------------------------- proactive messages
+
+    def last_mail_at(self, persona_uid: int, user_uid: int) -> str | None:
+        """When the user last @mentioned the persona (anywhere), as ISO; None when never (or purged)."""
+        with self.connection() as conn:
+            row = conn.execute("SELECT MAX(created_at) FROM mailbox WHERE persona_uid = ? AND user_uid = ?",
+                               (persona_uid, user_uid)).fetchone()
+        return row[0] if row else None
+
+    def proactive_targets(self) -> list[tuple[int, int, int]]:
+        """(user_uid, persona_uid, channel_id): users who opted in, whose selected persona may start
+        conversations, and who have talked to a persona somewhere (their last channel)."""
+        with self.connection() as conn:
+            return [(int(u), int(p), int(c)) for u, p, c in conn.execute(
+                """
+                SELECT u.user_uid, u.selected_persona_uid, u.last_channel_id
+                FROM discord_users u JOIN personas p ON p.uid = u.selected_persona_uid
+                WHERE u.proactive_opt_in = 1 AND u.last_channel_id IS NOT NULL AND p.proactive = 1
+                ORDER BY u.user_uid
+                """).fetchall()]
+
+    def get_proactive_state(self, user_uid: int, persona_uid: int) -> ProactiveState | None:
+        with self.connection() as conn:
+            row = conn.execute(f"SELECT {_PROACTIVE_COLUMNS} FROM proactive_state WHERE user_uid = ? AND persona_uid = ?",
+                               (user_uid, persona_uid)).fetchone()
+        if not row:
+            return None
+        return ProactiveState(int(row[0]), int(row[1]), float(row[2]), row[3], int(row[4]), row[5], row[6],
+                              bool(row[7]), row[8])
+
+    def save_proactive_state(self, st: ProactiveState) -> None:
+        with self.connection() as conn:
+            conn.execute(
+                f"INSERT OR REPLACE INTO proactive_state ({_PROACTIVE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (st.user_uid, st.persona_uid, st.interval_hours, st.next_at, st.ignored, st.pending_since,
+                 st.pending_msg_uid, int(st.stopped), st.last_sent_at),
+            )
+
+    def offered_reasons(self, user_uid: int, persona_uid: int) -> set[str]:
+        with self.connection() as conn:
+            return {r[0] for r in conn.execute(
+                "SELECT reason_key FROM proactive_offered WHERE user_uid = ? AND persona_uid = ?",
+                (user_uid, persona_uid)).fetchall()}
+
+    def mark_offered(self, user_uid: int, persona_uid: int, keys: Iterable[str]) -> None:
+        now = iso_timestamp()
+        with self.connection() as conn:
+            conn.executemany(
+                "INSERT OR IGNORE INTO proactive_offered (user_uid, persona_uid, reason_key, offered_at) "
+                "VALUES (?, ?, ?, ?)", [(user_uid, persona_uid, key, now) for key in keys])
+
+    def purge_offered_before(self, cutoff_iso: str) -> int:
+        with self.connection() as conn:
+            return conn.execute("DELETE FROM proactive_offered WHERE offered_at < ?", (cutoff_iso,)).rowcount
+
+    def forget_user(self, persona_uid: int, user_uid: int) -> None:
+        with self.connection() as conn:
+            for table in ("proactive_state", "proactive_offered"):
+                conn.execute(f"DELETE FROM {table} WHERE user_uid = ? AND persona_uid = ?", (user_uid, persona_uid))

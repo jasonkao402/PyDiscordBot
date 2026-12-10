@@ -576,12 +576,15 @@ class ChatContextManager:
         image_mime: str = "image/jpeg",
         stored_prompt: str | None = None,
         participants: Sequence[UserDict] = (),
+        proactive: bool = False,
     ) -> TrimedResponse:
         """One persona reply with the memory hierarchy wired in. Persists the turn (and notes) on success.
 
         `participants`: every speaker of a mailbox batch in order (the first is `user_dict`); with several,
-        `content` is already "A said …\nB said …". Every turn, failed ones included, leaves a trace in
-        `self.traces` for the dashboard.
+        `content` is already "A said …\nB said …". `proactive`: the persona starts the conversation with
+        `user_dict` (helper_func/proactive.py): `content` is the instruction, `stored_prompt` the synthetic line
+        kept in history, and a SKIP answer returns `skipped` with nothing stored. Every turn, failed ones included,
+        leaves a trace in `self.traces` for the dashboard.
         """
         msg_uid = time_ns()
         trace = self.traces.start(
@@ -591,7 +594,7 @@ class ChatContextManager:
         try:
             response = await self._chat(persona, user_dict, content, image_b64=image_b64, image_mime=image_mime,
                                         stored_prompt=stored_prompt, msg_uid=msg_uid, trace=trace,
-                                        participants=participants)
+                                        participants=participants, proactive=proactive)
         except BaseException as e:  # incl. cancellation: the trace must not stay "running" forever
             self.traces.finish(trace, "error", error=f"{type(e).__name__}: {e}")
             raise
@@ -611,6 +614,7 @@ class ChatContextManager:
         msg_uid: int,
         trace: TurnTrace,
         participants: Sequence[UserDict] = (),
+        proactive: bool = False,
     ) -> TrimedResponse:
         self.ensure_session(persona.uid)
         people = list(participants) or [user_dict]
@@ -640,6 +644,7 @@ class ChatContextManager:
             trace=trace,
             inline_tools=INLINE_TOOLS if mem_cfg("remember_inline", True) else frozenset(),
             participant_uids=[p.uid for p in people] if len(people) > 1 else None,
+            proactive=proactive,
         )
         ci = response.interaction
         if response._code != 200 or ci is None:
@@ -649,8 +654,9 @@ class ChatContextManager:
             print(f"Failed to save chat interaction {ci.msg_uid}")
         for note, person in tool_session.notes if tool_session else []:
             self.db.create_memory_note(persona.uid, person.uid, note, source_msg_uid=ci.msg_uid)
-        for person in people:
-            self.db.increment_interaction_count(persona.uid, person.uid)
+        if not proactive:  # counts turns the user started
+            for person in people:
+                self.db.increment_interaction_count(persona.uid, person.uid)
         return response
 
     async def analyze_turn(self, persona: Persona, user_dict: UserDict, ci: ChatInteraction) -> dict | None:
