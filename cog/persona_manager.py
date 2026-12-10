@@ -181,7 +181,7 @@ class PersonaManagerCog(commands.Cog):
             SetNameModal(self._on_setname_submit, current_name, current_desc)
         )
 
-    async def _on_setname_submit(self, interaction: Interaction, name: str, description: str):
+    async def _on_setname_submit(self, interaction: Interaction, name: str, description: str) -> None:
         user_id = interaction.user.id
 
         # Empty field -> reset that field to its default (NULL description, not the string "None")
