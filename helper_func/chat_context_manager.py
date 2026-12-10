@@ -14,24 +14,26 @@ from time import time_ns
 from typing import TYPE_CHECKING, Any
 
 from config_loader import cfg
+from helper_func.dreaming import (
+    DEFAULT_DREAM_OPS_SYSTEM,
+    DEFAULT_DREAM_SYSTEM,
+    FIXED_DREAM_SECTIONS,
+    build_dream_ops_prompt,
+    build_dream_prompt,
+    parse_dream_ops_output,
+    parse_dream_output,
+    render_template,
+)
 from helper_func.jev_API import JevAPI
 from helper_func.llm_agent_API import LLMAPI, provider_model
 from helper_func.long_term_memory import (
-    DEFAULT_DREAM_OPS_SYSTEM,
-    DEFAULT_DREAM_SYSTEM,
     DEFAULT_MEMORY_RULES,
-    FIXED_DREAM_SECTIONS,
     MemoryRetriever,
     SearchHit,
-    build_dream_ops_prompt,
-    build_dream_prompt,
     format_hits,
     jev_says_duplicate,
     normalize,
     note_coverage,
-    parse_dream_ops_output,
-    parse_dream_output,
-    render_template,
     split_page_entries,
 )
 from helper_func.prompt_preset import PromptLayout, build_layout, volatile_placeholders

@@ -290,7 +290,8 @@ Run everything from the repository root: `config/config.toml` and the default da
 | `cog/` | Discord commands. `llm_chat.py`: chatting and memory commands. `llm_debug.py`: admin commands. `persona_manager.py`: persona commands. `archive/`: old, unused cogs |
 | `helper_func/chat_context_manager.py` | Shared state, one chat turn, dreaming (`ops` / `rewrite`), usage counters |
 | `helper_func/llm_agent_API.py` | OpenAI-compatible client pools, the tool-call loop, the session window |
-| `helper_func/long_term_memory.py` | Search (BM25 + grep + RRF), incremental `ops` & full-page `rewrite` dream prompts/parsers |
+| `helper_func/long_term_memory.py` | Search (BM25 + grep + RRF), memory-tool rules, note-dedupe helpers |
+| `helper_func/dreaming.py` | Incremental `ops` & full-page `rewrite` dream prompts and fail-closed parsers |
 | `helper_func/prompt_preset.py` | Prompt layout (cache-friendly order, depth 0, labelled preview segments) |
 | `helper_func/turn_trace.py` | Per-turn traces for the dashboard (local + remote ingestion) |
 | `helper_func/webui_bridge.py` | Bot → WebUI HTTP bridge (`RemotePendingMessageManager` + best-effort trace/status push) |

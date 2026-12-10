@@ -21,6 +21,7 @@ from tests import fake_config
 fake_config.install()
 
 from cog.llm_chat import turn_debug_lines  # ruff: ignore[module-import-not-at-top-of-file]
+from helper_func import dreaming  # noqa: E402
 from helper_func import long_term_memory as ltm  # noqa: E402
 from helper_func import moderation  # noqa: E402
 from helper_func.chat_context_manager import ChatContextManager  # noqa: E402
@@ -154,18 +155,18 @@ class TestDreamParsing(unittest.TestCase):
 {"pages": [{"subject": "user:5", "content": "# 石蓮：學生"}, {"subject": "user:999", "content": "unseen"}, "junk"],
  "notes": [{"note_id": 1, "verdict": "rejected", "reason": "對話裡沒有提到"}]}
 ```"""
-        plan = ltm.parse_dream_output(text, {"shared", "user:5"}, {1, 2})
+        plan = dreaming.parse_dream_output(text, {"shared", "user:5"}, {1, 2})
         self.assertIsNotNone(plan)
         self.assertEqual(plan.pages, [("user:5", "# 石蓮：學生")])  # user:999 was never shown -> dropped
         self.assertEqual(plan.verdicts[0], (1, False, "對話裡沒有提到"))
         self.assertEqual(plan.verdicts[1][0:2], (2, True))  # unmentioned note -> integrated
 
     def test_garbage_returns_none(self):
-        self.assertIsNone(ltm.parse_dream_output("I cannot do that.", {"shared"}, set()))
-        self.assertIsNone(ltm.parse_dream_output('{"pages": "oops"}', {"shared"}, set()))
+        self.assertIsNone(dreaming.parse_dream_output("I cannot do that.", {"shared"}, set()))
+        self.assertIsNone(dreaming.parse_dream_output('{"pages": "oops"}', {"shared"}, set()))
 
     def test_page_is_capped_at_line_boundary(self):
-        plan = ltm.parse_dream_output(
+        plan = dreaming.parse_dream_output(
             json.dumps({"pages": [{"subject": "shared", "content": "# 標題\n- 第一條\n- 第二條很長很長"}]}),
             {"shared"}, set(), max_page_chars=12,
         )
@@ -181,7 +182,7 @@ class TestDreamParsing(unittest.TestCase):
             "## 工作與技術\n"
             "- 正在開發 PyDiscordBot（2026-03，對話，已確認）"
         )
-        numbered = ltm.render_numbered_page(existing)
+        numbered = dreaming.render_numbered_page(existing)
         self.assertIn("[title] # 小明：學生", numbered)
         self.assertIn("[1] 住在台灣", numbered)
         self.assertIn("[3] 正在開發 PyDiscordBot", numbered)
@@ -195,7 +196,7 @@ class TestDreamParsing(unittest.TestCase):
             ],
             "notes": [{"note_id": 1, "verdict": "integrated", "reason": "ok"}],
         }, ensure_ascii=False)
-        plan = ltm.parse_dream_ops_output(
+        plan = dreaming.parse_dream_ops_output(
             out, pages={"user:5": existing, "shared": None}, allowed_subjects={"user:5", "shared"}, note_uids={1},
         )
         self.assertIsNotNone(plan)
@@ -216,7 +217,7 @@ class TestDreamParsing(unittest.TestCase):
             [{"subject": "user:5", "op": "delete", "id": 1}, {"subject": "user:5", "op": "replace", "id": 1, "text": "x"}],
             [{"subject": "user:5", "op": "bogus", "id": 1}],
         ):
-            bad = ltm.parse_dream_ops_output(
+            bad = dreaming.parse_dream_ops_output(
                 json.dumps({"ops": bad_ops, "notes": []}),
                 pages={"user:5": existing}, allowed_subjects={"user:5"}, note_uids=set(),
             )
@@ -229,7 +230,7 @@ class TestDreamParsing(unittest.TestCase):
             ChatInteraction(2, 5, 1, user_prompt="不要叫我主人", main_content="好的", user_display_name="石蓮",
                             jev_memorable=0.9, jev_impact=1.9, jev_intent="directive"),
         ]
-        prompt = ltm.build_dream_prompt(persona_name="哈基亞", pages={"shared": ("共用", None)}, notes=[],
+        prompt = dreaming.build_dream_prompt(persona_name="哈基亞", pages={"shared": ("共用", None)}, notes=[],
                                         turns=turns, user_names={5: "石蓮"})
         self.assertIn("我下週三期中考", prompt)  # low-scored turn is still shown: Jev never filters
         self.assertIn("使用者在糾正或定規則", prompt)
@@ -239,17 +240,17 @@ class TestDreamParsing(unittest.TestCase):
         turns = [ChatInteraction(10, 5, 1, user_prompt="嗨", main_content="嗨", user_display_name="石蓮")]
         notes = [MemoryNote(1, 1, 5, "本輪記下的", source_msg_uid=10), MemoryNote(2, 1, None, "[舊版 /memo 摘要] 搬家"),
                  MemoryNote(3, 1, 5, "之前記下的", source_msg_uid=3)]
-        prompt = ltm.build_dream_prompt(persona_name="哈基亞", pages={}, notes=notes, turns=turns, user_names={5: "石蓮"})
+        prompt = dreaming.build_dream_prompt(persona_name="哈基亞", pages={}, notes=notes, turns=turns, user_names={5: "石蓮"})
         self.assertIn("note_id=1（", prompt)
         self.assertRegex(prompt, r"note_id=1[^\n]*來源：本批對話")
         self.assertRegex(prompt, r"note_id=2[^\n]*來源：舊版摘要")
         self.assertRegex(prompt, r"note_id=3[^\n]*來源：較早的對話")
-        self.assertIn("只要不矛盾就納入", ltm.DEFAULT_DREAM_SYSTEM)
-        self.assertIn("腦補", ltm.DEFAULT_DREAM_SYSTEM)
-        self.assertIn("覆寫", ltm.DEFAULT_DREAM_SYSTEM)
+        self.assertIn("只要不矛盾就納入", dreaming.DEFAULT_DREAM_SYSTEM)
+        self.assertIn("腦補", dreaming.DEFAULT_DREAM_SYSTEM)
+        self.assertIn("覆寫", dreaming.DEFAULT_DREAM_SYSTEM)
 
     def test_render_template_leaves_json_braces(self):
-        self.assertEqual(ltm.render_template('{persona} {"a": 1}', persona="哈基亞"), '哈基亞 {"a": 1}')
+        self.assertEqual(dreaming.render_template('{persona} {"a": 1}', persona="哈基亞"), '哈基亞 {"a": 1}')
 
 
 # ---------------------------------------------------------------------- DB layer
