@@ -60,6 +60,12 @@ Fill in at least these values in `config/config.toml`:
 
 Every other option is commented in the example file. The config file is git-ignored; never commit your tokens.
 
+**After every update**, check that your config has the new options:
+```sh
+uv run python -m scripts.check_config    # lists keys missing from config.toml, type differences and stale keys
+```
+It prints key names and types only, never values, so its output is safe to share. It exits with 1 when a key is missing or has another type (`--strict`: also for keys the example doesn't have).
+
 ### 5. Run
 ```sh
 uv run python setup_bot.py     # Discord bot (runs on its own; 0 s moderation delay when WebUI is off)
@@ -284,6 +290,7 @@ Besides chatting, you can type these commands:
 | A custom cog folder is ignored after an upgrade | `[discord_bot] directory` is now `cog_directory` (the default is still `./cog`). |
 | `404 Model not found` | The section's `model` has to match the provider's list exactly. `/refreshmodels` shows the chat provider's list. |
 | `[Jev] disabled` / `Jev analyze_turn skipped` | Harmless if you don't use Jev; set `use_jev = false`. A `415` error from a local Jev server means request compression: leave `compression` unset for local servers. |
+| A new feature does nothing after an update | Its config section is probably missing: run `uv run python -m scripts.check_config`. |
 | Replies feel slow | That's the 6-second moderation wait (see [Moderation](#moderation-web-page)). |
 | A persona "forgot" something | Check `/mymemory` or `/memorypage`, run `/memo`, and look at the dream report in the debug channel. |
 
@@ -316,7 +323,7 @@ Run everything from the repository root: `config/config.toml` and the default da
 | `persona_db/` | SQLite repositories and schema migrations (`DDL.txt` documents the schema) |
 | `webui/` | Dashboard: FastAPI app (`app.py`), standalone `store.py`, `/internal/*` bridge (`internal.py`), live websocket + moderation, `/api/traces`, `/api/health`, `/api/memory` (pages/notes/transcripts/persona editor + prompt preview), static page (`static/`, no build step) |
 | `tests/` | Offline unit tests (`test_memory.py`, `test_db.py`, `test_webui.py`, `test_rss.py`, `test_mailbox.py`, `test_proactive.py`, `test_eval_dedupe.py`) plus `fake_config.py` (fake LLM provider) and `fake_llm.py` (scripted fake OpenAI client) |
-| `scripts/` | Hand-run CLIs: `seed_test_persona.py` (test data), `headless_runner.py` (terminal chat), `webui_dev.py` (dashboard on synthetic data, port 8071), `backfill_memory_pages.py` (history backfill), `provider_probe.py` (provider/model feature survey), `eval_dedupe.py` · `build_dedupe_set.py` (measure the note dedupe thresholds; labeled pairs in `data/`), `jev_scoring.py` · `jev_postprocess.py` (Jev analysis), `peek_screen/` (OBS frame-grid service), `migrate_shared_page.py` (one-time split of old shared pages into the two parts), `stress_shared_dream.py` (shared-page dreaming on synthetic data) |
+| `scripts/` | Hand-run CLIs: `seed_test_persona.py` (test data), `headless_runner.py` (terminal chat), `webui_dev.py` (dashboard on synthetic data, port 8071), `backfill_memory_pages.py` (history backfill), `provider_probe.py` (provider/model feature survey), `eval_dedupe.py` · `build_dedupe_set.py` (measure the note dedupe thresholds; labeled pairs in `data/`), `jev_scoring.py` · `jev_postprocess.py` (Jev analysis), `peek_screen/` (OBS frame-grid service), `migrate_shared_page.py` (one-time split of old shared pages into the two parts), `stress_shared_dream.py` (shared-page dreaming on synthetic data), `check_config.py` (key-tree diff of `config.toml` against the example, no values shown) |
 | `docs/` | Developer notes |
 | `output/` | Script outputs (gitignored) |
 

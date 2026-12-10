@@ -174,7 +174,7 @@ async def fetch_feed(
             if response.is_redirect and (location := response.headers.get("location")):
                 url = urljoin(url, location)
                 continue
-            if response.status_code == httpx.codes.NOT_MODIFIED:
+            if response.status_code == httpx.codes.NOT_MODIFIED.value:
                 return FetchResult(not_modified=True)
             response.raise_for_status()
             body = bytearray()

@@ -237,6 +237,7 @@ _Last updated 2026-12-10 · verified against the codebase. Collaboration habits,
 - **Persona edits in the standalone WebUI:** `persona_cache` lives in bot RAM, so after editing `personas` through `run_webui.py`, run `/clearcache` in Discord if `setup_bot.py` is running.
 - **Prompt invariants:** depth 0 must stay out of stored history, and the system prompt must stay byte-identical between turns. `tests/test_memory.py::test_prefix_is_stable_across_turns_and_speakers` guards this.
 - **Config:**
+  - After pulling or adding options, run `uv run python -m scripts.check_config` (key paths and types only, never values; exit 1 on missing keys or type differences). The owner has lost time more than once to a section that never made it into `config.toml`. When adding an option, add it to `config_example.toml` too, or the check can't see it.
   - In `config.toml`, `model` must come before any `[api_token.<name>.extra_body]` header; after it, TOML reads it as `extra_body.model`.
   - An empty provider `url` used to make the OpenAI SDK send that key to api.openai.com. It now raises; keep that check.
   - Jev and typesafe urls are base urls; the SDK appends `/v1/systemone` itself.
