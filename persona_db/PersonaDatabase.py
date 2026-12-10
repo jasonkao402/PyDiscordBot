@@ -4,6 +4,7 @@ import sqlite3
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
+from persona_db.ChatFlowRepository import PERSONA_COLUMNS, USER_COLUMNS, ChatFlowRepository, MailItem, ProactiveState
 from persona_db.ChatInteractionRepository import MIGRATION_COLUMNS as CHAT_MIGRATION_COLUMNS
 from persona_db.ChatInteractionRepository import ChatInteractionRepository
 from persona_db.DatabaseModels import (
@@ -35,6 +36,8 @@ __all__ = [
     "ChatInteraction",
     "DedupeLogRow",
     "FeedItem",
+    "MailItem",
+    "ProactiveState",
     "FeedState",
     "DiscordUser",
     "MemoryNote",
@@ -78,6 +81,7 @@ class PersonaDatabase:
         self.usage = UsageRepository(self._conn)
         self.dedupe_log = DedupeLogRepository(self._conn)
         self.feeds = FeedRepository(self._conn)
+        self.chat_flow = ChatFlowRepository(self._conn)
 
         self.init_db()
 
@@ -117,12 +121,17 @@ class PersonaDatabase:
             self.usage.create_tables(self._conn)
             self.dedupe_log.create_tables(self._conn)
             self.feeds.create_tables(self._conn)
+            self.chat_flow.create_tables(self._conn)
 
             # Column migrations (safe on both fresh and existing databases)
             self._ensure_column("discord_users", "descr", "TEXT DEFAULT NULL")
             self._ensure_column("personas", "session_reset_msg_uid", "INTEGER DEFAULT 0")
             for column, decl in CHAT_MIGRATION_COLUMNS.items():
                 self._ensure_column("chat_interactions", column, decl)
+            for column, decl in PERSONA_COLUMNS.items():
+                self._ensure_column("personas", column, decl)
+            for column, decl in USER_COLUMNS.items():
+                self._ensure_column("discord_users", column, decl)
 
             self._run_migrations()
 
@@ -537,6 +546,70 @@ class PersonaDatabase:
                 self.memory_notes.set_status(note_uid, NOTE_INTEGRATED if integrated else NOTE_REJECTED, reason)
             self.chat_interactions.mark_memorized_many(consolidated)
 
+    # ------------------------------------------------------------------ mailbox and chat-flow settings
+
+    def add_mail(self, persona_uid: int, channel_id: int, user_uid: int, user_name: str, display_name: str,
+                 discord_msg_id: int | None, content: str, image_url: str | None = None) -> MailItem:
+        with self.transaction():
+            item = self.chat_flow.add(persona_uid, channel_id, user_uid, user_name, display_name, discord_msg_id,
+                                      content, image_url)
+            self.chat_flow.set_last_channel(user_uid, channel_id)
+            return item
+
+    def pending_mail(self, persona_uid: int, channel_id: int, limit: int | None = None) -> list[MailItem]:
+        return self.chat_flow.pending(persona_uid, channel_id, limit)
+
+    def pending_mail_keys(self) -> list[tuple[int, int]]:
+        return self.chat_flow.pending_keys()
+
+    def mark_mail_processed(self, item_uids: Iterable[int]) -> int:
+        with self.transaction():
+            return self.chat_flow.mark_processed(item_uids)
+
+    def purge_processed_mail(self, cutoff_iso: str) -> int:
+        with self.transaction():
+            return self.chat_flow.purge_processed_before(cutoff_iso)
+
+    def last_mail_at(self, persona_uid: int, user_uid: int) -> str | None:
+        return self.chat_flow.last_mail_at(persona_uid, user_uid)
+
+    def proactive_targets(self) -> list[tuple[int, int, int]]:
+        return self.chat_flow.proactive_targets()
+
+    def get_proactive_state(self, user_uid: int, persona_uid: int) -> ProactiveState | None:
+        return self.chat_flow.get_proactive_state(user_uid, persona_uid)
+
+    def save_proactive_state(self, state: ProactiveState) -> None:
+        with self.transaction():
+            self.chat_flow.save_proactive_state(state)
+
+    def offered_reasons(self, user_uid: int, persona_uid: int) -> set[str]:
+        return self.chat_flow.offered_reasons(user_uid, persona_uid)
+
+    def mark_offered(self, user_uid: int, persona_uid: int, keys: Iterable[str]) -> None:
+        with self.transaction():
+            self.chat_flow.mark_offered(user_uid, persona_uid, keys)
+
+    def purge_offered_reasons(self, cutoff_iso: str) -> int:
+        with self.transaction():
+            return self.chat_flow.purge_offered_before(cutoff_iso)
+
+    def get_persona_flow(self, persona_uid: int) -> tuple[str, bool]:
+        return self.chat_flow.get_persona_flow(persona_uid)
+
+    def set_persona_flow(self, persona_uid: int, *, reply_mode: str | None = None,
+                         proactive: bool | None = None) -> bool:
+        with self.transaction():
+            return self.chat_flow.set_persona_flow(persona_uid, reply_mode=reply_mode, proactive=proactive)
+
+    def get_user_flow(self, user_uid: int) -> tuple[int | None, bool]:
+        return self.chat_flow.get_user_flow(user_uid)
+
+    def set_proactive_opt_in(self, user_uid: int, opt_in: bool) -> None:
+        with self.transaction():
+            self.users.create_if_missing(user_uid)
+            self.chat_flow.set_proactive_opt_in(user_uid, opt_in)
+
     # ------------------------------------------------------------------ RSS feeds (external data, not memory)
 
     def add_feed_items(self, feed_name: str, items: Iterable[tuple[str, str, str, str, str | None]]) -> int:
@@ -563,6 +636,7 @@ class PersonaDatabase:
         with self.transaction():
             page_deleted = self.memory_pages.delete(persona_uid, user_subject(user_uid))
             notes_deleted = self.memory_notes.delete_for_user(persona_uid, user_uid)
+            self.chat_flow.forget_user(persona_uid, user_uid)
         return page_deleted, notes_deleted
 
     # ------------------------------------------------------------------ LLM usage counters

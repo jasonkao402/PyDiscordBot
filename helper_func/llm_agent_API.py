@@ -14,7 +14,7 @@ from config_loader import cfg, config_toml
 from helper_func import moderation
 from helper_func.moderation import ActionState, PendingMessage, TrimedResponse
 from helper_func.utilFunc import PlaceholderReplacer, UserDict, wcformat
-from persona_db.DatabaseModels import ChatInteraction
+from persona_db.DatabaseModels import ORIGIN_PROACTIVE, ChatInteraction
 from persona_db.helper_func import iso_timestamp
 
 if TYPE_CHECKING:
@@ -28,6 +28,14 @@ if TYPE_CHECKING:
 
 provider_llm = config_toml["llm_model"].get("provider_llm", "NOT_FOUND")
 round_robin_quota = config_toml["llm_model"].get("round_robin_quota", 50)
+
+
+SKIP_REPLY = "SKIP"  # a proactive turn's "I'd rather not say anything now"
+
+
+def is_skip(content: str, token: str = SKIP_REPLY) -> bool:
+    """The reply is the skip token (possibly decorated: `SKIP`, **SKIP**, SKIP。, "SKIP（理由）")."""
+    return content.strip().lstrip("`*_ ").upper().startswith(token.upper())
 
 
 def session_window() -> tuple[int, int]:
@@ -287,7 +295,7 @@ class LLMAPI:
                 _user_role_name = interaction.user_internal_name or f"User{interaction.user_uid % 10000}"
                 _content = (
                     f"{interaction.user_display_name} said {interaction.user_prompt}"
-                    if interaction.user_display_name
+                    if interaction.user_display_name and not interaction.raw_prompt
                     else interaction.user_prompt
                 )
                 messages.extend(({"role": "user", "content": _content, "name": _user_role_name},
@@ -326,6 +334,7 @@ class LLMAPI:
         moderation_input: str | None = None,
         trace: TurnTrace | None = None,
         inline_tools: frozenset[str] = frozenset(),
+        skip_token: str | None = None,
     ) -> TrimedResponse:
         """
         messages: chat messages (user / assistant)
@@ -341,6 +350,8 @@ class LLMAPI:
         trace: the dashboard's record of this chat turn (requests, tool calls, phase); None for internal calls.
         inline_tools: tools whose result the model never needs (e.g. "remember"). When a response already has
             reply text and only calls these, they run and that text is the answer: no request to read "已記下".
+        skip_token: a reply starting with it means "say nothing" (a proactive turn): returned as `skipped`,
+            never moderated.
         """
         _timestamp = timestamp or time_ns()
         if self.debug_mode:
@@ -457,6 +468,17 @@ class LLMAPI:
                 _code=-1,
             )
 
+        if skip_token and is_skip(content, skip_token):
+            return TrimedResponse(
+                response_text=skip_token,
+                thinking_content=thinking_content,
+                timestamp=_timestamp,
+                token_usage=usage,
+                tool_log=tool_log,
+                _code=-1,
+                skipped=True,
+            )
+
         if moderate:
             if trace:
                 trace.set_phase("moderation")
@@ -539,12 +561,17 @@ class LLMAPI:
         msg_uid: int | None = None,
         trace: TurnTrace | None = None,
         inline_tools: frozenset[str] = frozenset(),
+        participant_uids: list[int] | None = None,
+        proactive: bool = False,
     ) -> TrimedResponse:
         """Get a response from the LLM for a given persona and user prompt (and message context from recent memory).
 
         On success the turn is appended to session memory and returned as `response.interaction`;
         the caller persists that same object, so memory and DB share one msg_uid.
         `stored_prompt` overrides what is remembered as the user's prompt (e.g. "[畫面截圖] ...").
+        `proactive`: the persona starts the conversation. `prompt_str` is an instruction, sent as is (not
+        "<name> said …"); the model may answer SKIP (returned as `skipped`, nothing stored); the turn is
+        stored with `stored_prompt` and origin=proactive.
         `system_prompt` (stable, cache-friendly prefix) and `depth0` (volatile block placed right before the
         user's words in the latest message, never stored in history) come from helper_func.prompt_preset;
         without them the persona card + `memory_context` is used as the system prompt (legacy layout).
@@ -561,7 +588,9 @@ class LLMAPI:
         _debug_user_persona_pair = f"{wcformat(_user_dict.name)}@{persona_name}"
         print(f"{_debug_user_persona_pair}: {prompt_str}\n")
 
-        said = f"{_user_dict.effective_name} said {prompt_str}"
+        # a mailbox batch with several speakers already reads "A said …\nB said …"
+        raw = proactive or bool(participant_uids and len(participant_uids) > 1)
+        said = prompt_str if raw else f"{_user_dict.effective_name} said {prompt_str}"
         latest_prompt = {
             "role": "user",
             "content": f"{depth0}\n\n{said}" if depth0 else said,
@@ -579,9 +608,10 @@ class LLMAPI:
                 tools=tools,
                 tool_executor=tool_executor,
                 timestamp=_timestamp,
-                moderation_input=prompt_str,
+                moderation_input=stored_prompt if proactive and stored_prompt else prompt_str,
                 trace=trace,
                 inline_tools=inline_tools,
+                skip_token=SKIP_REPLY if proactive else None,
             )
         except TimeoutError as e:
             print(f"{_debug_user_persona_pair} API request timed out. Error: {e}")
@@ -612,6 +642,8 @@ class LLMAPI:
             user_prompt=stored_prompt if stored_prompt is not None else prompt_str,
             user_internal_name=_user_dict.role_name,
             user_display_name=_user_dict.effective_name,
+            participant_uids=list(participant_uids or []),
+            origin=ORIGIN_PROACTIVE if proactive else None,
         )
         self._append_session(_persona.uid, interaction)
         response.interaction = interaction

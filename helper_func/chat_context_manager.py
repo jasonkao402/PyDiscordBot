@@ -90,7 +90,10 @@ MEMORY_TOOLS: list[dict] = [
             "description": "寫下一則筆記，之後整理記憶時會納入。使用者要你記住某件事，或某件事明顯值得記住時使用。",
             "parameters": {
                 "type": "object",
-                "properties": {"content": {"type": "string", "description": "要記住的事，寫清楚是誰、什麼事、什麼時候"}},
+                "properties": {
+                    "content": {"type": "string", "description": "要記住的事，寫清楚是誰、什麼事、什麼時候"},
+                    "about": {"type": "string", "description": "這件事是關於誰（名字）。不填就是第一個說話的人"},
+                },
                 "required": ["content"],
             },
         },
@@ -145,25 +148,38 @@ class DreamResult:
 
 class _ToolSession:
     """Executes the persona's memory tools for one chat turn. `remember` notes are buffered and only
-    written if the turn succeeds (a failed/rejected reply must not leave notes behind)."""
+    written if the turn succeeds (a failed/rejected reply must not leave notes behind).
 
-    def __init__(self, ctx: ChatContextManager, persona: Persona, user_dict: UserDict):
-        self.ctx, self.persona, self.user_dict = ctx, persona, user_dict
-        self.notes: list[str] = []
+    `people` are the turn's speakers in order (a mailbox batch may have several); a note belongs to the one its
+    `about` names, else to the first speaker."""
+
+    def __init__(self, ctx: ChatContextManager, persona: Persona, people: Sequence[UserDict]):
+        self.ctx, self.persona, self.people = ctx, persona, list(people)
+        self.notes: list[tuple[str, UserDict]] = []
+
+    def _about(self, name: object) -> UserDict:
+        wanted = str(name or "").strip().casefold()
+        if wanted:
+            for person in self.people:
+                if wanted in {person.effective_name.casefold(), person.name.casefold()}:
+                    return person
+        return self.people[0]
 
     async def __call__(self, name: str, args: dict) -> str:
         if name == "search_memory":
             query = str(args.get("query", "")).strip()
             if not query:
                 return "（請提供要查詢的內容）"
-            return format_hits(self.ctx.search_memory(self.persona, query, self.user_dict.effective_name))
+            return format_hits(self.ctx.search_memory(self.persona, query, self.people[0].effective_name))
         if name == "remember":
             content = str(args.get("content", "")).strip()[:500]
             if not content:
                 return "（沒有內容可以記）"
-            if known_in := await self.ctx.already_known(self.persona, self.user_dict, content, self.notes):
+            person = self._about(args.get("about"))
+            buffered = [note for note, _ in self.notes]
+            if known_in := await self.ctx.already_known(self.persona, person, content, buffered):
                 return f"不用再記：這件事已經在{known_in}裡了。"
-            self.notes.append(content)
+            self.notes.append((content, person))
             return "已記下，之後整理記憶時會納入。"
         return f"（未知的工具：{name}）"
 
@@ -330,7 +346,8 @@ class ChatContextManager:
         turns = self.db.list_unconsolidated_interactions(persona_uid)
         notes = self.db.list_memory_notes(persona_uid, status=NOTE_PENDING)
         hint_names = {t.user_uid: t.user_display_name for t in turns if t.user_display_name}
-        user_uids = list(dict.fromkeys([*(t.user_uid for t in turns), *(n.user_uid for n in notes if n.user_uid)]))
+        user_uids = list(dict.fromkeys([*(uid for t in turns for uid in t.speaker_uids),
+                                        *(n.user_uid for n in notes if n.user_uid)]))
         users = [self.user_name(uid, hint_names.get(uid)) for uid in user_uids]
         return {"turns": len(turns), "notes": len(notes), "users": users}
 
@@ -403,11 +420,14 @@ class ChatContextManager:
             out = f"{out}\n{rules}" if out else rules
         return out
 
-    def speaker_memory(self, persona: Persona, user_dict: UserDict) -> str:
-        """The current speaker's page (depth 0: differs per speaker in a shared channel)."""
-        page = self.db.get_memory_page(persona.uid, user_subject(user_dict.uid))
-        return render_speaker_memory(page, user_dict.effective_name, int(mem_cfg("inject_user_chars", 1500)),
-                                     self._search_hint())
+    def speaker_memory(self, persona: Persona, user_dict: UserDict, participants: Sequence[UserDict] = ()) -> str:
+        """The current speakers' pages (depth 0: differs per speaker in a shared channel). Several speakers of a
+        mailbox batch share the `inject_user_chars` budget."""
+        people = list(participants) or [user_dict]
+        budget = int(mem_cfg("inject_user_chars", 1500)) // len(people)
+        blocks = [render_speaker_memory(self.db.get_memory_page(persona.uid, user_subject(p.uid)), p.effective_name,
+                                        budget, self._search_hint()) for p in people]
+        return "\n".join(block for block in blocks if block)
 
     async def already_known(
         self, persona: Persona, user_dict: UserDict, note: str, buffered: Sequence[str] = ()
@@ -524,14 +544,16 @@ class ChatContextManager:
         return "\n".join(part for part in (self.memory_index(persona), self.speaker_memory(persona, user_dict)) if part)
 
     def build_prompt_layout(self, persona: Persona, user_dict: UserDict, retrieved: str = "", *,
-                            trace: TurnTrace | None = None) -> PromptLayout:
+                            trace: TurnTrace | None = None, participants: Sequence[UserDict] = ()) -> PromptLayout:
         if persona.uid not in self._volatile_warned and (volatile := volatile_placeholders(persona.content)):
             self._volatile_warned.add(persona.uid)
             print(f"[prompt] persona #{persona.uid} card uses {volatile} in the system prompt: the prefix changes "
                   f"per request/speaker, so provider prefix caching cannot hit. Prefer [prompt_preset] depth0 / {{{{date}}}}.")
-        memory_index, speaker_memory = self.memory_index(persona), self.speaker_memory(persona, user_dict)
+        memory_index = self.memory_index(persona)
+        speaker_memory = self.speaker_memory(persona, user_dict, participants)
         layout = build_layout(
             persona, user_dict, memory_index=memory_index, speaker_memory=speaker_memory, retrieved=retrieved,
+            participants=participants,
         )
         if trace:
             self.traces.set_prompt(trace, layout, memory_index=memory_index, speaker_memory=speaker_memory,
@@ -553,10 +575,16 @@ class ChatContextManager:
         image_b64: str | None = None,
         image_mime: str = "image/jpeg",
         stored_prompt: str | None = None,
+        participants: Sequence[UserDict] = (),
+        proactive: bool = False,
     ) -> TrimedResponse:
         """One persona reply with the memory hierarchy wired in. Persists the turn (and notes) on success.
 
-        Every turn, failed ones included, leaves a trace in `self.traces` for the dashboard.
+        `participants`: every speaker of a mailbox batch in order (the first is `user_dict`); with several,
+        `content` is already "A said …\nB said …". `proactive`: the persona starts the conversation with
+        `user_dict` (helper_func/proactive.py): `content` is the instruction, `stored_prompt` the synthetic line
+        kept in history, and a SKIP answer returns `skipped` with nothing stored. Every turn, failed ones included,
+        leaves a trace in `self.traces` for the dashboard.
         """
         msg_uid = time_ns()
         trace = self.traces.start(
@@ -565,7 +593,8 @@ class ChatContextManager:
         )
         try:
             response = await self._chat(persona, user_dict, content, image_b64=image_b64, image_mime=image_mime,
-                                        stored_prompt=stored_prompt, msg_uid=msg_uid, trace=trace)
+                                        stored_prompt=stored_prompt, msg_uid=msg_uid, trace=trace,
+                                        participants=participants, proactive=proactive)
         except BaseException as e:  # incl. cancellation: the trace must not stay "running" forever
             self.traces.finish(trace, "error", error=f"{type(e).__name__}: {e}")
             raise
@@ -584,10 +613,13 @@ class ChatContextManager:
         stored_prompt: str | None,
         msg_uid: int,
         trace: TurnTrace,
+        participants: Sequence[UserDict] = (),
+        proactive: bool = False,
     ) -> TrimedResponse:
         self.ensure_session(persona.uid)
+        people = list(participants) or [user_dict]
         agent_tools = bool(mem_cfg("agent_tools", True))
-        tool_session = _ToolSession(self, persona, user_dict) if agent_tools else None
+        tool_session = _ToolSession(self, persona, people) if agent_tools else None
         retrieved = ""
         if not agent_tools:
             # fallback when the model/endpoint has no tool calling: put top-k search results into depth 0
@@ -595,7 +627,7 @@ class ChatContextManager:
             hits = self.search_memory(persona, query, user_dict.effective_name)
             if hits:
                 retrieved = f"<可能相關的記憶>\n{format_hits(hits)}\n</可能相關的記憶>"
-        layout = self.build_prompt_layout(persona, user_dict, retrieved, trace=trace)
+        layout = self.build_prompt_layout(persona, user_dict, retrieved, trace=trace, participants=people)
 
         response = await self.llm_api.persona_chat_oneshot(
             content,
@@ -611,6 +643,8 @@ class ChatContextManager:
             msg_uid=msg_uid,
             trace=trace,
             inline_tools=INLINE_TOOLS if mem_cfg("remember_inline", True) else frozenset(),
+            participant_uids=[p.uid for p in people] if len(people) > 1 else None,
+            proactive=proactive,
         )
         ci = response.interaction
         if response._code != 200 or ci is None:
@@ -618,9 +652,11 @@ class ChatContextManager:
 
         if not self.db.save_chat_interaction(ci):
             print(f"Failed to save chat interaction {ci.msg_uid}")
-        for note in tool_session.notes if tool_session else []:
-            self.db.create_memory_note(persona.uid, user_dict.uid, note, source_msg_uid=ci.msg_uid)
-        self.db.increment_interaction_count(persona.uid, user_dict.uid)
+        for note, person in tool_session.notes if tool_session else []:
+            self.db.create_memory_note(persona.uid, person.uid, note, source_msg_uid=ci.msg_uid)
+        if not proactive:  # counts turns the user started
+            for person in people:
+                self.db.increment_interaction_count(persona.uid, person.uid)
         return response
 
     async def analyze_turn(self, persona: Persona, user_dict: UserDict, ci: ChatInteraction) -> dict | None:
@@ -760,7 +796,8 @@ class ChatContextManager:
             return DreamResult(ok=False, message=f"整理失敗（未寫入任何資料）：[api_token.{provider}] is missing or has no model")
 
         # Which pages may be updated: every page we show the model in full, so it never overwrites unseen text.
-        user_uids = list(dict.fromkeys([*(t.user_uid for t in turns), *(n.user_uid for n in notes if n.user_uid)]))
+        user_uids = list(dict.fromkeys([*(uid for t in turns for uid in t.speaker_uids),
+                                        *(n.user_uid for n in notes if n.user_uid)]))
         if any(n.user_uid is None for n in notes):
             # notes without an owner (legacy /memo summaries) may concern anyone this persona knows
             user_uids = list(dict.fromkeys([*user_uids, *self.db.list_users_for_persona(pid)]))
@@ -816,7 +853,7 @@ class ChatContextManager:
                 allowed_subjects=set(pages),
                 note_uids={n.note_uid for n in notes},
                 aliases=aliases,
-                default_who=list(dict.fromkeys(t.user_uid for t in turns)),
+                default_who=list(dict.fromkeys(uid for t in turns for uid in t.speaker_uids)),
             )
         else:
             plan = parse_dream_output(

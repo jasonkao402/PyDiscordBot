@@ -325,6 +325,8 @@ def outcome(response: Any, trace: TurnTrace) -> tuple[Status, str, str]:
     """(status, reply, error) of a finished chat turn, from its TrimedResponse and the failure the trace saw."""
     if getattr(response, "rejected", False):
         return "rejected", "", ""
+    if getattr(response, "skipped", False):
+        return "ok", response.response_text, ""
     if response._code == 200:
         return "ok", response.response_text, ""
     return trace.fail_kind or "error", "", response.response_text

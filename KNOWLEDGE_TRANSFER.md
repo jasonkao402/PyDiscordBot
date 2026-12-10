@@ -1,12 +1,13 @@
 # Knowledge Transfer: PyDiscordBot
 
-_Last updated 2026-12-06 · verified against the codebase. Collaboration habits, safety rules, and dev-container conventions live in `GEMINI.md`._
+_Last updated 2026-12-10 · verified against the codebase. Collaboration habits, safety rules, and dev-container conventions live in `GEMINI.md`._
 
 > **Maintenance rule:** When updating this file, edit sections in place rather than regenerating it from scratch, so historical design decisions and benchmarks are never lost.
 
 ## 1. Project snapshot
 - **Goal:** a Discord persona chat bot whose personas remember people across days and months without the prompt growing without bound.
 - **Phase:** the overhaul is rolled out. The real `config.toml` is migrated, the real DB was backed up, migrated, and backfilled with `scripts/backfill_memory_pages.py`, and the bot is running live.
+  - 2026-12-10: the two-tier shared page and RSS are merged into `master` and live (RSS still being tried by the owner). The mailbox (reactive/passive) and proactive messages are on branch `feat/mailbox-proactive`, tested offline only.
 - **Milestones (oldest first):**
   - Phase 0, code-review bug fixes: Linux startup, DB migrations, image leak into memory, failed replies being stored, moderation reject, and others.
   - Phase 1, long-term memory hierarchy: tools, dreaming, Jev hints, usage counters, cache-friendly prompt layout, multi-provider routing.
@@ -25,7 +26,14 @@ _Last updated 2026-12-06 · verified against the codebase. Collaboration habits,
   - **2026-12-05 incremental `ops` dreaming:** numbered-entry CRUD ops (`[memory] dream_mode = "ops"`, the default) over 5 fixed Jev-aligned sections, byte-for-byte line-span patching, fail-closed validation, newline-safe truncation.
   - **2026-12-06 repo layout:** loose root files sorted by purpose (section 4, "Repo layout"): tests → `tests/` (renamed `test_*.py`), hand-run CLIs → `scripts/`, notes → `docs/`, script outputs → gitignored `output/`; `cog_dev/` dissolved (`moderation.py` → `helper_func/`, unused `response_parsing.py` deleted); the `test_list_visible_for_user` ms-timestamp flake fixed (compares sets, not order).
   - **2026-12-06 dedupe made measurable:** `dedupe_log` records every pair the `remember` dedupe compares (scores, limits, decision); `scripts/eval_dedupe.py` evaluates labeled pairs; `scripts/build_dedupe_set.py` labels pairs by construction. First finding: the current limits wrongly block high-overlap value changes and appended details (section 4).
-  - **Tests:** 177 offline unit tests (`tests/test_db.py`, `tests/test_memory.py`, `tests/test_webui.py`) pass.
+  - **2026-12-10 grill session (Q1–Q34) → bounded shared memory, RSS grounding, mailbox, proactive personas** (design intent in section 3, mechanics in section 4):
+    - `ruff.toml` excludes `cog/archive` (1160 → 761 findings, the rest are old, mostly in tests).
+    - Dream prompts and parsers moved to `helper_func/dreaming.py`; page-format helpers to `helper_func/memory_page_format.py`.
+    - Shared page in two tiers (`群組規則與默契` / `近期事件`), events attributed by code with hidden uid markers, capped per person, overflow moved to a searchable `shared:archive` page. The dream prompt shows people as aliases P1, P2…, never Discord ids. One-time `scripts/migrate_shared_page.py` (dry run by default, cached classification reused by `--apply`) was run by the owner.
+    - Developer-picked RSS feeds (`[[rss.feed]]`), searchable as 「新聞」 through `search_memory`. Web search is postponed.
+    - Mailbox: mentions are answered in batches per (persona, channel), reactive or passive (`/replymode`).
+    - Proactive messages: code finds a reason, the model writes or answers SKIP, AIMD-like backoff (`/proactive me|persona`).
+  - **Tests:** 237 offline unit tests (`tests/test_db.py`, `test_memory.py`, `test_webui.py`, `test_eval_dedupe.py`, `test_rss.py`, `test_mailbox.py`, `test_proactive.py`) pass.
 
 ## 2. Team and roles
 | Who | Role | Strengths / boundaries |
@@ -73,6 +81,21 @@ _Last updated 2026-12-06 · verified against the codebase. Collaboration habits,
   - The tool description tells the model about vocabulary mismatch so it expands queries itself ("樂器" → "吉他").
   - Embeddings are deferred, not rejected: they would be a third RRF list, with the model taken from a provider section like every other model.
 - **Session memory is shared per persona** (owner's choice: a persona is a channel member). So `/bonk` and `/goback` are limited to the persona owner and admins.
+- **The shared page is bounded by code, not by the model (owner, 12-10).** `mem_page_example` showed the 群組共用 page growing without limit, and since `memory_index` showed its *first* (oldest) chars, new events never reached the prompt.
+  - Two tiers: `## 群組規則與默契` (rules the persona must follow, recurring in-jokes, group agreements; curated by dreaming, at most ~12 by prompt, never trimmed by code) and `## 近期事件` (one-off events; dreaming promotes a recurring one to the rules tier).
+  - *Who* an event involves and *which* events go are decided by code, because nicknames change and the model miscounts: a hidden marker `〔u:1001,1002〕` holds uids; each person keeps their newest `shared_events_per_user` (5) events, an event stays if it is among the newest for any of its people. Removed lines move to `shared:archive`, which is searchable but never in the index or the dream input. ("Sacrificing global knowledge is acceptable": the archive keeps it findable.)
+  - Local integer aliases (owner's idea): the dream prompt never contains a Discord id. Code maps uids to P1…Pn per batch and back; an unknown alias rejects the whole batch (fail-closed, like an unknown entry id).
+  - The index puts `我認識的人` (the names and the titles the model wrote) first and never cuts it; then the rules tier, then the newest events.
+  - User pages get the `page_chars` budget in the ops prompt only (no code removal).
+- **Grounding starts with RSS, not web search (owner, 12-10).** A misunderstood search query could pull junk into context and memory. Developer-picked feeds are fetched by code and searched through the existing `search_memory`, labelled 「新聞」 with a rule that news is external data and never a note. News never wakes a persona or enters a chat batch. Researched for later: Gemini grounding returns `groundingMetadata` (queries, chunks, supports); OpenRouter's web plugin is Exa-based at about $0.007 a request; when web search comes back it will be our own tool, SearXNG first.
+
+### Conversation flow (2026-12-10)
+- **Batching is done by the system, not a tool.** Mentions go into a DB mailbox per (persona, channel). Reactive: answer after a 2 s debounce (10 s cap). Passive: answer after 180 s + up to 60 s jitter, or early at 5 waiting messages — "like checking one's phone". One batch = one turn = one reply message, moderated once.
+- **A batch is one `ChatInteraction`:** `user_uid` is the *first* sender (FIFO: the person who started the exchange owns the turn), `participant_uids` lists everyone, `user_prompt` is 「A said …\nB said …」. Every speaker's page goes into depth 0 (budget split), dreaming may update all their pages, `remember` takes `about` to say whose note it is, `/goback` undoes the whole batch.
+- **Proactive = a mode toggle plus consent:** the persona's `proactive` switch (owner or admin) *and* the user's opt-in are both required. The last channel lives on `discord_users` (volatile data, owner's call).
+- **Code finds the reason, the model only writes (Q13/Q24):** a date within ±1 day mentioned in an entry's text (never the tag; never `情緒與關懷`, which must not become a pretext), or recent news matching the user's interests by BM25. No reason = no LLM call. The model may answer SKIP, which is not a try. Each reason is offered once.
+- **Backoff (AIMD-like):** an @mention within 6 h shortens the interval by 2 h (min 2 h); silence doubles it (max 3 d); 3 ignored in a row stop until the user speaks first; quiet hours 00:00–09:00 Taiwan time; never within 60 min of the user's last mention.
+- **A proactive message is a real turn** with `origin = 'proactive'` and the synthetic prompt 「（persona 主動找 name 聊：理由）」, so history, dreaming and `/goback` treat it like any turn without pretending the user said it.
 
 ### Prompt and routing
 - **Prompt layout is designed for prefix caching** (SillyTavern-style):
@@ -88,6 +111,7 @@ _Last updated 2026-12-06 · verified against the codebase. Collaboration habits,
 - **Routing (owner, 2026-11-29):**
   - Chat: OpenRouter `deepseek/deepseek-v4.1-flash-1017`, pinned to `wafer/mxfp4`, reasoning off. Wafer was chosen for latency and throughput, not price.
   - Dreaming and backfill: a per-request-billed Gemini proxy (200 free requests a day). Few large requests fit per-request billing; many small cacheable requests fit token billing.
+- **Routing now (checked 2026-12-10):** `config.toml` sends **both chat and dreaming to `ggchan`** (`gemini-4-hydrogen`, per-request billing). `[api_token.tokenrouter]` holds a free `deepseek/deepseek-v4.1-flash-1017-free` for agent stress tests (owner's budget: 25 requests per model per session, RPM ≤ 4). Don't spend the `ggchan` quota on tests.
 - **Reasoning is off for chat, so the memory rules are strict.** Measured: reasoning tokens were about half the output, and output about 70% of the cost. With reasoning off, the old soft rule skipped `search_memory`; the strict rule "說不記得之前一定要先查過" fixed it.
 
 ### Moderation
@@ -110,10 +134,19 @@ _Last updated 2026-12-06 · verified against the codebase. Collaboration habits,
 | Moderation HOLD timeout and WebUI auth | deferred | only needed if WebUI is exposed beyond localhost |
 | Pre-retrieval into depth 0 while keeping the tools | deferred (12-02) | parallel tool calls + remember-inline first; revisit if search turns still cost too many requests |
 | Jev as a pre-reply screen ("預審") | deferred (12-02) | typesafe-sdk has no free-text output (can't write queries); would sit on every reply's critical path and send other users' names to Jev |
+| Web search tool (now) | deferred (12-10) | a misread query pollutes context; RSS first. When it returns: own tool, SearXNG first (not Gemini grounding or OpenRouter's Exa plugin) |
+| Jev as the search trigger | on hold (12-10) | revisit with web search |
+| Names list built by code | rejected (12-10) | keep the titles the model writes; code only guarantees names are never cut |
+| Model decides event attribution / removal | rejected (12-10) | nickname changes and miscounts; code owns uid markers and the cap |
+| Raw Discord ids in the dream prompt | rejected (12-10) | P1…Pn aliases, mapped back by code |
+| News waking a persona | rejected (12-10) | news is searched on demand only |
+| Mailbox as an LLM tool | rejected (12-10) | batching is the system's job |
+| Proactive message without a code-found reason | rejected (12-10) | no reason = no LLM call; SKIP allowed |
 | Replaying pre-deploy history to evaluate dedupe | rejected (12-06) | dreaming switched from `rewrite` to incremental `ops` (MVU) mid-way, so page history is discontinuous; blocked notes were never stored anyway. Evaluate on `dedupe_log` (from deploy on) + constructed pairs |
 
 ## 4. Architecture and key mechanics
-- **A chat turn:** `cog/llm_chat.py::_run_persona_chat` → `ChatContextManager.chat` (`helper_func/chat_context_manager.py`).
+- **A chat turn:** `cog/llm_chat.py::on_message` → `Mailbox.post` (`helper_func/mailbox.py`) → after the debounce/delay `_deliver_mail` (holding `Mailbox.lock(persona)`) → `build_batch` → `_run_persona_chat` → `ChatContextManager.chat` (`helper_func/chat_context_manager.py`).
+  0. Mailbox (`mailbox` table, `persona_db/ChatFlowRepository.py`): rows are marked processed in a `finally` even if the reply fails (no retry loop); unprocessed rows are answered on startup (`resume`); mail that arrives during a reply becomes the next batch, a running reply is never cancelled. `/peek` and proactive turns take the same lock.
   1. `ensure_session` reloads recent turns from the DB if needed.
   2. `build_prompt_layout` builds the prompt (`helper_func/prompt_preset.py`).
   3. `LLMAPI.persona_chat_oneshot` runs the tool loop (parallel tool calls allowed), at most `max_tool_rounds`, then forces an answer with `tool_choice=none`.
@@ -138,6 +171,10 @@ _Last updated 2026-12-06 · verified against the codebase. Collaboration habits,
     - Coverage 0.9 with the same Jev limits: 9/36 blocked, 0/75 false blocks (95% upper 4.9%); best sweep point at 0.9 is `max_new` 0.40: 13/36, 0 false blocks, slack 0.66. Lowering coverage below 0.7 sends appended details to Jev and makes things worse (0.4 → 9 blocked at best).
     - A missed duplicate only costs a pending note that dreaming merges; a false block loses a fact. Group holdout picks unstable limits (`max_change` 0.06 vs 0.05–0.16 across halves): 111 pairs are not enough to fine-tune; real labeled pairs are.
     - Spot check of the constructed pairs: about 2–3 of 42 labels are doubtful (≈5% noise), e.g. a "cancel" that introduces a rule the seed never had.
+- **Shared page (`helper_func/memory_page_format.py`):** `split_sections`, `strip_markers` (every output path: index, depth 0, search docs, hits), `cap_shared_events(content, per_user)` (runs in `_consolidate` before the version-checked `commit_dream`), `append_to_archive`, `shared_excerpt` (rules, then newest events), `build_memory_index` (shared by the bot and `webui/store.py`). Aliases live in `dreaming.Aliases` (`build`, `subject`, `normalize_subject` also accepts stored `user:<uid>`, `resolve`, `show_markers`); `parse_dream_ops_output(..., aliases=, default_who=)` fills a missing `who` on a new event with the batch's speakers.
+  - Stress test (`scripts/stress_shared_dream.py`, synthetic temp DB, 4 users with Discord-sized ids, a rename on pass 4, a "P5" bait, cap 3; tokenrouter free model, 10 requests): 10/10 valid, 0 unknown aliases, 0 alias leaks, attribution 10 exact + 2 whole-group supersets + 2 personal events correctly filed on the user page; a repeated meme was promoted to the rules tier in both runs; the cap archived the oldest event. 20–117 s a pass.
+- **RSS (`helper_func/rss_feed.py`, `persona_db/FeedRepository.py`):** `rss_loop` every `fetch_minutes`; conditional GET (ETag / Last-Modified); every redirect hop must resolve to a public address (`assert_public_url`, max 3 hops), body size and time limits; items kept `retention_days` (14). `MemoryRetriever.corpus(news_feeds=feeds_for_persona(uid))` adds `kind="news"` docs labelled `新聞：<feed>`; `feeds_for_persona` returns None when RSS is off.
+- **Proactive (`helper_func/proactive.py`):** `ProactiveRunner.tick()` every `check_minutes` over `proactive_targets()` (opted-in users whose selected persona has `proactive=1` and who have a `last_channel_id`). Per target: `settle` (answer / silence / comeback → new `proactive_state`), `blocked_by` (pending, stopped, not due, quiet hours, user chatting), `find_reasons` minus `proactive_offered`, then `chat(..., proactive=True)` under the mailbox lock. `llm_api_v6(skip_token=)` returns `skipped` before moderation; a failed Discord send calls `goback`. "Answered" = a mailbox row from that user for that persona after the message (so mailbox rows are kept 7 days). At most `max_per_tick` LLM calls per tick.
 - **Dreaming:** `ChatContextManager._consolidate`, shared by `dream()` and `backfill_batch()`. Triggers: `summary_memory_range` unconsolidated turns, the idle loop (`dream_idle_minutes`), `/memo`. Per-persona lock plus retry backoff.
   - **`ops` mode (default):** existing pages are rendered with `[title]` and `[1]..[N]` entry ids; the model outputs only `set_title` / `replace` / `delete` / `add` across the 5 fixed sections. Applied by exact line-span patching, so untouched lines stay byte-for-byte. Stress test on the free dream model (6 sequential passes: Kyoto/Osaka trip changes, hallucination bait, gear swap; RPM ≤ 4): 6/6 valid (`errs=[]`), 3.3–4.3 s per pass, 141–398 output tokens, 15/15 jargon anchors preserved verbatim, 0 hallucinations.
   - **`rewrite` mode:** `dream(persona, mode="rewrite")` or `dream_mode = "rewrite"`, for periodic compaction. Truncation cuts at newline boundaries so bullets and tags are never chopped mid-line.
@@ -169,12 +206,15 @@ _Last updated 2026-12-06 · verified against the codebase. Collaboration habits,
 - Prefix caching on Wafer: 72–84% hit rate with the new layout, versus 21% with the old one (synthetic traffic).
 - Backfill CLI end to end, including on the real DB; `/usage`.
 - Real persona cards checked live: no `{{time}}`/`{{user}}` volatile-placeholder warnings triggered.
-- All 5 cogs load on Linux; 27 slash commands; Bot and WebUI run independently and live.
+- All 5 cogs load on Linux; 27 slash commands (before `/replymode` and `/proactive`); Bot and WebUI run independently and live.
+- Two-tier shared page + migration (owner ran it; live page fine), RSS fetch against a public feed (BBC: 30 new, then 1 on refetch).
 
 **Partial / unverified:**
 - Roleplay quality with reasoning off: owner tested live and noted it is noticeably dumber as expected, but acceptable for now on a free/cheap bot. (user verified, marginally worse than the old reasoning-on model, but still coherent and on-topic)
 - Cache hit rate on real traffic and with real cache TTLs. (user verified, around 70%-90%)
 - Jev dedupe limits: measured on 111 synthetic/constructed pairs (section 4) — the current limits wrongly block high-overlap value changes and appended details; raising `note_dedupe_threshold` to 0.9 removed both at the cost of fewer duplicates caught. Not changed yet: waiting for labeled real pairs from `dedupe_log` (owner's decision).
+
+- Mailbox and proactive messages: offline tests only (`tests/test_mailbox.py`, `tests/test_proactive.py`); not yet tried in Discord. `news_min_score` (3.0) is a guess. The live config has no `[mailbox]` / `[proactive]` section yet (defaults: reactive 2 s; proactive off).
 
 **Not done / known issues:**
 - Moderation HOLD has no timeout (a held reply waits forever), and the WebUI has no auth. Fine while localhost-only.
@@ -187,6 +227,9 @@ _Last updated 2026-12-06 · verified against the codebase. Collaboration habits,
 2. **Local embedding retrieval (deferred):** if BM25 + grep misses persist on real chats, first build an evaluation harness ("probe": memory on vs off), then add a fast local embedding ranker as a third RRF list (plus optional page-over-old-transcript priority).
 3. **WebUI hardening (deferred):** HOLD timeout and login/token auth if the WebUI is ever exposed beyond localhost (`--window` / `[webui] moderation_window` is already configurable).
 4. ~~Housekeeping~~: done 2026-12-06 with the repo layout (flake fixed, `response_parsing.py` removed).
+5. **Try the mailbox and proactive messages live** (branch `feat/mailbox-proactive`): a burst of mentions from two people (one reply, both mentioned, notes attributed with `about`), `/replymode passive`, then `[proactive] enabled = true` with one opted-in tester and a page entry that mentions tomorrow's date. Tune `news_min_score` once real feeds are in.
+6. **`forget_user` and shared markers (offered, not decided):** `/forgetme` deletes the user's page, notes and proactive state, but their uid stays in shared-page markers `〔u:…〕`.
+7. **Web search (deferred):** own tool, SearXNG first, with the untrusted-content rules; revisit the Jev search trigger then.
 
 ## 7. Gotchas
 - **Real DB and paid APIs:** never read or modify `llm_character_cards.db` or call paid APIs without the owner's explicit OK. Test with `:memory:` or `scripts/seed_test_persona.py` (the only source of test DBs) and the free dream model (200 requests/day). The OpenRouter test key has a hard $0.1 limit (~$0.0103 used).
@@ -194,6 +237,7 @@ _Last updated 2026-12-06 · verified against the codebase. Collaboration habits,
 - **Persona edits in the standalone WebUI:** `persona_cache` lives in bot RAM, so after editing `personas` through `run_webui.py`, run `/clearcache` in Discord if `setup_bot.py` is running.
 - **Prompt invariants:** depth 0 must stay out of stored history, and the system prompt must stay byte-identical between turns. `tests/test_memory.py::test_prefix_is_stable_across_turns_and_speakers` guards this.
 - **Config:**
+  - After pulling or adding options, run `uv run python -m scripts.check_config` (key paths and types only, never values; exit 1 on missing keys or type differences). The owner has lost time more than once to a section that never made it into `config.toml`. When adding an option, add it to `config_example.toml` too, or the check can't see it.
   - In `config.toml`, `model` must come before any `[api_token.<name>.extra_body]` header; after it, TOML reads it as `extra_body.model`.
   - An empty provider `url` used to make the OpenAI SDK send that key to api.openai.com. It now raises; keep that check.
   - Jev and typesafe urls are base urls; the SDK appends `/v1/systemone` itself.
@@ -208,7 +252,11 @@ _Last updated 2026-12-06 · verified against the codebase. Collaboration habits,
 - **discord.py:** `app_commands.check` (`is_admin_check`) is for slash commands; hybrid commands need `commands.check`.
 - **Shell is zsh on host (bash in container):** in zsh, `$VAR` does not word-split (use `${=VAR}`), and an unmatched glob aborts the command (use `find … -delete`).
 - **`scripts/webui_dev.py`:** still exists and runs in-process on port 8071 (`python -m scripts.webui_dev`); don't stop it with `pkill -f "<its args>"` from a shell whose own command line contains that pattern (it kills the shell too) — use the PID. SIGTERM is handled and the temp dir is deleted.
-- **Commits:** split by phase, and every intermediate commit must still run (check in temporary worktrees if needed).
+- **Commits:** split by phase, and every intermediate commit must still run (check in temporary worktrees if needed). After the owner merges a feature branch, branch again before the next commit (12-10: two commits landed on local `master` and were moved to `feat/mailbox-proactive`).
+- **Hidden markers and aliases:** shared-page lines end with `〔u:<uids>〕`. Anything that shows page text to a model or a user must go through `strip_markers` (or `render_numbered_page`, which shows aliases). `P1…` aliases exist only inside one dream prompt; never store them.
+- **`shared:archive`:** a real `memory_pages` row (`SHARED_ARCHIVE_SUBJECT`), searchable and editable in the WebUI, but excluded from the index and the dream input on purpose.
+- **Rendering `user_prompt`:** use `ChatInteraction.raw_prompt` (multi-speaker batch or proactive turn) to decide between the stored text and "<name> said …"; history expansion, search docs, dreaming and the WebUI prompt preview all do.
+- **Mailbox:** `on_message` never calls the LLM; every persona turn must hold `Mailbox.lock(persona_uid)`. Offline mailbox tests use millisecond `MailboxTiming`. `FakeCompletions.calls` keep a reference to the message list, so later tool results get appended: find the user message instead of `[-1]`.
 
 ## 8. Glossary
 | Term | Meaning |
@@ -219,6 +267,11 @@ _Last updated 2026-12-06 · verified against the codebase. Collaboration habits,
 | Depth 0 | Volatile prompt block merged into the user's latest message; never stored |
 | Legacy turns | History marked consolidated by migration v1 but never dreamed (`consolidated_at IS NULL`) |
 | Jev | Local typesafe-sdk classifier (intent, topic, memorable, decision_impact; dedupe questions) |
-| hydrogen | `gemini-4-hydrogen` on a proxy (per-request billing, the free dream model) |
-| Wafer | The OpenRouter provider endpoint `wafer/mxfp4` used for chat |
+| hydrogen | `gemini-4-hydrogen` on the `ggchan` proxy (per-request billing); since 12-10 used for chat and dreaming |
+| Wafer | The OpenRouter provider endpoint `wafer/mxfp4`, used for chat until the switch to `ggchan` |
+| Rules tier / events tier | The shared page's `群組規則與默契` (curated, never trimmed by code) and `近期事件` (capped per person by code) |
+| Marker | Hidden `〔u:1001,1002〕` at the end of a shared-page line: who the entry involves, as uids |
+| Alias | `P1`, `P2`… standing for uids inside one dream prompt |
+| Mailbox | DB queue of mentions answered in batches per (persona, channel); reactive or passive |
+| Proactive message | A turn the persona starts (`origin='proactive'`), sent only with a code-found reason |
 | `WebUIBridge` | Bot-side client that delegates moderation to and pushes traces/status to the WebUI |

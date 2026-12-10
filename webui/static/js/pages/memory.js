@@ -67,6 +67,12 @@ export function mountMemory(root) {
                 el('span', { text: `${p.dream.unconsolidated} 輪未整理` }),
             ),
             dreamChip(p.dream),
+            p.reply_mode === 'passive'
+                ? el('span', { class: 'chip empty', title: '被動模式：訊息先堆著，過一陣子一起回（/replymode）', text: '被動回覆' })
+                : null,
+            p.proactive
+                ? el('span', { class: 'chip empty', title: '會主動找有開啟 /proactive me 的人聊天', text: '主動' })
+                : null,
         )));
     }
 

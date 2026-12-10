@@ -77,6 +77,10 @@ class DiscordUser:
             raise ValueError(msg)
         self.balance += delta
 
+
+ORIGIN_PROACTIVE = "proactive"
+
+
 @dataclass
 class ChatInteraction:
     """One user turn + persona reply. This is the "transcript" layer of the memory hierarchy."""
@@ -95,6 +99,26 @@ class ChatInteraction:
     jev_topic: str | None = None
     jev_memorable: float | None = None
     jev_impact: float | None = None
+    # mailbox batch with several speakers: every sender in order (user_uid is the first). [] = one speaker, and
+    # then user_prompt is that speaker's words; with several, user_prompt is already "A said …\nB said …".
+    participant_uids: list[int] = field(default_factory=list)
+    # None = the user spoke; ORIGIN_PROACTIVE = the persona started the conversation and user_prompt is a
+    # synthetic 「（persona 主動找 name 聊：理由）」 line, not words of the user
+    origin: str | None = None
+
+    @property
+    def multi_speaker(self) -> bool:
+        return len(self.participant_uids) > 1
+
+    @property
+    def raw_prompt(self) -> bool:
+        """user_prompt is shown as is, never as "<name> said …" (a batch names everyone; a proactive turn
+        has no words of the user)."""
+        return self.multi_speaker or self.origin == ORIGIN_PROACTIVE
+
+    @property
+    def speaker_uids(self) -> list[int]:
+        return self.participant_uids if self.multi_speaker else [self.user_uid]
 
     @property
     def chat_text(self):
