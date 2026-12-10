@@ -81,6 +81,8 @@ In one of the allowed channels:
 
 **Talking:** @mention the bot in an allowed channel. It answers as **your** selected persona. Attach an image to the message and the persona can see it.
 
+Mentions are answered in batches: if you (or several people) send a few messages in a row, the persona answers them together in one reply and mentions everyone it is answering. A *reactive* persona answers about 2 seconds after the last message; a *passive* one waits a few minutes, like someone checking their phone now and then (`/replymode`).
+
 Two things that surprise people:
 - When the standalone dashboard (`run_webui.py`) is running **and** at least one browser tab is open on it, replies **wait about 6 seconds in the moderation queue** so admins can send, hold, edit or reject them. When the dashboard is closed (or no browser tab is open), replies bypass moderation and send immediately (0 s delay).
 - **A persona's chat memory is shared by the whole channel.** Everyone who talks to the same persona is part of one conversation, and the persona knows who said what.
@@ -103,6 +105,15 @@ Two things that surprise people:
 | `/memo` | Makes the persona "dream" now, i.e. consolidate recent chats into its memory pages. This also happens on its own. |
 | `/bonk` | Clear the persona's current conversation (persona owner or admins only). If there are not-yet-dreamed turns or pending notes, it shows who is affected and asks: clear only the conversation, or also delete those turns and notes. Consolidated history and memory pages always stay intact. |
 | `/goback` | Undo the persona's last exchange and delete any pending notes it wrote (persona owner or admins only). |
+
+### Conversation commands
+| Command | What it does |
+|---|---|
+| `/replymode [reactive\|passive]` | Show or set how your selected persona answers mentions (setting it: persona owner or admins). |
+| `/proactive me [on\|off]` | Allow your selected persona to start a conversation with you now and then. Off by default. |
+| `/proactive persona [on\|off]` | Let the persona start conversations with people who allowed it (persona owner or admins). |
+
+A persona only starts a conversation when it has something to say: a day you mentioned is today, tomorrow or yesterday, or a news item matches your interests. It writes at most one message at a time, in the channel where you last talked to it, never between midnight and 9:00 (Taiwan time), and writes less often if you don't answer. After 3 unanswered messages it waits until you talk to it again. The bot owner must also turn the feature on (`[proactive] enabled`).
 
 ### Other commands
 `/latex <formula>` renders LaTeX · `/hello` · `%ping` · `%sel a b c` picks one at random. The prefix for text commands is `%`.
@@ -170,7 +181,9 @@ chat logs ──► notes ──► memory pages ──► what the persona sees
   - `search_memory`: searches its memory pages, notes and older chats by keyword. An entry whose own text matches ranks above one that matches only through its page or section heading.
   - `remember`: writes a note. A note the persona already has is skipped, and the tool tells the model so. When local Jev is enabled (`[memory] use_jev = true`), high-overlap candidates are checked semantically so updates and state progressions (e.g. a plan becoming completed, or a reversed preference) still get saved without relying on hardcoded keyword lists. Tune with `[memory] note_dedupe_threshold` (`0` turns it off).
 - **Dreaming** is a separate LLM pass. It runs after `summary_memory_range` new turns, when the persona has been idle for `dream_idle_minutes`, or on `/memo`. It checks notes against what was actually said, ignores persona roleplay banter, rejects contradicted notes, and updates pages incrementally using numbered-entry ops (`[memory] dream_mode = "ops"`, default) across 5 fixed coarse sections so untouched entries keep exact wording; set `dream_mode = "rewrite"` for full-page compaction. Every fact gets a date and is tagged 已確認 (confirmed) or 未確認 (unconfirmed).
-- **Each turn**, the persona sees a short index of everyone it knows plus the current speaker's page. Older details are found through `search_memory`.
+- **Each turn**, the persona sees a short index of everyone it knows plus the current speaker's page (every speaker's page when several people are answered together). Older details are found through `search_memory`.
+- **The shared page** (what the persona knows about the group) has two parts: *group rules and in-jokes*, which dreaming keeps short and the code never deletes, and *recent events*, where the code keeps the newest few per person (`[memory] shared_events_per_user`) and moves older ones to a hidden archive page that `search_memory` still finds.
+- **News (optional):** with `[rss] enabled` and some `[[rss.feed]]` entries, the bot fetches those feeds and `search_memory` can find recent items, labelled 新聞. News is outside information: it is never stored as memory and never makes a persona talk on its own.
 - **After a restart**, the persona reloads its recent conversation from the database.
 
 **Upgrading from an older version?** Chats from before the memory system don't have pages yet. Build them with:
@@ -291,15 +304,19 @@ Run everything from the repository root: `config/config.toml` and the default da
 | `helper_func/chat_context_manager.py` | Shared state, one chat turn, dreaming (`ops` / `rewrite`), usage counters |
 | `helper_func/llm_agent_API.py` | OpenAI-compatible client pools, the tool-call loop, the session window |
 | `helper_func/long_term_memory.py` | Search (BM25 + grep + RRF), memory-tool rules, note-dedupe helpers |
-| `helper_func/dreaming.py` | Incremental `ops` & full-page `rewrite` dream prompts and fail-closed parsers |
+| `helper_func/dreaming.py` | Incremental `ops` & full-page `rewrite` dream prompts, person aliases (P1, P2…), fail-closed parsers |
+| `helper_func/memory_page_format.py` | Page format helpers: sections, hidden uid markers, the shared page's event cap and archive, the memory index |
+| `helper_func/mailbox.py` | Batching mentions per persona and channel (reactive / passive timing) |
+| `helper_func/proactive.py` | Personas starting conversations: reasons, backoff, quiet hours |
+| `helper_func/rss_feed.py` | RSS / Atom fetcher (conditional GET, public addresses only) |
 | `helper_func/prompt_preset.py` | Prompt layout (cache-friendly order, depth 0, labelled preview segments) |
 | `helper_func/turn_trace.py` | Per-turn traces for the dashboard (local + remote ingestion) |
 | `helper_func/webui_bridge.py` | Bot → WebUI HTTP bridge (`RemotePendingMessageManager` + best-effort trace/status push) |
 | `helper_func/moderation.py` | Moderation queue (`PendingMessageManager`; the process-wide `pending_manager` is installed by each entry point) |
 | `persona_db/` | SQLite repositories and schema migrations (`DDL.txt` documents the schema) |
 | `webui/` | Dashboard: FastAPI app (`app.py`), standalone `store.py`, `/internal/*` bridge (`internal.py`), live websocket + moderation, `/api/traces`, `/api/health`, `/api/memory` (pages/notes/transcripts/persona editor + prompt preview), static page (`static/`, no build step) |
-| `tests/` | Offline unit tests (`test_memory.py`, `test_db.py`, `test_webui.py`) plus `fake_config.py` (fake LLM provider) and `fake_llm.py` (scripted fake OpenAI client) |
-| `scripts/` | Hand-run CLIs: `seed_test_persona.py` (test data), `headless_runner.py` (terminal chat), `webui_dev.py` (dashboard on synthetic data, port 8071), `backfill_memory_pages.py` (history backfill), `provider_probe.py` (provider/model feature survey), `eval_dedupe.py` · `build_dedupe_set.py` (measure the note dedupe thresholds; labeled pairs in `data/`), `jev_scoring.py` · `jev_postprocess.py` (Jev analysis), `peek_screen/` (OBS frame-grid service) |
+| `tests/` | Offline unit tests (`test_memory.py`, `test_db.py`, `test_webui.py`, `test_rss.py`, `test_mailbox.py`, `test_proactive.py`, `test_eval_dedupe.py`) plus `fake_config.py` (fake LLM provider) and `fake_llm.py` (scripted fake OpenAI client) |
+| `scripts/` | Hand-run CLIs: `seed_test_persona.py` (test data), `headless_runner.py` (terminal chat), `webui_dev.py` (dashboard on synthetic data, port 8071), `backfill_memory_pages.py` (history backfill), `provider_probe.py` (provider/model feature survey), `eval_dedupe.py` · `build_dedupe_set.py` (measure the note dedupe thresholds; labeled pairs in `data/`), `jev_scoring.py` · `jev_postprocess.py` (Jev analysis), `peek_screen/` (OBS frame-grid service), `migrate_shared_page.py` (one-time split of old shared pages into the two parts), `stress_shared_dream.py` (shared-page dreaming on synthetic data) |
 | `docs/` | Developer notes |
 | `output/` | Script outputs (gitignored) |
 
