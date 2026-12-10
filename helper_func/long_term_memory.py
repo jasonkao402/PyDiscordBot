@@ -29,6 +29,7 @@ with warnings.catch_warnings():
     import jieba
     import jieba.finalseg  # ruff: ignore[unused-import]
 
+from helper_func.memory_page_format import page_label, strip_markers
 from persona_db.DatabaseModels import NOTE_PENDING
 
 if TYPE_CHECKING:
@@ -285,7 +286,7 @@ def docs_from_page(page: MemoryPage, label: str, who: str | None = None) -> list
     return [
         MemoryDoc(f"page:{page.page_uid}:{n}", "page", _with_heading(heading, body), _date_of(page.updated_at), label,
                   who=who, body=body)
-        for n, (heading, body) in enumerate(page_entries(page.content))
+        for n, (heading, body) in enumerate(page_entries(strip_markers(page.content)))
     ]
 
 
@@ -326,8 +327,7 @@ class MemoryRetriever:
         for page in self.db.list_memory_pages(persona_uid):
             uid = page.user_uid
             owner = None if uid is None else user_names.get(uid, f"User{uid % 10000}")
-            label = "共用記憶頁" if owner is None else f"{owner}的記憶頁"
-            docs.extend(docs_from_page(page, label, who=owner))
+            docs.extend(docs_from_page(page, page_label(page.subject_key, owner), who=owner))
         # only pending notes: integrated ones now live (curated, possibly updated) in the pages,
         # rejected ones contradicted the transcripts
         docs.extend(docs_from_note(note, "筆記（未整理）") for note in self.db.list_memory_notes(persona_uid, status=NOTE_PENDING))

@@ -18,8 +18,10 @@ from helper_func.dreaming import (
     DEFAULT_DREAM_OPS_SYSTEM,
     DEFAULT_DREAM_SYSTEM,
     FIXED_DREAM_SECTIONS,
+    Aliases,
     build_dream_ops_prompt,
     build_dream_prompt,
+    dream_system_values,
     parse_dream_ops_output,
     parse_dream_output,
     render_template,
@@ -36,10 +38,18 @@ from helper_func.long_term_memory import (
     note_coverage,
     split_page_entries,
 )
+from helper_func.memory_page_format import (
+    append_to_archive,
+    build_memory_index,
+    cap_shared_events,
+    page_marker_uids,
+    render_speaker_memory,
+    strip_markers,
+)
 from helper_func.prompt_preset import PromptLayout, build_layout, volatile_placeholders
 from helper_func.turn_trace import TraceRecorder, outcome
 from helper_func.utilFunc import TWTZ
-from persona_db.DatabaseModels import NOTE_PENDING, SHARED_SUBJECT, user_subject
+from persona_db.DatabaseModels import NOTE_PENDING, SHARED_ARCHIVE_SUBJECT, SHARED_SUBJECT, user_subject
 from persona_db.DedupeLogRepository import STAGE_BELOW, STAGE_EXACT, STAGE_JEV, STAGE_JEV_ERROR, STAGE_LEXICAL
 from persona_db.PersonaDatabase import DB_DEFAULT_PATH, PageConflictError, PersonaDatabase
 
@@ -92,23 +102,6 @@ INLINE_TOOLS = frozenset({"remember"})
 
 def mem_cfg(key: str, default: Any) -> Any:
     return cfg("memory", key, default)
-
-
-def _truncate(text: str, budget: int, suffix: str = "…") -> str:
-    text = (text or "").strip()
-    if len(text) <= budget:
-        return text
-    # Prefer cutting at a newline boundary so markdown bullets/tags aren't chopped mid-line.
-    cut = text.rfind("\n", budget // 2, budget)
-    head = text[:cut] if cut > 0 else text[:budget]
-    return head.rstrip() + ("\n" + suffix if cut > 0 else suffix)
-
-
-def _first_line(text: str) -> str:
-    for line in (text or "").splitlines():
-        if line.strip():
-            return line.strip().lstrip("#").strip()
-    return ""
 
 
 @dataclass
@@ -397,22 +390,12 @@ class ChatContextManager:
         return "…（更多內容可用 search_memory 查詢）" if mem_cfg("agent_tools", True) else "…"
 
     def memory_index(self, persona: Persona) -> str:
-        """Speaker-independent part of the injected layer (system prompt, cacheable): shared page head,
-        everyone the persona knows (first line of each page), and the memory usage rules.
-        Changes only when dreaming rewrites pages."""
-        pages = self.db.list_memory_pages(persona.uid)
-        shared = next((p for p in pages if p.subject_key == SHARED_SUBJECT), None)
-        index_budget = int(mem_cfg("inject_index_chars", 800))
-        index_parts = []
-        if shared:
-            index_parts.append(_truncate(shared.content, index_budget // 2, self._search_hint()))
-        known = [line for p in pages if p.user_uid is not None and (line := _first_line(p.content))]
-        if known:
-            index_parts.append("我認識的人：\n" + "\n".join(f"- {line}" for line in known))
-
-        out = ""
-        if index_parts:
-            out = "<記憶索引>\n" + _truncate("\n".join(index_parts), index_budget, self._search_hint()) + "\n</記憶索引>"
+        """Speaker-independent part of the injected layer (system prompt, cacheable): everyone the persona knows
+        (first line of each page, never cut), the shared page's rules and newest events, and the memory rules.
+        Changes only when pages change (dreaming, WebUI edits)."""
+        index = build_memory_index(self.db.list_memory_pages(persona.uid), int(mem_cfg("inject_index_chars", 800)),
+                                   self._search_hint())
+        out = f"<記憶索引>\n{index}\n</記憶索引>" if index else ""
         if mem_cfg("agent_tools", True):
             rules = cfg("prompt_template", "memory_rules", "") or DEFAULT_MEMORY_RULES
             out = f"{out}\n{rules}" if out else rules
@@ -421,10 +404,8 @@ class ChatContextManager:
     def speaker_memory(self, persona: Persona, user_dict: UserDict) -> str:
         """The current speaker's page (depth 0: differs per speaker in a shared channel)."""
         page = self.db.get_memory_page(persona.uid, user_subject(user_dict.uid))
-        if not page:
-            return ""
-        budget = int(mem_cfg("inject_user_chars", 1500))
-        return f"<關於{user_dict.effective_name}的記憶>\n{_truncate(page.content, budget, self._search_hint())}\n</關於{user_dict.effective_name}的記憶>"
+        return render_speaker_memory(page, user_dict.effective_name, int(mem_cfg("inject_user_chars", 1500)),
+                                     self._search_hint())
 
     async def already_known(
         self, persona: Persona, user_dict: UserDict, note: str, buffered: Sequence[str] = ()
@@ -454,7 +435,7 @@ class ChatContextManager:
                                (SHARED_SUBJECT, "共用記憶頁")):
             page = self.db.get_memory_page(persona.uid, subject)
             if page:
-                sources += [(label, entry) for entry in split_page_entries(page.content)]
+                sources += [(label, entry) for entry in split_page_entries(strip_markers(page.content))]
         names = (user_dict.effective_name, persona.persona_name)
         use_jev = self.jev_api is not None and bool(mem_cfg("use_jev", True))
         # Every compared pair goes to dedupe_log ([memory] dedupe_log), so the thresholds can be evaluated on real
@@ -745,6 +726,25 @@ class ChatContextManager:
         async with lock:
             return await self._consolidate(persona, turns, [], kind="backfill", route=route)
 
+    def _cap_shared_page(self, pid: int, page_writes: list[tuple[str, str]], versions: dict[str, int]) -> int:
+        """Keep only the newest `[memory] shared_events_per_user` events per person on a shared page this pass
+        writes; the rest are appended to the searchable archive page in the same commit. Pure code: the dream
+        model never decides what is forgotten. Returns how many events were archived."""
+        per_user = int(mem_cfg("shared_events_per_user", 5))
+        for i, (subject, content) in enumerate(page_writes):
+            if subject != SHARED_SUBJECT or not content.strip():
+                continue
+            kept, removed = cap_shared_events(content, per_user)
+            if not removed:
+                return 0
+            page_writes[i] = (subject, kept)
+            archive = self.db.get_memory_page(pid, SHARED_ARCHIVE_SUBJECT)
+            versions[SHARED_ARCHIVE_SUBJECT] = archive.version if archive else 0
+            page_writes.append((SHARED_ARCHIVE_SUBJECT, append_to_archive(archive.content if archive else None,
+                                                                          removed)))
+            return len(removed)
+        return 0
+
     async def _consolidate(
         self, persona: Persona, turns: list[ChatInteraction], notes: list, *, kind: str,
         route: tuple[str, str] | None = None,
@@ -762,56 +762,39 @@ class ChatContextManager:
         if any(n.user_uid is None for n in notes):
             # notes without an owner (legacy /memo summaries) may concern anyone this persona knows
             user_uids = list(dict.fromkeys([*user_uids, *self.db.list_users_for_persona(pid)]))
+        shared_page = self.db.get_memory_page(pid, SHARED_SUBJECT)
+        # Local aliases (P1, P2, ...) instead of Discord ids: everyone shown, plus the people in the shared page's
+        # event markers (their pages are not shown, but the model must be able to read and keep the markers).
+        aliases = Aliases.build([*user_uids, *page_marker_uids(shared_page.content if shared_page else "")])
         hint_names = {t.user_uid: t.user_display_name for t in turns if t.user_display_name}
-        names = {uid: self.user_name(uid, hint_names.get(uid)) for uid in user_uids}
+        names = {uid: self.user_name(uid, hint_names.get(uid)) for uid in aliases.by_uid}
         subjects = [SHARED_SUBJECT, *(user_subject(uid) for uid in user_uids)]
+        stored_subject = {aliases.subject(s): s for s in subjects}  # prompt subject -> stored subject
         pages: dict[str, tuple[str, str | None]] = {}
         versions: dict[str, int] = {}
         for subject in subjects:
-            page = self.db.get_memory_page(pid, subject)
+            page = shared_page if subject == SHARED_SUBJECT else self.db.get_memory_page(pid, subject)
             label = "共用" if subject == SHARED_SUBJECT else names[int(subject.removeprefix("user:"))]
-            pages[subject] = (label, page.content if page else None)
+            pages[aliases.subject(subject)] = (label, page.content if page else None)
             versions[subject] = page.version if page else 0
 
         dream_mode = (mode or str(mem_cfg("dream_mode", "ops") or "ops")).strip().lower()
-        today = datetime.now(TWTZ).strftime("%Y-%m-%d (%a)")
         page_chars = int(mem_cfg("page_chars", 1500))
+        values = dream_system_values(persona=persona.persona_name, today=datetime.now(TWTZ).strftime("%Y-%m-%d (%a)"),
+                                     page_chars=page_chars, sections=FIXED_DREAM_SECTIONS)
         use_hints = bool(mem_cfg("use_jev_hints", True))
-        jev_mem = float(mem_cfg("jev_hint_memorable", 0.55)) if use_hints else None
-        jev_imp = float(mem_cfg("jev_hint_impact", 1.70)) if use_hints else None
-
+        inputs = {
+            "persona_name": persona.persona_name, "pages": pages, "notes": notes, "turns": turns,
+            "user_names": names, "aliases": aliases,
+            "jev_hint_memorable": float(mem_cfg("jev_hint_memorable", 0.55)) if use_hints else None,
+            "jev_hint_impact": float(mem_cfg("jev_hint_impact", 1.70)) if use_hints else None,
+        }
         if dream_mode == "ops":
-            system = render_template(
-                cfg("prompt_template", "dream_ops", "") or DEFAULT_DREAM_OPS_SYSTEM,
-                persona=persona.persona_name,
-                today=today,
-                sections="、".join(FIXED_DREAM_SECTIONS),
-            )
-            prompt = build_dream_ops_prompt(
-                persona_name=persona.persona_name,
-                pages=pages,
-                notes=notes,
-                turns=turns,
-                user_names=names,
-                jev_hint_memorable=jev_mem,
-                jev_hint_impact=jev_imp,
-            )
+            system = render_template(cfg("prompt_template", "dream_ops", "") or DEFAULT_DREAM_OPS_SYSTEM, **values)
+            prompt = build_dream_ops_prompt(**inputs, page_chars=page_chars)
         else:
-            system = render_template(
-                cfg("prompt_template", "dream", "") or DEFAULT_DREAM_SYSTEM,
-                persona=persona.persona_name,
-                today=today,
-                page_chars=page_chars,
-            )
-            prompt = build_dream_prompt(
-                persona_name=persona.persona_name,
-                pages=pages,
-                notes=notes,
-                turns=turns,
-                user_names=names,
-                jev_hint_memorable=jev_mem,
-                jev_hint_impact=jev_imp,
-            )
+            system = render_template(cfg("prompt_template", "dream", "") or DEFAULT_DREAM_SYSTEM, **values)
+            prompt = build_dream_prompt(**inputs)
 
         response = await self.llm_api.complete(
             system, prompt,
@@ -828,23 +811,28 @@ class ChatContextManager:
             plan = parse_dream_ops_output(
                 response.response_text,
                 pages={s: c for s, (_, c) in pages.items()},
-                allowed_subjects=set(subjects),
+                allowed_subjects=set(pages),
                 note_uids={n.note_uid for n in notes},
+                aliases=aliases,
+                default_who=list(dict.fromkeys(t.user_uid for t in turns)),
             )
         else:
             plan = parse_dream_output(
                 response.response_text,
-                allowed_subjects=set(subjects),
+                allowed_subjects=set(pages),
                 note_uids={n.note_uid for n in notes},
                 max_page_chars=page_chars * 2,
+                aliases=aliases,
             )
         if plan is None:
             logger.warning("Unparseable dream output for persona %s:\n%s", pid, response.response_text[:2000])
             return DreamResult(ok=False, message="整理結果無法解析（未寫入任何資料）。", token_usage=response.token_usage)
 
+        page_writes = [(stored_subject[subject], content) for subject, content in plan.pages]
+        archived = self._cap_shared_page(pid, page_writes, versions)
         consolidated = [t.msg_uid for t in turns]
         try:
-            self.db.commit_dream(pid, plan.pages, plan.verdicts, consolidated, expected_versions=versions)
+            self.db.commit_dream(pid, page_writes, plan.verdicts, consolidated, expected_versions=versions)
         except PageConflictError as e:
             return DreamResult(ok=False, conflict=True, token_usage=response.token_usage,
                                message=f"記憶頁在整理期間被其他程序更新（{e}），這批未寫入，可以重試。")
@@ -852,8 +840,9 @@ class ChatContextManager:
         return DreamResult(
             ok=True,
             message="整理完成。",
-            pages_changed=[subject if subject == SHARED_SUBJECT else f"{subject}（{pages[subject][0]}）"
-                           for subject, _ in plan.pages],
+            pages_changed=[subject if subject == SHARED_SUBJECT else f"{stored_subject[subject]}（{pages[subject][0]}）"
+                           for subject, _ in plan.pages] + ([f"{SHARED_ARCHIVE_SUBJECT}（+{archived} 件較早的事件）"]
+                                                            if archived else []),
             notes_integrated=sum(1 for _, integrated, _ in plan.verdicts if integrated),
             notes_rejected=[(uid, reason) for uid, integrated, reason in plan.verdicts if not integrated],
             turns_consolidated=len(consolidated),

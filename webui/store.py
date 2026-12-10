@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from config_loader import cfg, config_toml
 from helper_func.long_term_memory import DEFAULT_MEMORY_RULES, MemoryRetriever, SearchHit
-from persona_db.DatabaseModels import SHARED_SUBJECT, user_subject
+from helper_func.memory_page_format import build_memory_index, render_speaker_memory
+from persona_db.DatabaseModels import user_subject
 from persona_db.PersonaDatabase import DB_DEFAULT_PATH, PersonaDatabase
 
 if TYPE_CHECKING:
@@ -53,22 +54,6 @@ def billing_by_model() -> dict[str, str]:
         if isinstance(section, dict) and (model := str(section.get("model") or "")):
             modes.setdefault(model, set()).add(billing_for_provider(name))
     return {m: (next(iter(s)) if len(s) == 1 else "mixed") for m, s in modes.items()}
-
-
-def _truncate(text: str, budget: int, suffix: str = "…") -> str:
-    text = (text or "").strip()
-    if len(text) <= budget:
-        return text
-    cut = text.rfind("\n", budget // 2, budget)
-    head = text[:cut] if cut > 0 else text[:budget]
-    return head.rstrip() + ("\n" + suffix if cut > 0 else suffix)
-
-
-def _first_line(text: str) -> str:
-    for line in (text or "").splitlines():
-        if line.strip():
-            return line.strip().lstrip("#").strip()
-    return ""
 
 
 class MemoryStore:
@@ -135,19 +120,9 @@ class MemoryStore:
         return "…（更多內容可用 search_memory 查詢）" if cfg("memory", "agent_tools", True) else "…"
 
     def memory_index(self, persona: Persona) -> str:
-        pages = self.db.list_memory_pages(persona.uid)
-        shared = next((p for p in pages if p.subject_key == SHARED_SUBJECT), None)
-        index_budget = int(cfg("memory", "inject_index_chars", 800))
-        index_parts = []
-        if shared:
-            index_parts.append(_truncate(shared.content, index_budget // 2, self._search_hint()))
-        known = [line for p in pages if p.user_uid is not None and (line := _first_line(p.content))]
-        if known:
-            index_parts.append("我認識的人：\n" + "\n".join(f"- {line}" for line in known))
-
-        out = ""
-        if index_parts:
-            out = "<記憶索引>\n" + _truncate("\n".join(index_parts), index_budget, self._search_hint()) + "\n</記憶索引>"
+        index = build_memory_index(self.db.list_memory_pages(persona.uid),
+                                   int(cfg("memory", "inject_index_chars", 800)), self._search_hint())
+        out = f"<記憶索引>\n{index}\n</記憶索引>" if index else ""
         if cfg("memory", "agent_tools", True):
             rules = cfg("prompt_template", "memory_rules", "") or DEFAULT_MEMORY_RULES
             out = f"{out}\n{rules}" if out else rules
@@ -155,10 +130,8 @@ class MemoryStore:
 
     def speaker_memory(self, persona: Persona, user_dict: UserDict) -> str:
         page = self.db.get_memory_page(persona.uid, user_subject(user_dict.uid))
-        if not page:
-            return ""
-        budget = int(cfg("memory", "inject_user_chars", 1500))
-        return f"<關於{user_dict.effective_name}的記憶>\n{_truncate(page.content, budget, self._search_hint())}\n</關於{user_dict.effective_name}的記憶>"
+        return render_speaker_memory(page, user_dict.effective_name, int(cfg("memory", "inject_user_chars", 1500)),
+                                     self._search_hint())
 
     def dream_status(self, persona_uid: int) -> dict[str, Any]:
         unconsolidated = self.db.count_unconsolidated_interactions(persona_uid)

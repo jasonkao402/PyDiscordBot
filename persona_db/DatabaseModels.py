@@ -113,6 +113,9 @@ class PersonaMemories:
 
 
 SHARED_SUBJECT = "shared"
+# Events capped off the shared page (helper_func.memory_page_format.cap_shared_events): searchable, never in the
+# index, never shown to dreaming.
+SHARED_ARCHIVE_SUBJECT = "shared:archive"
 
 
 def user_subject(user_uid: int) -> str:
@@ -125,7 +128,7 @@ class MemoryPage:
 
     page_uid: int
     persona_uid: int
-    subject_key: str  # SHARED_SUBJECT or user_subject(uid)
+    subject_key: str  # SHARED_SUBJECT, SHARED_ARCHIVE_SUBJECT or user_subject(uid)
     content: str
     version: int = 1
     source_msg_uids: list[int] = field(default_factory=list)
