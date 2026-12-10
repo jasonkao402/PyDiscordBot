@@ -145,6 +145,7 @@ async def list_personas(state: StateDep) -> list[dict]:
         "notes": _note_counts(state, p.uid),
         "dream": state.dream_status(p.uid),
         "last_interaction": p.last_interaction_recv_at,
+        "reply_mode": state.db.get_persona_flow(p.uid)[0],
     } for p in state.db.list_all_personas()]
 
 

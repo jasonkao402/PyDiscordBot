@@ -305,7 +305,8 @@ def docs_from_feed_item(item: FeedItem) -> MemoryDoc:
 
 def docs_from_transcript(ci: ChatInteraction, persona_name: str) -> MemoryDoc:
     who = ci.user_display_name or ci.user_internal_name or f"User{ci.user_uid % 10000}"
-    text = f"{who}：{ci.user_prompt or ''}\n{persona_name}：{ci.main_content or ''}"
+    said = ci.user_prompt or "" if ci.multi_speaker else f"{who}：{ci.user_prompt or ''}"  # a batch names everyone
+    text = f"{said}\n{persona_name}：{ci.main_content or ''}"
     return MemoryDoc(f"msg:{ci.msg_uid}", "transcript", text, _date_of(ci.created_at), "對話紀錄", ci.jev_topic, who)
 
 

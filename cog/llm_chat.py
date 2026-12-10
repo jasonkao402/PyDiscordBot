@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import base64
 from typing import TYPE_CHECKING
 
 import discord
@@ -8,8 +7,10 @@ from discord import ButtonStyle, Color, Embed, Interaction, Message, app_command
 from discord.ext import commands, tasks
 
 from config_loader import cfg
+from helper_func.mailbox import Mailbox, build_batch
 from helper_func.rss_feed import feed_configs, refresh_feeds
-from helper_func.utilFunc import UserDict, dev_check, fetch_obs_grid, long_message_splitter
+from helper_func.utilFunc import UserDict, dev_check, download_image, fetch_obs_grid, long_message_splitter
+from persona_db.ChatFlowRepository import REPLY_PASSIVE, REPLY_REACTIVE
 from persona_db.DatabaseModels import user_subject
 
 if TYPE_CHECKING:
@@ -19,6 +20,7 @@ if TYPE_CHECKING:
 
     from helper_func.chat_context_manager import ChatContextManager, DreamResult
     from helper_func.moderation import TrimedResponse
+    from persona_db.ChatFlowRepository import MailItem
     from persona_db.DatabaseModels import ChatInteraction, Persona
     from setup_bot import MyBot
 
@@ -114,12 +116,15 @@ class LLMChatCog(commands.Cog):
             print("Debug channel not found or invalid. Debug messages will be printed to console.")
 
     async def cog_load(self):
+        self.mailbox = Mailbox(self.db, self._deliver_mail, lambda persona_uid: self.db.get_persona_flow(persona_uid)[0])
+        self.state.spawn(self._resume_mailbox())
         self.idle_dream_loop.start()
         if cfg("rss", "enabled", False) and feed_configs():
             self.rss_loop.change_interval(minutes=float(cfg("rss", "fetch_minutes", 30)))
             self.rss_loop.start()
 
     async def cog_unload(self):
+        await self.mailbox.close()
         self.idle_dream_loop.cancel()
         self.rss_loop.cancel()
 
@@ -179,6 +184,27 @@ class LLMChatCog(commands.Cog):
             else:
                 print(f"Selected persona {persona_id} of user {_user_id} not found in database.")
 
+    async def _resume_mailbox(self) -> None:
+        await self.bot.wait_until_ready()
+        if resumed := self.mailbox.resume():
+            print(f"[mailbox] answering mail left from before the restart in {resumed} channel(s)")
+
+    async def _deliver_mail(self, key: tuple[int, int], items: list[MailItem]) -> None:
+        """Answer one mailbox batch: one turn, one reply message (mentioning the other senders)."""
+        persona_uid, channel_id = key
+        persona = self.persona_cache.get(persona_uid) or self.db.get_persona_no_check(persona_uid)
+        channel = self.bot.get_channel(channel_id)
+        if persona is None or not isinstance(channel, discord.abc.Messageable):
+            print(f"[mailbox] dropping {len(items)} item(s): persona #{persona_uid} or channel {channel_id} is gone")
+            return
+        batch = build_batch(items)
+        people = [self.discord_user_cache.get(s.uid) or UserDict(uid=s.uid, name=s.user_name, preferred_name=s.display_name)
+                  for s in batch.speakers]
+        image_b64, image_mime = await download_image(batch.image_url) if batch.image_url else (None, "image/jpeg")
+        mentions = " ".join(f"<@{p.uid}>" for p in people) if batch.multi_speaker else ""
+        await self._run_persona_chat(channel, people[0], batch.content, image_b64=image_b64, image_mime=image_mime,
+                                     persona=persona, participants=people, mention_line=mentions)
+
     async def _run_persona_chat(
         self,
         target: Messageable,
@@ -188,10 +214,15 @@ class LLMChatCog(commands.Cog):
         image_b64: str | None = None,
         image_mime: str = "image/jpeg",
         stored_prompt: str | None = None,
+        persona: Persona | None = None,
+        participants: list[UserDict] | None = None,
+        mention_line: str = "",
     ) -> None:
-        """Shared by @mention chat and /peek: memory-aware reply, then Jev + dreaming in the background."""
-        await self.handle_cache(user_dict, target)
-        persona = self._selected_persona(user_dict.uid)
+        """Shared by the mailbox and /peek: memory-aware reply, then Jev + dreaming in the background.
+        The caller holds the persona's turn lock (Mailbox.lock), so turns of one persona never race."""
+        if persona is None:
+            await self.handle_cache(user_dict, target)
+            persona = self._selected_persona(user_dict.uid)
         user_dict = self.discord_user_cache.get(user_dict.uid, user_dict)
         if not persona:
             await target.send("No persona selected. Use /selectpersona to select one.")
@@ -204,7 +235,8 @@ class LLMChatCog(commands.Cog):
 
         async with target.typing():
             response = await self.state.chat(
-                persona, user_dict, content, image_b64=image_b64, image_mime=image_mime, stored_prompt=stored_prompt
+                persona, user_dict, content, image_b64=image_b64, image_mime=image_mime, stored_prompt=stored_prompt,
+                participants=participants or (),
             )
 
         if response.rejected:
@@ -214,7 +246,8 @@ class LLMChatCog(commands.Cog):
             await target.send(f"Error from LLM API: {response.response_text[:1800]}")
             return
 
-        msg_response_text = await long_message_splitter(target, response.response_text, title=persona.persona_name)
+        text = f"-# {mention_line}\n{response.response_text}" if mention_line else response.response_text
+        msg_response_text = await long_message_splitter(target, text, title=persona.persona_name)
         await self._post_turn_debug(persona, response, msg_response_text)
         self.state.spawn(self._analyze_and_report(persona, user_dict, response.interaction))
         if self.state.should_dream(persona.uid):
@@ -268,14 +301,18 @@ class LLMChatCog(commands.Cog):
                 return
 
             content = message.content.replace(self.bot.user.mention, "", 1).strip()
-            image_b64, image_mime = None, "image/jpeg"
-            if message.attachments:
-                attachment = message.attachments[0]
-                if attachment.content_type and attachment.content_type.startswith("image/"):
-                    image_b64 = base64.b64encode(await attachment.read()).decode("utf-8")
-                    image_mime = attachment.content_type.split(";")[0]
+            image_url = next((a.url for a in message.attachments
+                              if a.content_type and a.content_type.startswith("image/")), None)
             user_dict = UserDict(uid=user.id, name=user.name, preferred_name=user.display_name)
-            await self._run_persona_chat(channel, user_dict, content, image_b64=image_b64, image_mime=image_mime)
+            await self.handle_cache(user_dict, channel)
+            persona = self._selected_persona(user.id)
+            if not persona:
+                await channel.send("No persona selected. Use /selectpersona to select one.")
+                return
+            speaker = self.discord_user_cache.get(user.id, user_dict)
+            # answered in a batch by the mailbox: after a short debounce (reactive) or later (passive)
+            self.mailbox.post(persona.uid, channel.id, user.id, user.name, speaker.effective_name, message.id,
+                              content, image_url)
 
     @tasks.loop(minutes=5)
     async def idle_dream_loop(self):
@@ -394,6 +431,28 @@ class LLMChatCog(commands.Cog):
             ephemeral=True,
         )
 
+    @app_commands.command(name="replymode", description="角色怎麼回覆 @：reactive 馬上回、passive 累積一陣子再一起回")
+    @app_commands.describe(mode="不填就只顯示目前的設定")
+    @app_commands.choices(mode=[
+        app_commands.Choice(name="reactive：幾秒內回覆（同時的訊息合併成一次）", value=REPLY_REACTIVE),
+        app_commands.Choice(name="passive：累積一陣子再一起回，像偶爾看一下手機", value=REPLY_PASSIVE),
+    ])
+    async def replymode(self, interaction: Interaction, mode: app_commands.Choice[str] | None = None):
+        """Show or set how the selected persona answers mentions (mailbox mode)."""
+        persona = await self._persona_for(interaction)
+        if not persona:
+            await interaction.response.send_message("No persona selected. Use /selectpersona to select one.", ephemeral=True)
+            return
+        current, _ = self.db.get_persona_flow(persona.uid)
+        if mode is None:
+            await interaction.response.send_message(f"{persona.persona_name} 目前是 {current}。", ephemeral=True)
+            return
+        if not self._can_manage(persona, interaction.user.id):
+            await interaction.response.send_message("只有角色擁有者或管理員可以改回覆模式。", ephemeral=True)
+            return
+        self.db.set_persona_flow(persona.uid, reply_mode=mode.value)
+        await interaction.response.send_message(f"{persona.persona_name} 的回覆模式：{current} → {mode.value}")
+
     @commands.hybrid_command(name="peek", description="讓角色看看主人的 OBS 畫面（管理員限定）")
     @app_commands.describe(prompt="想問角色的話（可省略）")
     @_admin_or_owner_check()
@@ -411,8 +470,14 @@ class LLMChatCog(commands.Cog):
             return
         prompt = prompt.strip() or PEEK_DEFAULT_PROMPT
         user_dict = UserDict(uid=ctx.author.id, name=ctx.author.name, preferred_name=ctx.author.display_name)
-        await self._run_persona_chat(ctx, user_dict, prompt, image_b64=image_b64, image_mime="image/jpeg",
-                                     stored_prompt=f"[畫面截圖] {prompt}")
+        await self.handle_cache(user_dict, ctx.channel)
+        persona = self._selected_persona(user_dict.uid)
+        if not persona:
+            await ctx.send("No persona selected. Use /selectpersona to select one.")
+            return
+        async with self.mailbox.lock(persona.uid):  # never races a mailbox batch of the same persona
+            await self._run_persona_chat(ctx, user_dict, prompt, image_b64=image_b64, image_mime="image/jpeg",
+                                         stored_prompt=f"[畫面截圖] {prompt}", persona=persona)
 
 
 async def setup(bot: MyBot):

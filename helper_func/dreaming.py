@@ -256,8 +256,14 @@ def _render_inputs(
     if not turns:
         out.append("（無）")
     for ci in turns:
-        who = ci.user_display_name or user_names.get(ci.user_uid) or f"User{ci.user_uid % 10000}"
-        ref = aliases.by_uid.get(ci.user_uid, f"user:{ci.user_uid}") if aliases else f"user:{ci.user_uid}"
+        def ref_of(uid: int) -> str:
+            return aliases.by_uid.get(uid, f"user:{uid}") if aliases else f"user:{uid}"
+        if ci.multi_speaker:  # a mailbox batch: the prompt already reads "A said …\nB said …"
+            who = "、".join(user_names.get(uid) or f"User{uid % 10000}" for uid in ci.participant_uids)
+            ref = "、".join(ref_of(uid) for uid in ci.participant_uids)
+        else:
+            who = ci.user_display_name or user_names.get(ci.user_uid) or f"User{ci.user_uid % 10000}"
+            ref = ref_of(ci.user_uid)
         line = (
             f"[{(ci.created_at or '')[:16].replace('T', ' ')}] {who}（{ref}）：{_clip(ci.user_prompt, turn_chars)}\n"
             f"  {persona_name}：{_clip(ci.main_content, turn_chars)}"

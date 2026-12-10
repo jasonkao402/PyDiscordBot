@@ -3,14 +3,14 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from persona_db.DatabaseModels import ChatInteraction
-from persona_db.helper_func import SQLiteRepository, iso_timestamp
+from persona_db.helper_func import SQLiteRepository, iso_timestamp, join_uid_list, split_uid_list
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
 _COLUMNS = (
     "msg_uid, user_uid, persona_uid, created_at, is_memorized, main_content, summary, user_prompt, "
-    "user_internal_name, user_display_name, jev_intent, jev_topic, jev_memorable, jev_impact"
+    "user_internal_name, user_display_name, jev_intent, jev_topic, jev_memorable, jev_impact, participant_uids"
 )
 
 # Columns added after the original schema; applied with PersonaDatabase._ensure_column
@@ -24,6 +24,8 @@ MIGRATION_COLUMNS: dict[str, str] = {
     # set when a dreaming pass reads the turn; NULL + is_memorized=1 = history marked done by the v1
     # migration but never dreamed (what backfill_memory_pages.py processes)
     "consolidated_at": "TEXT DEFAULT NULL",
+    # a mailbox batch with several speakers: every sender in order (user_uid is the first); NULL = one speaker
+    "participant_uids": "TEXT DEFAULT NULL",
 }
 
 
@@ -43,6 +45,7 @@ def _chat_interaction_from_row(row: tuple) -> ChatInteraction:
         jev_topic=row[11],
         jev_memorable=row[12],
         jev_impact=row[13],
+        participant_uids=split_uid_list(row[14]) if row[14] else [],
     )
 
 class ChatInteractionRepository(SQLiteRepository):
@@ -93,7 +96,7 @@ class ChatInteractionRepository(SQLiteRepository):
         """Persist the exact ChatInteraction object that lives in session memory (single msg_uid source)."""
         with self.connection() as conn:
             cursor = conn.execute(
-                f"INSERT INTO chat_interactions ({_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                f"INSERT INTO chat_interactions ({_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     ci.msg_uid,
                     ci.user_uid,
@@ -109,6 +112,7 @@ class ChatInteractionRepository(SQLiteRepository):
                     ci.jev_topic,
                     ci.jev_memorable,
                     ci.jev_impact,
+                    join_uid_list(ci.participant_uids) if len(ci.participant_uids) > 1 else None,
                 ),
             )
             return cursor.rowcount > 0

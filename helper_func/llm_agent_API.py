@@ -287,7 +287,7 @@ class LLMAPI:
                 _user_role_name = interaction.user_internal_name or f"User{interaction.user_uid % 10000}"
                 _content = (
                     f"{interaction.user_display_name} said {interaction.user_prompt}"
-                    if interaction.user_display_name
+                    if interaction.user_display_name and not interaction.multi_speaker
                     else interaction.user_prompt
                 )
                 messages.extend(({"role": "user", "content": _content, "name": _user_role_name},
@@ -539,6 +539,7 @@ class LLMAPI:
         msg_uid: int | None = None,
         trace: TurnTrace | None = None,
         inline_tools: frozenset[str] = frozenset(),
+        participant_uids: list[int] | None = None,
     ) -> TrimedResponse:
         """Get a response from the LLM for a given persona and user prompt (and message context from recent memory).
 
@@ -561,7 +562,8 @@ class LLMAPI:
         _debug_user_persona_pair = f"{wcformat(_user_dict.name)}@{persona_name}"
         print(f"{_debug_user_persona_pair}: {prompt_str}\n")
 
-        said = f"{_user_dict.effective_name} said {prompt_str}"
+        # a mailbox batch with several speakers already reads "A said …\nB said …"
+        said = prompt_str if participant_uids and len(participant_uids) > 1 else f"{_user_dict.effective_name} said {prompt_str}"
         latest_prompt = {
             "role": "user",
             "content": f"{depth0}\n\n{said}" if depth0 else said,
@@ -612,6 +614,7 @@ class LLMAPI:
             user_prompt=stored_prompt if stored_prompt is not None else prompt_str,
             user_internal_name=_user_dict.role_name,
             user_display_name=_user_dict.effective_name,
+            participant_uids=list(participant_uids or []),
         )
         self._append_session(_persona.uid, interaction)
         response.interaction = interaction

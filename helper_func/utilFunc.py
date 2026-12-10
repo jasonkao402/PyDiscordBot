@@ -153,6 +153,37 @@ async def fetch_obs_grid() -> str | None:
     return base64.b64encode(response.content).decode("ascii")
 
 
+IMAGE_MAX_BYTES = 8_000_000
+
+
+async def _read_image(url: str, max_bytes: int) -> tuple[bytes, str] | None:
+    async with httpx.AsyncClient(timeout=15) as client, client.stream("GET", url) as response:
+        response.raise_for_status()
+        mime = response.headers.get("content-type", "").split(";")[0]
+        if not mime.startswith("image/"):
+            return None
+        body = bytearray()
+        async for chunk in response.aiter_bytes():
+            body += chunk
+            if len(body) > max_bytes:
+                logger.warning("image larger than %s bytes skipped: %s", max_bytes, url)
+                return None
+        return bytes(body), mime
+
+
+async def download_image(url: str, max_bytes: int = IMAGE_MAX_BYTES) -> tuple[str | None, str]:
+    """(base64, mime) of a Discord attachment image, or (None, "image/jpeg") when it cannot be fetched. The mailbox
+    keeps only the attachment URL, so the image is downloaded when its batch is answered."""
+    try:
+        result = await _read_image(url, max_bytes)
+    except httpx.HTTPError as e:
+        logger.warning("image download failed (%s): %r", url, e)
+        return None, "image/jpeg"
+    if result is None:
+        return None, "image/jpeg"
+    return base64.b64encode(result[0]).decode("ascii"), result[1]
+
+
 # Placeholders whose value changes between requests. Inside the system prompt they break provider prefix
 # caching, so prompt_preset keeps them for the depth-0 block (see helper_func/prompt_preset.py).
 VOLATILE_PLACEHOLDERS = ("time", "user", "descr")

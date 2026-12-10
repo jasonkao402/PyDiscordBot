@@ -95,6 +95,17 @@ class ChatInteraction:
     jev_topic: str | None = None
     jev_memorable: float | None = None
     jev_impact: float | None = None
+    # mailbox batch with several speakers: every sender in order (user_uid is the first). [] = one speaker, and
+    # then user_prompt is that speaker's words; with several, user_prompt is already "A said …\nB said …".
+    participant_uids: list[int] = field(default_factory=list)
+
+    @property
+    def multi_speaker(self) -> bool:
+        return len(self.participant_uids) > 1
+
+    @property
+    def speaker_uids(self) -> list[int]:
+        return self.participant_uids if self.multi_speaker else [self.user_uid]
 
     @property
     def chat_text(self):

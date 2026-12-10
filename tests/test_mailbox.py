@@ -1,0 +1,195 @@
+"""Mailbox batching (reactive / passive) and turns with several speakers.
+
+Offline: in-memory DB, fake LLM, millisecond timings.
+    python -m unittest tests.test_mailbox
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import unittest
+
+from tests import fake_config
+
+fake_config.install()
+
+from helper_func import dreaming  # ruff: ignore[module-import-not-at-top-of-file]
+from helper_func import moderation  # ruff: ignore[module-import-not-at-top-of-file]
+from helper_func.chat_context_manager import ChatContextManager  # ruff: ignore[module-import-not-at-top-of-file]
+from helper_func.llm_agent_API import LLMAPI  # ruff: ignore[module-import-not-at-top-of-file]
+from helper_func.mailbox import Mailbox, MailboxTiming, build_batch, flush_deadline  # ruff: ignore[module-import-not-at-top-of-file]
+from helper_func.moderation import PendingMessageManager  # ruff: ignore[module-import-not-at-top-of-file]
+from helper_func.utilFunc import UserDict  # ruff: ignore[module-import-not-at-top-of-file]
+from persona_db.ChatFlowRepository import REPLY_PASSIVE, REPLY_REACTIVE, MailItem  # ruff: ignore[module-import-not-at-top-of-file]
+from persona_db.DatabaseModels import user_subject  # ruff: ignore[module-import-not-at-top-of-file]
+from persona_db.PersonaDatabase import PersonaDatabase  # ruff: ignore[module-import-not-at-top-of-file]
+from tests.fake_llm import FakeClient  # ruff: ignore[module-import-not-at-top-of-file]
+from tests.fake_llm import resp as _resp  # ruff: ignore[module-import-not-at-top-of-file]
+from tests.fake_llm import tool_call as _tool_call  # ruff: ignore[module-import-not-at-top-of-file]
+
+FAST = MailboxTiming(reactive_debounce=0.05, reactive_max_wait=0.3, passive_delay=0.3, passive_jitter=0.0,
+                     passive_flush_count=3, max_batch=10)
+CH = 777
+
+
+def _item(uid: int, name: str, text: str, image: str | None = None, msg: int = 1) -> MailItem:
+    return MailItem(0, 1, CH, uid, name.lower(), name, msg, text, image, "")
+
+
+class TestBatchShape(unittest.TestCase):
+    def test_single_speaker_messages_are_joined(self):
+        batch = build_batch([_item(5, "石蓮", "在嗎", msg=1), _item(5, "石蓮", "", image="u1", msg=2)])
+        self.assertFalse(batch.multi_speaker)
+        self.assertEqual(batch.content, "在嗎\n（傳了一張圖片）")
+        self.assertEqual((batch.image_url, batch.reply_to), ("u1", 2))
+
+    def test_several_speakers_keep_first_come_first_served_order(self):
+        batch = build_batch([_item(6, "園崎信", "早"), _item(5, "石蓮", "早安"), _item(6, "園崎信", "今天打副本？")])
+        self.assertEqual([s.uid for s in batch.speakers], [6, 5])  # the first sender owns the turn
+        self.assertEqual(batch.content, "園崎信 said 早\n石蓮 said 早安\n園崎信 said 今天打副本？")
+
+    def test_deadlines(self):
+        self.assertEqual(flush_deadline(REPLY_REACTIVE, now=10, first_seen=10, count=1, timing=FAST,
+                                        passive_deadline=None), 10.05)
+        self.assertEqual(flush_deadline(REPLY_REACTIVE, now=10.29, first_seen=10, count=9, timing=FAST,
+                                        passive_deadline=None), 10.3)  # max wait caps the debounce
+        self.assertEqual(flush_deadline(REPLY_PASSIVE, now=10, first_seen=9, count=1, timing=FAST,
+                                        passive_deadline=12), 12)
+        self.assertEqual(flush_deadline(REPLY_PASSIVE, now=10, first_seen=9, count=3, timing=FAST,
+                                        passive_deadline=12), 10)  # enough mail: answer now
+
+
+class TestMailboxScheduling(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.db = PersonaDatabase(":memory:")
+        self.pid = self.db.create_persona("哈基亞", "你是貓娘女僕。", 1, True)
+        self.delivered: list[list[str]] = []
+        self.gate: asyncio.Event | None = None
+
+        async def deliver(_key, items):
+            if self.gate is not None:
+                await self.gate.wait()
+            self.delivered.append([i.content for i in items])
+
+        self.box = Mailbox(self.db, deliver, lambda pid: self.db.get_persona_flow(pid)[0], timing=FAST)
+
+    async def asyncTearDown(self):
+        await self.box.close()
+
+    def _post(self, text: str, uid: int = 5):
+        self.box.post(self.pid, CH, uid, "u", "U", None, text)
+
+    async def test_reactive_burst_becomes_one_turn(self):
+        for text in ("a", "b", "c"):
+            self._post(text)
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.15)
+        self.assertEqual(self.delivered, [["a", "b", "c"]])
+        self.assertEqual(self.db.pending_mail(self.pid, CH), [])
+
+    async def test_passive_waits_then_answers_early_when_mail_piles_up(self):
+        self.db.set_persona_flow(self.pid, reply_mode=REPLY_PASSIVE)
+        self._post("one")
+        await asyncio.sleep(0.1)
+        self.assertEqual(self.delivered, [])  # passive: still waiting
+        self._post("two")
+        self._post("three")  # passive_flush_count reached
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.delivered, [["one", "two", "three"]])
+
+    async def test_mail_arriving_during_a_reply_is_the_next_batch_and_never_interrupts_it(self):
+        self.gate = asyncio.Event()
+        self._post("first")
+        await asyncio.sleep(0.1)  # the first batch is now being answered (blocked on the gate)
+        self._post("second")
+        await asyncio.sleep(0.1)
+        self.gate.set()
+        await asyncio.sleep(0.15)
+        self.assertEqual(self.delivered, [["first"], ["second"]])
+
+    async def test_failed_delivery_is_not_retried_and_resume_answers_leftovers(self):
+        async def boom(_key, _items):
+            raise RuntimeError("LLM down")
+        self.box.deliver = boom
+        self._post("x")
+        await asyncio.sleep(0.15)
+        self.assertEqual(self.db.pending_mail(self.pid, CH), [])  # marked processed, no retry loop
+
+        self.db.add_mail(self.pid, CH, 5, "u", "U", None, "left before restart")
+        fresh = Mailbox(self.db, lambda _k, items: self._record(items), lambda _pid: REPLY_PASSIVE, timing=FAST)
+        self.assertEqual(fresh.resume(), 1)
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.delivered, [["left before restart"]])  # answered at once, even when passive
+        await fresh.close()
+
+    async def _record(self, items):
+        self.delivered.append([i.content for i in items])
+
+    async def test_last_channel_is_remembered_per_user(self):
+        self.db.create_discord_user(5)
+        self._post("hi")
+        self.assertEqual(self.db.get_user_flow(5), (CH, False))
+
+
+class TestMultiSpeakerTurn(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        manager = PendingMessageManager()
+        manager.window = 0.01
+        moderation.pending_manager = manager
+        self.state = ChatContextManager(db_path=":memory:")
+        self.db = self.state.db
+        pid = self.db.create_persona("哈基亞", "你是貓娘女僕。", 1, True)
+        self.persona = self.db.get_persona_no_check(pid)
+        self.shilian = UserDict(uid=5, name="shilian", preferred_name="石蓮", descr="寫程式的")
+        self.shin = UserDict(uid=6, name="shin", preferred_name="園崎信")
+        self.db.commit_dream(pid, [(user_subject(5), "# 石蓮：作者\n- 喜歡貓"), (user_subject(6), "# 園崎信：設定師\n- 喜歡科幻")],
+                             [], [])
+
+    async def test_batch_turn_sees_everyone_and_attributes_notes(self):
+        client = FakeClient([
+            _resp(content="兩位早安！", tool_calls=[_tool_call("c1", "remember", {"content": "園崎信下週要交稿",
+                                                                               "about": "園崎信"})]),
+        ])
+        self.state.llm_api.llm_apis = [client]
+        content = "石蓮 said 早\n園崎信 said 我下週要交稿"
+        response = await self.state.chat(self.persona, self.shilian, content, participants=[self.shilian, self.shin])
+        self.assertEqual(response._code, 200, response.response_text)
+
+        sent = next(m["content"] for m in reversed(client.completions.calls[0]["messages"]) if m["role"] == "user")
+        self.assertIn("這次有好幾個人說話（依序）：石蓮、園崎信", sent)
+        self.assertIn("<關於石蓮的記憶>", sent)
+        self.assertIn("<關於園崎信的記憶>", sent)
+        self.assertTrue(sent.endswith("石蓮 said 早\n園崎信 said 我下週要交稿"))  # no extra "石蓮 said" prefix
+
+        ci = self.db.get_chat_interaction(response.interaction.msg_uid)
+        self.assertEqual((ci.user_uid, ci.participant_uids), (5, [5, 6]))
+        self.assertEqual([(n.user_uid, n.content) for n in self.db.list_memory_notes(self.persona.uid)],
+                         [(6, "園崎信下週要交稿")])
+        history = LLMAPI.expand_chat_interaction_to_messages([ci])
+        self.assertEqual(history[0]["content"], content)
+
+        # dreaming shows every speaker of the batch and may update all their pages
+        prompt = dreaming.build_dream_ops_prompt(
+            persona_name="哈基亞", pages={}, notes=[], turns=[ci], user_names={5: "石蓮", 6: "園崎信"},
+            aliases=dreaming.Aliases.build([5, 6]))
+        self.assertIn("石蓮、園崎信（P1、P2）：石蓮 said 早", prompt)
+
+        # /goback reverts the whole batch
+        result = self.state.goback(self.persona.uid)
+        self.assertEqual(result.interaction.msg_uid, ci.msg_uid)
+        self.assertEqual(self.db.list_memory_notes(self.persona.uid), [])
+
+    async def test_dream_loads_every_speakers_page(self):
+        self.state.llm_api.llm_apis = [FakeClient([_resp(content="好")])]
+        await self.state.chat(self.persona, self.shilian, "石蓮 said a\n園崎信 said b",
+                              participants=[self.shilian, self.shin])
+        dream_json = json.dumps({"ops": [{"subject": "user:P2", "op": "add", "section": "基本與近況", "text": "交稿中"}],
+                                 "notes": []}, ensure_ascii=False)
+        self.state.llm_api.llm_apis = [FakeClient([_resp(content=dream_json)])]
+        result = await self.state.dream(self.persona)
+        self.assertTrue(result.ok, result.message)
+        self.assertIn("交稿中", self.db.get_memory_page(self.persona.uid, user_subject(6)).content)
+
+
+if __name__ == "__main__":
+    unittest.main()

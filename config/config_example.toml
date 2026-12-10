@@ -96,6 +96,16 @@ timeout = 15                 # seconds per request
 # url = "https://example.com/rss.xml"
 # personas = []               # persona ids that may see this feed; empty = every persona
 
+[mailbox]
+# Mentions go into a per-(persona, channel) mailbox and are answered in one batch (helper_func/mailbox.py).
+# The reply mode is per persona: /replymode reactive|passive (owner or admin).
+reactive_debounce_seconds = 2     # reactive: answer once nobody has added a message for this long
+reactive_max_wait_seconds = 10    # ...but never wait longer than this after the first message
+passive_delay_seconds = 180       # passive: look at the channel this long after the first message
+passive_jitter_seconds = 60       # plus up to this many random seconds, so it doesn't feel like a timer
+passive_flush_count = 5           # passive: answer early once this many messages are waiting
+max_batch = 10                    # at most this many messages in one turn; the rest become the next turn
+
 [prompt_template]
 # Optional overrides; defaults live in helper_func/long_term_memory.py (memory_rules)
 # and helper_func/dreaming.py (dream / dream_ops; placeholders: {persona} {today} {page_chars} {sections} {rules_limit}).
