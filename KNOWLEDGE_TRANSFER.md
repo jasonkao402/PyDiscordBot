@@ -257,6 +257,7 @@ _Last updated 2026-12-10 · verified against the codebase. Collaboration habits,
 - **`shared:archive`:** a real `memory_pages` row (`SHARED_ARCHIVE_SUBJECT`), searchable and editable in the WebUI, but excluded from the index and the dream input on purpose.
 - **Rendering `user_prompt`:** use `ChatInteraction.raw_prompt` (multi-speaker batch or proactive turn) to decide between the stored text and "<name> said …"; history expansion, search docs, dreaming and the WebUI prompt preview all do.
 - **Mailbox:** `on_message` never calls the LLM; every persona turn must hold `Mailbox.lock(persona_uid)`. Offline mailbox tests use millisecond `MailboxTiming`. `FakeCompletions.calls` keep a reference to the message list, so later tool results get appended: find the user message instead of `[-1]`.
+- **DM channels:** discord.py never caches a DM channel that arrives with a message, so `bot.get_channel(dm_id)` returns `None`. Resolve channels by id with `LLMChatCog._channel` (cache, then `fetch_channel`). The mailbox and proactive messages both use it.
 
 ## 8. Glossary
 | Term | Meaning |
