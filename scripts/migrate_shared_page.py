@@ -8,18 +8,24 @@ person, and moves the rest to the searchable shared:archive page.
 
     uv run python -m scripts.migrate_shared_page                    # list shared pages, no LLM calls
     uv run python -m scripts.migrate_shared_page --persona 21       # 1 request, print the result, write nothing
-    uv run python -m scripts.migrate_shared_page --persona 21 --apply
+    uv run python -m scripts.migrate_shared_page --persona 21 --apply   # reuses that dry run's result, no request
 
 * Fail-closed: every entry must be classified exactly once with known aliases, or nothing is written.
 * The write is version-checked, so it is safe next to a running bot (a conflict means: rerun).
 * Uses the dream provider ([memory] provider_dream) unless --provider / --model say otherwise.
+* The dry run's classification is cached in output/migrate_shared_page/ (gitignored). --apply reuses it only while
+  the shared page is unchanged (same version and content), otherwise it asks again; --fresh always asks again.
+  The cache is removed after a successful --apply.
 * Back up the database before --apply.
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
+import json
 import sys
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from config_loader import cfg
@@ -40,6 +46,8 @@ from persona_db.PersonaDatabase import DB_DEFAULT_PATH, PageConflictError
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+
+CACHE_DIR = Path("output/migrate_shared_page")
 
 MIGRATE_SYSTEM = """你是「{persona}」的記憶整理者。共用記憶頁要改成兩個分類，請把每一條現有條目分類：
 - rules：{persona} 被要求遵守的規則、群組裡反覆出現的梗、大家共同的約定（長期有效）。
@@ -120,7 +128,57 @@ def rebuild(title: str | None, entries: list[str], tiers: list[tuple[str, list[i
     return "\n".join(out)
 
 
-async def _migrate(state: ChatContextManager, persona_uid: int, route: tuple[str, str], *, apply: bool) -> int:
+def cache_path(db_path: str, persona_uid: int) -> Path:
+    return CACHE_DIR / f"{Path(db_path).stem}_persona{persona_uid}.json"
+
+
+def _fingerprint(content: str) -> str:
+    return hashlib.sha256(content.encode()).hexdigest()
+
+
+def load_cached(path: Path, version: int, content: str, n_entries: int) -> tuple[list[tuple[str, list[int]]], str] | None:
+    """(tiers, model) from a dry run of exactly this page version and content, else None."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if data["page_version"] != version or data["content_sha256"] != _fingerprint(content):
+            return None
+        tiers = [(str(tier), [int(u) for u in uids]) for tier, uids in data["tiers"]]
+        if len(tiers) != n_entries:
+            return None
+        return tiers, str(data.get("model", "?"))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def save_cached(path: Path, version: int, content: str, tiers: list[tuple[str, list[int]]], model: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"page_version": version, "content_sha256": _fingerprint(content), "model": model,
+               "tiers": [[tier, uids] for tier, uids in tiers]}
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+async def _classify(
+    state: ChatContextManager, persona_name: str, entries: list[str], aliases: Aliases, route: tuple[str, str],
+) -> list[tuple[str, list[int]]] | None:
+    names = {uid: state.user_name(uid) for uid in aliases.by_uid}
+    provider, model = route
+    response = await state.llm_api.complete(
+        render_template(MIGRATE_SYSTEM, persona=persona_name), build_prompt(entries, aliases, names),
+        model=model, provider=provider, max_tokens=int(cfg("memory", "dream_max_tokens", 16000)), kind="migrate",
+    )
+    if response._code != 200:
+        print(f"request failed: {response.response_text[:300]}")
+        return None
+    tiers = parse_classification(response.response_text, entries, aliases)
+    if tiers is None:
+        print(f"unusable output, nothing written:\n{response.response_text[:2000]}")
+    return tiers
+
+
+async def _migrate(
+    state: ChatContextManager, persona_uid: int, route: tuple[str, str], *, apply: bool, cache: Path | None = None,
+    fresh: bool = False,
+) -> int:
     persona = state.db.get_persona_no_check(persona_uid)
     page = state.db.get_memory_page(persona_uid, SHARED_SUBJECT)
     if persona is None or page is None:
@@ -132,19 +190,19 @@ async def _migrate(state: ChatContextManager, persona_uid: int, route: tuple[str
         return 0
     people = [p.user_uid for p in state.db.list_memory_pages(persona_uid) if p.user_uid is not None]
     aliases = Aliases.build([*people, *page_marker_uids(page.content)])
-    names = {uid: state.user_name(uid) for uid in aliases.by_uid}
-    provider, model = route
-    response = await state.llm_api.complete(
-        render_template(MIGRATE_SYSTEM, persona=persona.persona_name), build_prompt(entries, aliases, names),
-        model=model, provider=provider, max_tokens=int(cfg("memory", "dream_max_tokens", 16000)), kind="migrate",
-    )
-    if response._code != 200:
-        print(f"#{persona_uid}: request failed: {response.response_text[:300]}")
-        return 2
-    tiers = parse_classification(response.response_text, entries, aliases)
-    if tiers is None:
-        print(f"#{persona_uid}: unusable output, nothing written:\n{response.response_text[:2000]}")
-        return 2
+    cached = None
+    if cache is not None and not fresh:
+        cached = await asyncio.to_thread(load_cached, cache, page.version, page.content, len(entries))
+    if cached is not None:
+        tiers, cached_model = cached
+        print(f"#{persona_uid}: using the cached dry-run classification ({cached_model}, page v{page.version})")
+    else:
+        tiers = await _classify(state, persona.persona_name, entries, aliases, route)
+        if tiers is None:
+            print(f"#{persona_uid}: nothing written")
+            return 2
+        if cache is not None and not apply:
+            await asyncio.to_thread(save_cached, cache, page.version, page.content, tiers, route[1])
     rebuilt = rebuild(title, entries, tiers, aliases)
     kept, removed = cap_shared_events(rebuilt, int(cfg("memory", "shared_events_per_user", 5)))
 
@@ -171,6 +229,8 @@ async def _migrate(state: ChatContextManager, persona_uid: int, route: tuple[str
     except PageConflictError as e:
         print(f"#{persona_uid}: the page changed meanwhile ({e}); nothing written, rerun.")
         return 2
+    if cache is not None:
+        await asyncio.to_thread(cache.unlink, missing_ok=True)
     print(f"#{persona_uid}: written (previous version kept in the page history).")
     return 0
 
@@ -197,7 +257,8 @@ async def _run(args: argparse.Namespace) -> int:
         print(f"Dream model: {model} @ {provider}")
         code = 0
         for uid in args.persona:
-            code = max(code, await _migrate(state, uid, (provider, model), apply=args.apply))
+            code = max(code, await _migrate(state, uid, (provider, model), apply=args.apply,
+                                            cache=cache_path(args.db, uid), fresh=args.fresh))
         return code
     finally:
         await state.cleanup()
@@ -207,6 +268,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--persona", type=int, action="append", help="persona id (repeatable)")
     parser.add_argument("--apply", action="store_true", help="write the result (default: print only)")
+    parser.add_argument("--fresh", action="store_true", help="ignore a cached dry run and ask the model again")
     parser.add_argument("--db", default=cfg("database", "path", DB_DEFAULT_PATH))
     parser.add_argument("--provider", help="use another [api_token.<name>] (and its model) for this run")
     parser.add_argument("--model", help="use another model on the dream provider for this run")

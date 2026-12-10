@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import pathlib
 import sqlite3
 import tempfile
 import time
@@ -1526,6 +1527,24 @@ class TestMigrateSharedPage(unittest.IsolatedAsyncioTestCase):
         self.assertIn("第2次聊設定", archive)  # 7 events of the same two people: the oldest 2 move out
         self.assertNotIn("第2次聊設定", shared)
         self.assertNotIn("## 互動與約定", shared)
+
+    async def test_apply_reuses_the_dry_run_until_the_page_changes(self):
+        entries = [{"id": 1, "tier": "rules"}, *({"id": i, "tier": "event", "who": ["P1"]} for i in range(2, 10))]
+        route = self.state.dream_route()
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = pathlib.Path(tmp) / "c.json"
+            self._client(entries)
+            self.assertEqual(await self.mig._migrate(self.state, self.persona.uid, route, apply=False, cache=cache), 0)
+            self.assertTrue(cache.exists())
+            self.state.llm_api.llm_apis = [FakeClient([])]  # any request would fail the apply
+            self.assertEqual(await self.mig._migrate(self.state, self.persona.uid, route, apply=True, cache=cache), 0)
+            self.assertFalse(cache.exists())  # removed after a successful apply
+            self.assertIn("## 群組規則與默契", self.db.get_memory_page(self.persona.uid, SHARED_SUBJECT).content)
+
+            # a dry run of an older version of the page is never applied
+            page = self.db.get_memory_page(self.persona.uid, SHARED_SUBJECT)
+            self.mig.save_cached(cache, page.version - 1, page.content, [("rules", [])], "m")
+            self.assertIsNone(self.mig.load_cached(cache, page.version, page.content, 1))
 
     async def test_incomplete_or_unknown_alias_writes_nothing(self):
         for entries in ([{"id": 1, "tier": "rules"}],  # 8 entries unclassified
