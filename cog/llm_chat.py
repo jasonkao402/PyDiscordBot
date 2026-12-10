@@ -162,8 +162,19 @@ class LLMChatCog(commands.Cog):
         return UserDict(uid=user_uid, name=user.name, preferred_name=preferred)
 
     def _can_post_in(self, channel_id: int) -> bool:
-        return (channel_id in cfg("auth", "channel_list", [])
-                and isinstance(self.bot.get_channel(channel_id), discord.abc.Messageable))
+        """Allowed by config. Whether the channel still exists is checked when sending (_channel)."""
+        return channel_id in cfg("auth", "channel_list", [])
+
+    async def _channel(self, channel_id: int) -> Messageable | None:
+        """A channel to post in, DMs included: discord.py never caches a DM channel that arrives with a
+        message, so get_channel() alone returns None for it. Falls back to one API call."""
+        channel = self.bot.get_channel(channel_id)
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(channel_id)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                return None
+        return channel if isinstance(channel, discord.abc.Messageable) else None
 
     async def _persona_for(self, interaction: Interaction) -> Persona | None:
         """Selected persona for a slash-command user (loads selection from the DB after a restart)."""
@@ -225,8 +236,8 @@ class LLMChatCog(commands.Cog):
         """Answer one mailbox batch: one turn, one reply message (mentioning the other senders)."""
         persona_uid, channel_id = key
         persona = self.persona_cache.get(persona_uid) or self.db.get_persona_no_check(persona_uid)
-        channel = self.bot.get_channel(channel_id)
-        if persona is None or not isinstance(channel, discord.abc.Messageable):
+        channel = await self._channel(channel_id)
+        if persona is None or channel is None:
             print(f"[mailbox] dropping {len(items)} item(s): persona #{persona_uid} or channel {channel_id} is gone")
             return
         batch = build_batch(items)
@@ -288,8 +299,8 @@ class LLMChatCog(commands.Cog):
     async def _send_proactive(self, persona: Persona, user_dict: UserDict, channel_id: int,
                               response: TrimedResponse) -> None:
         """Post a proactive message (the runner reverts the turn if this raises)."""
-        channel = self.bot.get_channel(channel_id)
-        if not isinstance(channel, discord.abc.Messageable):
+        channel = await self._channel(channel_id)
+        if channel is None:
             msg = f"channel {channel_id} is gone"
             raise TypeError(msg)
         main_msg = await long_message_splitter(channel, f"-# <@{user_dict.uid}>\n{response.response_text}",
