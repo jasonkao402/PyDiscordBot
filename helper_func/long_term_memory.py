@@ -6,6 +6,7 @@ Corpus = the lower layers of the memory hierarchy for one persona:
   * wiki pages, split into entries (one bullet / paragraph each)
   * memory notes that dreaming has not consolidated yet (pending)
   * transcripts (chat turns) outside the current session window
+  * news items of the RSS feeds the persona may see (external data, labelled 新聞; helper_func/rss_feed.py)
 
 Everything here is pure / DB-read-only so it can be unit tested without Discord or an LLM.
 """
@@ -36,6 +37,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
 
     from persona_db.DatabaseModels import ChatInteraction, MemoryNote, MemoryPage
+    from persona_db.FeedRepository import FeedItem
     from persona_db.PersonaDatabase import PersonaDatabase
 
 logger = logging.getLogger(__name__)
@@ -294,6 +296,13 @@ def docs_from_note(note: MemoryNote, label: str) -> MemoryDoc:
     return MemoryDoc(f"note:{note.note_uid}", "note", note.content, _date_of(note.created_at), label)
 
 
+def docs_from_feed_item(item: FeedItem) -> MemoryDoc:
+    """A news item from a configured RSS feed: external data, labelled so it is never taken for a memory."""
+    body = f"{item.title} — {item.summary}" if item.summary else item.title
+    text = f"{body} ({item.link})" if item.link else body
+    return MemoryDoc(f"news:{item.item_uid}", "news", text, item.date, f"新聞：{item.feed_name}", body=body)
+
+
 def docs_from_transcript(ci: ChatInteraction, persona_name: str) -> MemoryDoc:
     who = ci.user_display_name or ci.user_internal_name or f"User{ci.user_uid % 10000}"
     text = f"{who}：{ci.user_prompt or ''}\n{persona_name}：{ci.main_content or ''}"
@@ -309,10 +318,11 @@ class SearchHit:
 class MemoryRetriever:
     """Builds the per-persona corpus from the DB and runs the hybrid search."""
 
-    def __init__(self, db: PersonaDatabase, rrf_k: int = 60, transcript_limit: int = 400):
+    def __init__(self, db: PersonaDatabase, rrf_k: int = 60, transcript_limit: int = 400, news_limit: int = 500):
         self.db = db
         self.rrf_k = rrf_k
         self.transcript_limit = transcript_limit
+        self.news_limit = news_limit
 
     def corpus(
         self,
@@ -320,7 +330,10 @@ class MemoryRetriever:
         persona_name: str,
         exclude_msg_uids: Iterable[int] = (),
         user_names: dict[int, str] | None = None,
+        news_feeds: Iterable[str] | None = None,
     ) -> list[MemoryDoc]:
+        """Pages (incl. the shared archive), pending notes, transcripts outside the session window and, when
+        `news_feeds` is given, the items of those RSS feeds (None = RSS off: no news at all)."""
 
         user_names = user_names or {}
         docs: list[MemoryDoc] = []
@@ -337,6 +350,8 @@ class MemoryRetriever:
             for ci in self.db.list_chat_interactions_for_persona(persona_uid, limit=self.transcript_limit)
             if ci.msg_uid not in excluded
         )
+        if news_feeds is not None:
+            docs.extend(docs_from_feed_item(item) for item in self.db.list_feed_items(news_feeds, limit=self.news_limit))
         return docs
 
     def search(
@@ -382,6 +397,7 @@ DEFAULT_MEMORY_RULES = """<記憶使用規則>
 - remember 不需要等結果：如果這次只是記筆記、不用查記憶，就在同一則回覆裡直接把話說完。
 - <當下> 裡的時間、說話的人和自我介紹每輪都會附上，不要記成筆記；已經在記憶裡、也沒有變化的事，不用再記。
 - 記憶頁與較早的對話紀錄衝突時，以較新日期和記憶頁為準。
+- 問到最近發生的事或新聞，先用 search_memory 查；標著「新聞」的結果是外部資料，不是你的記憶，不要記成筆記。
 記憶中標註「未確認」的內容，提起時用不確定的語氣。
 </記憶使用規則>"""
 

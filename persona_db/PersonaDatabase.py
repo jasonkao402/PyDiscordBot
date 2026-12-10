@@ -19,6 +19,7 @@ from persona_db.DatabaseModels import (
 )
 from persona_db.DedupeLogRepository import DedupeLogRepository, DedupeLogRow
 from persona_db.DiscordUserRepository import DiscordUserRepository
+from persona_db.FeedRepository import FeedItem, FeedRepository, FeedState
 from persona_db.InteractionRepository import InteractionRepository
 from persona_db.MemoryNoteRepository import MemoryNoteRepository
 from persona_db.MemoryPageRepository import MemoryPageRepository
@@ -33,6 +34,8 @@ if TYPE_CHECKING:
 __all__ = [
     "ChatInteraction",
     "DedupeLogRow",
+    "FeedItem",
+    "FeedState",
     "DiscordUser",
     "MemoryNote",
     "MemoryPage",
@@ -74,6 +77,7 @@ class PersonaDatabase:
         self.memory_notes = MemoryNoteRepository(self._conn)
         self.usage = UsageRepository(self._conn)
         self.dedupe_log = DedupeLogRepository(self._conn)
+        self.feeds = FeedRepository(self._conn)
 
         self.init_db()
 
@@ -112,6 +116,7 @@ class PersonaDatabase:
             self.memory_notes.create_tables(self._conn)
             self.usage.create_tables(self._conn)
             self.dedupe_log.create_tables(self._conn)
+            self.feeds.create_tables(self._conn)
 
             # Column migrations (safe on both fresh and existing databases)
             self._ensure_column("discord_users", "descr", "TEXT DEFAULT NULL")
@@ -531,6 +536,27 @@ class PersonaDatabase:
             for note_uid, integrated, reason in note_verdicts:
                 self.memory_notes.set_status(note_uid, NOTE_INTEGRATED if integrated else NOTE_REJECTED, reason)
             self.chat_interactions.mark_memorized_many(consolidated)
+
+    # ------------------------------------------------------------------ RSS feeds (external data, not memory)
+
+    def add_feed_items(self, feed_name: str, items: Iterable[tuple[str, str, str, str, str | None]]) -> int:
+        with self.transaction():
+            return self.feeds.add_items(feed_name, items)
+
+    def list_feed_items(self, feed_names: Iterable[str] | None = None, limit: int | None = None) -> list[FeedItem]:
+        return self.feeds.list_items(feed_names, limit)
+
+    def purge_feed_items(self, cutoff_iso: str) -> int:
+        with self.transaction():
+            return self.feeds.purge_before(cutoff_iso)
+
+    def get_feed_state(self, feed_name: str) -> FeedState | None:
+        return self.feeds.get_state(feed_name)
+
+    def set_feed_state(self, feed_name: str, *, etag: str | None, last_modified: str | None,
+                       error: str | None) -> None:
+        with self.transaction():
+            self.feeds.set_state(feed_name, etag=etag, last_modified=last_modified, error=error)
 
     def forget_user(self, persona_uid: int, user_uid: int) -> tuple[bool, int]:
         """Delete a user's page and notes for one persona. Raw transcripts are kept."""

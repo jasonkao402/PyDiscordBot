@@ -82,6 +82,20 @@ enabled = false
 url = "http://127.0.0.1:8900/grid"
 timeout = 3
 
+[rss]
+# RSS / Atom feeds you pick (helper_func/rss_feed.py). Items are external data: searchable through search_memory
+# (labelled 新聞), never memory, and they never make a persona speak on their own.
+enabled = false
+fetch_minutes = 30           # how often the bot fetches every feed (ETag / Last-Modified, so unchanged feeds are cheap)
+retention_days = 14          # older items are deleted
+max_items_per_feed = 30
+max_bytes = 2000000          # per response
+timeout = 15                 # seconds per request
+# [[rss.feed]]
+# name = "巴哈姆特 GNN"           # label shown with each hit (新聞：<name>)
+# url = "https://example.com/rss.xml"
+# personas = []               # persona ids that may see this feed; empty = every persona
+
 [prompt_template]
 # Optional overrides; defaults live in helper_func/long_term_memory.py (memory_rules)
 # and helper_func/dreaming.py (dream / dream_ops; placeholders: {persona} {today} {page_chars} {sections} {rules_limit}).

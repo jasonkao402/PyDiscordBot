@@ -47,6 +47,7 @@ from helper_func.memory_page_format import (
     strip_markers,
 )
 from helper_func.prompt_preset import PromptLayout, build_layout, volatile_placeholders
+from helper_func.rss_feed import feeds_for_persona
 from helper_func.turn_trace import TraceRecorder, outcome
 from helper_func.utilFunc import TWTZ
 from persona_db.DatabaseModels import NOTE_PENDING, SHARED_ARCHIVE_SUBJECT, SHARED_SUBJECT, user_subject
@@ -376,6 +377,7 @@ class ChatContextManager:
             persona.persona_name,
             exclude_msg_uids=self.llm_api.session_msg_uids(persona.uid),
             user_names=self._page_user_names(pages),
+            news_feeds=feeds_for_persona(persona.uid),
         )
         topic = None
         if mem_cfg("use_jev_topic", False):  # experimental: topic of the latest analyzed turn

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 from config_loader import cfg, config_toml
 from helper_func.long_term_memory import DEFAULT_MEMORY_RULES, MemoryRetriever, SearchHit
 from helper_func.memory_page_format import build_memory_index, render_speaker_memory
+from helper_func.rss_feed import feeds_for_persona
 from persona_db.DatabaseModels import user_subject
 from persona_db.PersonaDatabase import DB_DEFAULT_PATH, PersonaDatabase
 
@@ -110,6 +111,7 @@ class MemoryStore:
             persona.persona_name,
             exclude_msg_uids=self._session_msg_uids(persona.uid),
             user_names=self._page_user_names(pages),
+            news_feeds=feeds_for_persona(persona.uid),
         )
         k = top_k or int(cfg("llm_model", "retrieval_memory_range", 3))
         return self.retriever.search(docs, query, speaker_name=speaker_name, top_k=k,

@@ -1,6 +1,7 @@
 # Runtime dependencies (mirrors [project.dependencies] in pyproject.toml; `uv sync` is preferred)
 discord.py>=2.6
 fastapi
+feedparser
 httpx
 jieba
 matplotlib
