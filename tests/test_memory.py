@@ -21,7 +21,9 @@ from tests import fake_config
 fake_config.install()
 
 from cog.llm_chat import turn_debug_lines  # ruff: ignore[module-import-not-at-top-of-file]
+from helper_func import dreaming  # noqa: E402
 from helper_func import long_term_memory as ltm  # noqa: E402
+from helper_func import memory_page_format as mpf  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func import moderation  # noqa: E402
 from helper_func.chat_context_manager import ChatContextManager  # noqa: E402
 from helper_func.jev_API import JevAPI  # noqa: E402
@@ -154,18 +156,18 @@ class TestDreamParsing(unittest.TestCase):
 {"pages": [{"subject": "user:5", "content": "# 石蓮：學生"}, {"subject": "user:999", "content": "unseen"}, "junk"],
  "notes": [{"note_id": 1, "verdict": "rejected", "reason": "對話裡沒有提到"}]}
 ```"""
-        plan = ltm.parse_dream_output(text, {"shared", "user:5"}, {1, 2})
+        plan = dreaming.parse_dream_output(text, {"shared", "user:5"}, {1, 2})
         self.assertIsNotNone(plan)
         self.assertEqual(plan.pages, [("user:5", "# 石蓮：學生")])  # user:999 was never shown -> dropped
         self.assertEqual(plan.verdicts[0], (1, False, "對話裡沒有提到"))
         self.assertEqual(plan.verdicts[1][0:2], (2, True))  # unmentioned note -> integrated
 
     def test_garbage_returns_none(self):
-        self.assertIsNone(ltm.parse_dream_output("I cannot do that.", {"shared"}, set()))
-        self.assertIsNone(ltm.parse_dream_output('{"pages": "oops"}', {"shared"}, set()))
+        self.assertIsNone(dreaming.parse_dream_output("I cannot do that.", {"shared"}, set()))
+        self.assertIsNone(dreaming.parse_dream_output('{"pages": "oops"}', {"shared"}, set()))
 
     def test_page_is_capped_at_line_boundary(self):
-        plan = ltm.parse_dream_output(
+        plan = dreaming.parse_dream_output(
             json.dumps({"pages": [{"subject": "shared", "content": "# 標題\n- 第一條\n- 第二條很長很長"}]}),
             {"shared"}, set(), max_page_chars=12,
         )
@@ -181,7 +183,7 @@ class TestDreamParsing(unittest.TestCase):
             "## 工作與技術\n"
             "- 正在開發 PyDiscordBot（2026-03，對話，已確認）"
         )
-        numbered = ltm.render_numbered_page(existing)
+        numbered = dreaming.render_numbered_page(existing)
         self.assertIn("[title] # 小明：學生", numbered)
         self.assertIn("[1] 住在台灣", numbered)
         self.assertIn("[3] 正在開發 PyDiscordBot", numbered)
@@ -195,7 +197,7 @@ class TestDreamParsing(unittest.TestCase):
             ],
             "notes": [{"note_id": 1, "verdict": "integrated", "reason": "ok"}],
         }, ensure_ascii=False)
-        plan = ltm.parse_dream_ops_output(
+        plan = dreaming.parse_dream_ops_output(
             out, pages={"user:5": existing, "shared": None}, allowed_subjects={"user:5", "shared"}, note_uids={1},
         )
         self.assertIsNotNone(plan)
@@ -216,7 +218,7 @@ class TestDreamParsing(unittest.TestCase):
             [{"subject": "user:5", "op": "delete", "id": 1}, {"subject": "user:5", "op": "replace", "id": 1, "text": "x"}],
             [{"subject": "user:5", "op": "bogus", "id": 1}],
         ):
-            bad = ltm.parse_dream_ops_output(
+            bad = dreaming.parse_dream_ops_output(
                 json.dumps({"ops": bad_ops, "notes": []}),
                 pages={"user:5": existing}, allowed_subjects={"user:5"}, note_uids=set(),
             )
@@ -229,7 +231,7 @@ class TestDreamParsing(unittest.TestCase):
             ChatInteraction(2, 5, 1, user_prompt="不要叫我主人", main_content="好的", user_display_name="石蓮",
                             jev_memorable=0.9, jev_impact=1.9, jev_intent="directive"),
         ]
-        prompt = ltm.build_dream_prompt(persona_name="哈基亞", pages={"shared": ("共用", None)}, notes=[],
+        prompt = dreaming.build_dream_prompt(persona_name="哈基亞", pages={"shared": ("共用", None)}, notes=[],
                                         turns=turns, user_names={5: "石蓮"})
         self.assertIn("我下週三期中考", prompt)  # low-scored turn is still shown: Jev never filters
         self.assertIn("使用者在糾正或定規則", prompt)
@@ -239,17 +241,17 @@ class TestDreamParsing(unittest.TestCase):
         turns = [ChatInteraction(10, 5, 1, user_prompt="嗨", main_content="嗨", user_display_name="石蓮")]
         notes = [MemoryNote(1, 1, 5, "本輪記下的", source_msg_uid=10), MemoryNote(2, 1, None, "[舊版 /memo 摘要] 搬家"),
                  MemoryNote(3, 1, 5, "之前記下的", source_msg_uid=3)]
-        prompt = ltm.build_dream_prompt(persona_name="哈基亞", pages={}, notes=notes, turns=turns, user_names={5: "石蓮"})
+        prompt = dreaming.build_dream_prompt(persona_name="哈基亞", pages={}, notes=notes, turns=turns, user_names={5: "石蓮"})
         self.assertIn("note_id=1（", prompt)
         self.assertRegex(prompt, r"note_id=1[^\n]*來源：本批對話")
         self.assertRegex(prompt, r"note_id=2[^\n]*來源：舊版摘要")
         self.assertRegex(prompt, r"note_id=3[^\n]*來源：較早的對話")
-        self.assertIn("只要不矛盾就納入", ltm.DEFAULT_DREAM_SYSTEM)
-        self.assertIn("腦補", ltm.DEFAULT_DREAM_SYSTEM)
-        self.assertIn("覆寫", ltm.DEFAULT_DREAM_SYSTEM)
+        self.assertIn("只要不矛盾就納入", dreaming.DEFAULT_DREAM_SYSTEM)
+        self.assertIn("腦補", dreaming.DEFAULT_DREAM_SYSTEM)
+        self.assertIn("覆寫", dreaming.DEFAULT_DREAM_SYSTEM)
 
     def test_render_template_leaves_json_braces(self):
-        self.assertEqual(ltm.render_template('{persona} {"a": 1}', persona="哈基亞"), '哈基亞 {"a": 1}')
+        self.assertEqual(dreaming.render_template('{persona} {"a": 1}', persona="哈基亞"), '哈基亞 {"a": 1}')
 
 
 # ---------------------------------------------------------------------- DB layer
@@ -1338,6 +1340,199 @@ class TestBackfill(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.conflict)
         self.assertEqual(self.db.get_memory_page(self.persona.uid, user_subject(5)).content, "# written by the bot")
         self.assertEqual(len(self._legacy()), 5)  # nothing from the conflicting batch was committed
+
+# ---------------------------------------------------------------------- shared page tiers, markers, aliases
+
+BIG = 123456789012345678  # Discord-sized ids must never reach the dream prompt
+BIG2 = 223456789012345678
+
+
+def _event(text: str, day: int, *uids: int) -> str:
+    return mpf.with_marker(f"- {text}（2026-06-{day:02d}，對話，已確認）", uids)
+
+
+class TestSharedPageFormat(unittest.TestCase):
+    def test_markers_round_trip_and_strip(self):
+        line = mpf.with_marker("- 一起打副本（2026-06-01，對話，已確認）", [1, 2, 1])
+        self.assertTrue(line.endswith("〔u:1,2〕"))
+        self.assertEqual(mpf.marker_uids(line), [1, 2])
+        self.assertEqual(mpf.strip_markers(line), "- 一起打副本（2026-06-01，對話，已確認）")
+        self.assertEqual(mpf.with_marker(line, []), "- 一起打副本（2026-06-01，對話，已確認）")
+        self.assertEqual(mpf.entry_date("- 下週 2026-12-24 聚餐（2026-06-03，對話，已確認）〔u:1〕"), "2026-06-03")
+
+    def test_cap_keeps_newest_per_person_and_never_touches_rules(self):
+        events = [_event(f"A 的事件{d}", d, 1) for d in range(1, 8)]  # 7 events of person 1
+        events.append(_event("A 和 B 的舊事件", 1, 1, 2))  # B has only this one: kept for B
+        events += [_event(f"沒標記{d}", d) for d in range(1, 7)]  # 6 unmarked share one pool
+        content = "\n".join(["# 群組共用", "", "## 群組規則與默契", "- 不准說髒話", "", "## 近期事件", *events])
+        kept, removed = mpf.cap_shared_events(content, per_user=5)
+        self.assertIn("- 不准說髒話", kept)
+        self.assertIn("A 和 B 的舊事件", kept)
+        self.assertEqual(sorted(mpf.strip_markers(r).split("（")[0] for r in removed),
+                         ["- A 的事件1", "- A 的事件2", "- 沒標記1"])
+        for line in kept.splitlines():  # kept lines are byte-for-byte
+            self.assertIn(line, content.splitlines())
+        self.assertEqual(mpf.cap_shared_events(kept, per_user=5), (kept, []))
+        self.assertEqual(mpf.cap_shared_events(content, per_user=0), (content, []))
+
+    def test_index_lists_people_first_and_shows_newest_events(self):
+        shared = "\n".join(["# 群組共用", "## 近期事件", _event("最舊的事件", 1, 1), _event("最新的事件", 9, 1),
+                            "## 群組規則與默契", "- 叫主人要加敬稱"])
+        pages = [MemoryPage(1, 1, SHARED_SUBJECT, shared), MemoryPage(2, 1, user_subject(5), "# 石蓮：作者\n- x"),
+                 MemoryPage(3, 1, "shared:archive", "# 封存\n- 不該出現的舊事件")]
+        index = mpf.build_memory_index(pages, budget=1000, hint="…")
+        self.assertTrue(index.startswith("我認識的人：\n- 石蓮：作者"))
+        self.assertLess(index.index("叫主人要加敬稱"), index.index("最新的事件"))
+        self.assertLess(index.index("最新的事件"), index.index("最舊的事件"))
+        self.assertNotIn("〔", index)
+        self.assertNotIn("不該出現", index)
+        # a tiny budget never cuts the names: the shared part shrinks to the hint
+        tiny = mpf.build_memory_index(pages, budget=10, hint="…")
+        self.assertEqual(tiny, "我認識的人：\n- 石蓮：作者\n…")
+
+
+class TestDreamAliases(unittest.TestCase):
+    def setUp(self):
+        self.aliases = dreaming.Aliases.build([BIG, BIG2])
+        self.shared = "\n".join(["# 群組共用", "## 群組規則與默契", "- 規則一", "## 近期事件",
+                                 _event("舊事件", 1, BIG)])
+
+    def _ops(self, ops, pages=None, default_who=()):
+        return dreaming.parse_dream_ops_output(
+            json.dumps({"ops": ops, "notes": []}, ensure_ascii=False),
+            pages=pages or {"shared": self.shared, "user:P1": None},
+            allowed_subjects={"shared", "user:P1"}, note_uids=set(), aliases=self.aliases, default_who=default_who)
+
+    def test_prompt_shows_aliases_never_discord_ids(self):
+        ci = ChatInteraction(1, BIG, 1, user_prompt="我們剛打完副本", main_content="辛苦了", user_display_name="石蓮")
+        prompt = dreaming.build_dream_ops_prompt(
+            persona_name="哈基亞", pages={"shared": ("共用", self.shared), "user:P1": ("石蓮", None)}, notes=[],
+            turns=[ci], user_names={BIG: "石蓮", BIG2: "園崎信"}, aliases=self.aliases, page_chars=1500)
+        self.assertNotIn(str(BIG), prompt)
+        self.assertIn("- P1：石蓮", prompt)
+        self.assertIn("石蓮（P1）：我們剛打完副本", prompt)
+        self.assertIn("舊事件（2026-06-01，對話，已確認）〔P1〕", prompt)
+        self.assertIn(f"### shared（共用，目前 {len(self.shared)} 字／建議上限 1500 字）", prompt)
+
+    def test_ops_write_uid_markers_from_who_copy_default_and_old_entry(self):
+        plan = self._ops([
+            {"subject": "shared", "op": "add", "section": "近期事件", "text": "一起抽卡", "who": ["P1", "user:P2"]},
+            {"subject": "shared", "op": "add", "section": "近期事件", "text": "沒寫 who"},
+            {"subject": "shared", "op": "add", "section": "奇怪的分類", "text": "照抄標記〔P2〕"},
+            {"subject": "shared", "op": "add", "section": "群組規則與默契", "text": "新規則"},
+            {"subject": "shared", "op": "replace", "id": 2, "text": "舊事件改寫"},
+            {"subject": "user:P1", "op": "add", "section": "基本與近況", "text": "使用者頁不留標記〔P1〕"},
+        ], default_who=[BIG])
+        self.assertIsNotNone(plan)
+        pages = dict(plan.pages)
+        shared = pages["shared"]
+        self.assertIn(f"- 一起抽卡〔u:{BIG},{BIG2}〕", shared)
+        self.assertIn(f"- 沒寫 who〔u:{BIG}〕", shared)
+        self.assertIn(f"- 照抄標記〔u:{BIG2}〕", shared)
+        self.assertIn("- 新規則\n## 近期事件", shared)  # rules have no marker, go to their own tier
+        self.assertIn(f"- 舊事件改寫〔u:{BIG}〕", shared)  # replace keeps the old entry's people
+        self.assertEqual(pages["user:P1"], "## 基本與近況\n- 使用者頁不留標記")
+
+    def test_unknown_alias_fails_closed(self):
+        self.assertIsNone(self._ops([{"subject": "shared", "op": "add", "text": "x", "who": ["P9"]}]))
+        self.assertIsNone(self._ops([{"subject": "shared", "op": "add", "text": "x〔P9〕"}]))
+        self.assertIsNone(self._ops([{"subject": "user:P9", "op": "add", "text": "x"}]))
+        # the stored form of a shown subject is still accepted (older custom prompt templates)
+        plan = self._ops([{"subject": f"user:{BIG}", "op": "set_title", "text": "# 石蓮：作者"}])
+        self.assertEqual(plan.pages, [("user:P1", "# 石蓮：作者")])
+
+    def test_rewrite_mode_resolves_markers(self):
+        text = json.dumps({"pages": [
+            {"subject": "shared", "content": "## 近期事件\n- 事件〔P1、P2〕"},
+            {"subject": "user:P1", "content": "# 石蓮：作者\n- 條目〔P1〕"},
+        ]}, ensure_ascii=False)
+        plan = dreaming.parse_dream_output(text, {"shared", "user:P1"}, set(), aliases=self.aliases)
+        self.assertEqual(dict(plan.pages), {"shared": f"## 近期事件\n- 事件〔u:{BIG},{BIG2}〕",
+                                            "user:P1": "# 石蓮：作者\n- 條目"})
+        bad = json.dumps({"pages": [{"subject": "shared", "content": "- 事件〔P7〕"}]})
+        self.assertIsNone(dreaming.parse_dream_output(bad, {"shared"}, set(), aliases=self.aliases))
+
+
+class TestSharedEventCapAndArchive(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        _install_moderation()
+        self.state = ChatContextManager(db_path=":memory:")
+        self.db = self.state.db
+        self.persona = _persona(self.db)
+        self.user = UserDict(uid=5, name="shilian", preferred_name="石蓮")
+        events = [_event(f"第{d}次副本", d, 5) for d in range(1, 6)]
+        self.db.commit_dream(self.persona.uid, [(SHARED_SUBJECT, "# 群組共用\n## 近期事件\n" + "\n".join(events))],
+                             [], [])
+
+    async def test_dream_caps_events_into_searchable_archive(self):
+        self.state.llm_api.llm_apis = [FakeClient([_resp(content="好！")])]
+        await self.state.chat(self.persona, self.user, "今天又打了第六次副本")
+        dream_json = json.dumps({"ops": [{"subject": "shared", "op": "add", "section": "近期事件",
+                                          "text": "第6次副本，石蓮拿到坐騎（2026-06-06，對話，已確認）"}],
+                                 "notes": []}, ensure_ascii=False)
+        dream_client = FakeClient([_resp(content=dream_json)])
+        self.state.llm_api.llm_apis = [dream_client]
+        result = await self.state.dream(self.persona)
+        self.assertTrue(result.ok, result.message)
+        self.assertIn("石蓮（P1）：今天又打了第六次副本", dream_client.completions.calls[0]["messages"][-1]["content"])
+        self.assertIn("shared:archive（+1 件較早的事件）", result.pages_changed)
+
+        shared = self.db.get_memory_page(self.persona.uid, SHARED_SUBJECT).content
+        archive = self.db.get_memory_page(self.persona.uid, "shared:archive").content
+        self.assertIn("第6次副本，石蓮拿到坐騎（2026-06-06，對話，已確認）〔u:5〕", shared)  # default who = speaker
+        self.assertNotIn("第1次副本", shared)
+        self.assertIn("第1次副本", archive)
+
+        index = self.state.memory_index(self.persona)
+        self.assertNotIn("第1次副本", index)
+        self.assertNotIn("〔", index)
+        hits = self.state.search_memory(self.persona, "第1次副本", top_k=5)
+        archived = [h for h in hits if h.doc.label == "共用記憶（較早）"]
+        self.assertEqual([h.doc.body for h in archived], ["第1次副本（2026-06-01，對話，已確認）"])
+        self.assertNotIn("〔", ltm.format_hits(hits))
+
+
+class TestMigrateSharedPage(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from scripts import migrate_shared_page  # ruff: ignore[import-outside-top-level]
+        self.mig = migrate_shared_page
+        self.state = ChatContextManager(db_path=":memory:")
+        self.db = self.state.db
+        self.persona = _persona(self.db)
+        self.db.commit_dream(self.persona.uid, [(user_subject(5), "# 石蓮：作者"), (user_subject(6), "# 園崎信：設定師")],
+                             [], [])
+        legacy = ["# 群組共用：梗", "", "## 互動與約定", "- 叫石蓮要加「主人」（2026-06-01，對話，已確認）"]
+        legacy += [f"- 石蓮和園崎信第{d}次聊設定（2026-06-{d:02d}，對話，已確認）" for d in range(2, 9)]
+        legacy += ["", "## 興趣與娛樂", "沒有項目符號的一行"]
+        self.db.commit_dream(self.persona.uid, [(SHARED_SUBJECT, "\n".join(legacy))], [], [])
+
+    def _client(self, entries):
+        self.state.llm_api.llm_apis = [FakeClient([_resp(content=json.dumps({"entries": entries}))])]
+
+    async def test_dry_run_writes_nothing_and_apply_rebuilds_with_archive(self):
+        events = [{"id": i, "tier": "event", "who": ["P1", "P2"]} for i in range(2, 9)]
+        self._client([{"id": 1, "tier": "rules"}, *events, {"id": 9, "tier": "event", "who": []}])
+        before = self.db.get_memory_page(self.persona.uid, SHARED_SUBJECT)
+        self.assertEqual(await self.mig._migrate(self.state, self.persona.uid, self.state.dream_route(), apply=False), 0)
+        self.assertEqual(self.db.get_memory_page(self.persona.uid, SHARED_SUBJECT).version, before.version)
+
+        self._client([{"id": 1, "tier": "rules"}, *events, {"id": 9, "tier": "event", "who": []}])
+        self.assertEqual(await self.mig._migrate(self.state, self.persona.uid, self.state.dream_route(), apply=True), 0)
+        shared = self.db.get_memory_page(self.persona.uid, SHARED_SUBJECT).content
+        archive = self.db.get_memory_page(self.persona.uid, "shared:archive").content
+        self.assertTrue(shared.startswith("# 群組共用：梗\n\n## 群組規則與默契\n- 叫石蓮要加「主人」"))
+        self.assertIn("- 沒有項目符號的一行", shared)  # unmarked event, own pool
+        self.assertIn("石蓮和園崎信第8次聊設定（2026-06-08，對話，已確認）〔u:5,6〕", shared)
+        self.assertIn("第2次聊設定", archive)  # 7 events of the same two people: the oldest 2 move out
+        self.assertNotIn("第2次聊設定", shared)
+        self.assertNotIn("## 互動與約定", shared)
+
+    async def test_incomplete_or_unknown_alias_writes_nothing(self):
+        for entries in ([{"id": 1, "tier": "rules"}],  # 8 entries unclassified
+                        [{"id": i, "tier": "event", "who": ["P9"]} for i in range(1, 10)]):
+            self._client(entries)
+            self.assertEqual(await self.mig._migrate(self.state, self.persona.uid, self.state.dream_route(), apply=True), 2)
+        self.assertIsNone(self.db.get_memory_page(self.persona.uid, "shared:archive"))
 
 
 class TestSqliteSanity(unittest.TestCase):

@@ -47,8 +47,9 @@ dream_batch_notes = 10
 provider_dream = "openrouter" # another [api_token.<name>] for dreaming (needs model_dream), e.g. a per-request-billed
                               # provider: dreams are few but large
 dream_max_tokens = 16000      # rewriting several pages (+ reasoning) needs more than max_tokens
-page_chars = 2500             # target size of one memory page
-inject_index_chars = 1200     # always-injected persona index budget
+page_chars = 2500             # target size of one memory page (told to the dream model, flagged in the WebUI)
+inject_index_chars = 1200     # always-injected persona index budget (the people list is never cut)
+shared_events_per_user = 5    # shared page 近期事件: newest N per person stay, older ones move to the searchable archive
 inject_user_chars = 2500      # always-injected current-speaker page budget
 search_transcript_limit = 400 # newest transcripts searchable by search_memory
 rrf_k = 60
@@ -81,11 +82,26 @@ enabled = false
 url = "http://127.0.0.1:8900/grid"
 timeout = 3
 
+[rss]
+# RSS / Atom feeds you pick (helper_func/rss_feed.py). Items are external data: searchable through search_memory
+# (labelled 新聞), never memory, and they never make a persona speak on their own.
+enabled = false
+fetch_minutes = 30           # how often the bot fetches every feed (ETag / Last-Modified, so unchanged feeds are cheap)
+retention_days = 14          # older items are deleted
+max_items_per_feed = 30
+max_bytes = 2000000          # per response
+timeout = 15                 # seconds per request
+# [[rss.feed]]
+# name = "巴哈姆特 GNN"           # label shown with each hit (新聞：<name>)
+# url = "https://example.com/rss.xml"
+# personas = []               # persona ids that may see this feed; empty = every persona
+
 [prompt_template]
-# Optional overrides; defaults live in helper_func/chat_context_manager.py (memory_rules)
-# and helper_func/long_term_memory.py (dream, placeholders: {persona} {today} {page_chars}).
+# Optional overrides; defaults live in helper_func/long_term_memory.py (memory_rules)
+# and helper_func/dreaming.py (dream / dream_ops; placeholders: {persona} {today} {page_chars} {sections} {rules_limit}).
 # memory_rules = """..."""
 # dream = """..."""
+# dream_ops = """..."""
 
 [stablediffusion]
 promptNeg = "(lowres:1.2), EasyNegative, badhandv4, negative_hand-neg, (worst quality:1.4), (low quality:1.4), (bad anatomy:1.4), bad hands, multiple views, comic, jpeg artifacts, bad feet, text, error, missing fingers, extra digits, fewer digits, cropped, signature, watermark, username, blurry"

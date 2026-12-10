@@ -12,9 +12,16 @@ from pydantic import BaseModel, Field
 
 from config_loader import cfg
 from helper_func.long_term_memory import format_hits
+from helper_func.memory_page_format import SHARED_RULES_SECTION, SHARED_RULES_SOFT_LIMIT, count_section_entries
 from helper_func.prompt_preset import build_layout_segments, volatile_placeholders
 from helper_func.utilFunc import UserDict
-from persona_db.DatabaseModels import NOTE_INTEGRATED, NOTE_PENDING, NOTE_REJECTED, SHARED_SUBJECT
+from persona_db.DatabaseModels import (
+    NOTE_INTEGRATED,
+    NOTE_PENDING,
+    NOTE_REJECTED,
+    SHARED_ARCHIVE_SUBJECT,
+    SHARED_SUBJECT,
+)
 from persona_db.PersonaDatabase import PageConflictError
 from webui.deps import StateDep, require_same_origin
 
@@ -73,7 +80,11 @@ def _note_counts(state: ChatContextManager, pid: int) -> dict[str, int]:
 
 
 def _page_label(state: ChatContextManager, page: MemoryPage) -> str:
-    return "共用（頻道）" if page.subject_key == SHARED_SUBJECT else state.user_name(page.user_uid or 0)
+    if page.subject_key == SHARED_SUBJECT:
+        return "共用（頻道）"
+    if page.subject_key == SHARED_ARCHIVE_SUBJECT:
+        return "共用（較早的事件，只供搜尋）"
+    return state.user_name(page.user_uid or 0)
 
 
 def _uid(value: int | None) -> str | None:
@@ -91,6 +102,10 @@ def _serialize_page(page: MemoryPage, label: str) -> dict:
         "updated_at": page.updated_at,
         "content": page.content,
         "sources": len(page.source_msg_uids),
+        # the shared page's curated tier is never trimmed by code: the dashboard flags it above the soft limit
+        "rules_entries": (count_section_entries(page.content, SHARED_RULES_SECTION)
+                          if page.subject_key == SHARED_SUBJECT else None),
+        "rules_limit": SHARED_RULES_SOFT_LIMIT,
     }
 
 
@@ -137,7 +152,8 @@ async def list_personas(state: StateDep) -> list[dict]:
 async def persona_memory(pid: int, state: StateDep) -> dict:
     persona = _persona_or_404(state, pid)
     labelled = [(page, _page_label(state, page)) for page in state.db.list_memory_pages(pid)]
-    labelled.sort(key=lambda item: (item[0].subject_key != SHARED_SUBJECT, item[1].casefold()))
+    shared_first = {SHARED_SUBJECT: 0, SHARED_ARCHIVE_SUBJECT: 1}
+    labelled.sort(key=lambda item: (shared_first.get(item[0].subject_key, 2), item[1].casefold()))
     notes = state.db.list_memory_notes(pid, limit=NOTE_LIMIT, newest_first=True)
     speakers = state.db.list_users_for_persona(pid, limit=30)
     return {

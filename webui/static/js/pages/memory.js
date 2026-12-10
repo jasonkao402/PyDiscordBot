@@ -452,13 +452,19 @@ function pageCard(pid, page, pageChars, onChanged) {
         ? el('span', { class: 'chip empty', title: `超過建議字數 ${pageChars} 字，可用付費模型做一次全頁壓縮整理`,
             text: `超過建議字數（${page.content.length}/${pageChars}）` })
         : null;
+    const rulesChip = page.rules_entries != null && page.rules_entries > page.rules_limit
+        ? el('span', { class: 'chip empty', title: `群組規則與默契不會被自動刪除：超過 ${page.rules_limit} 條時請手動合併`,
+            text: `群組規則過多（${page.rules_entries}/${page.rules_limit}）` })
+        : null;
     return el('div', { class: 'memory-page' },
         el('div', { class: 'page-head' },
             el('div', { class: 'page-head-info' },
                 el('strong', { text: page.label }),
                 el('span', { class: 'muted num', text: page.user_uid ? ` uid ${page.user_uid} · ${meta}` : ` · ${meta}` }),
                 overChip && ' ',
-                overChip),
+                overChip,
+                rulesChip && ' ',
+                rulesChip),
             el('div', { class: 'page-actions' }, editBtn, historyBtn)),
         bodySlot,
         statusLine,

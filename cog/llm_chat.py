@@ -8,6 +8,7 @@ from discord import ButtonStyle, Color, Embed, Interaction, Message, app_command
 from discord.ext import commands, tasks
 
 from config_loader import cfg
+from helper_func.rss_feed import feed_configs, refresh_feeds
 from helper_func.utilFunc import UserDict, dev_check, fetch_obs_grid, long_message_splitter
 from persona_db.DatabaseModels import user_subject
 
@@ -114,9 +115,13 @@ class LLMChatCog(commands.Cog):
 
     async def cog_load(self):
         self.idle_dream_loop.start()
+        if cfg("rss", "enabled", False) and feed_configs():
+            self.rss_loop.change_interval(minutes=float(cfg("rss", "fetch_minutes", 30)))
+            self.rss_loop.start()
 
     async def cog_unload(self):
         self.idle_dream_loop.cancel()
+        self.rss_loop.cancel()
 
     # ------------------------------------------------------------------ helpers
 
@@ -282,6 +287,16 @@ class LLMChatCog(commands.Cog):
     @idle_dream_loop.before_loop
     async def _before_idle_dream(self) -> None:
         await self.bot.wait_until_ready()
+
+    @tasks.loop(minutes=30)
+    async def rss_loop(self):
+        """Fetch the configured RSS feeds ([[rss.feed]]); news is only searched, it never wakes a persona."""
+        try:
+            status = await refresh_feeds(self.db)
+        except Exception as e:  # a broken feed must never kill the loop
+            print(f"[rss] refresh failed: {e!r}")
+            return
+        print(f"[rss] {', '.join(f'{name}: {s}' for name, s in status.items())}")
 
     # ------------------------------------------------------------------ commands
 

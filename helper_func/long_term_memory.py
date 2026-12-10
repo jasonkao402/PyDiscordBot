@@ -1,16 +1,18 @@
 """Long-term memory search: BM25 + grep hybrid retrieval fused with Reciprocal Rank Fusion.
 
+Dreaming (offline consolidation prompts and parsers) lives in helper_func/dreaming.py.
+
 Corpus = the lower layers of the memory hierarchy for one persona:
   * wiki pages, split into entries (one bullet / paragraph each)
   * memory notes that dreaming has not consolidated yet (pending)
   * transcripts (chat turns) outside the current session window
+  * news items of the RSS feeds the persona may see (external data, labelled 新聞; helper_func/rss_feed.py)
 
 Everything here is pure / DB-read-only so it can be unit tested without Discord or an LLM.
 """
 from __future__ import annotations
 
 import itertools
-import json
 import logging
 import math
 import re
@@ -28,12 +30,14 @@ with warnings.catch_warnings():
     import jieba
     import jieba.finalseg  # ruff: ignore[unused-import]
 
+from helper_func.memory_page_format import page_label, strip_markers
 from persona_db.DatabaseModels import NOTE_PENDING
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
 
     from persona_db.DatabaseModels import ChatInteraction, MemoryNote, MemoryPage
+    from persona_db.FeedRepository import FeedItem
     from persona_db.PersonaDatabase import PersonaDatabase
 
 logger = logging.getLogger(__name__)
@@ -49,7 +53,7 @@ STOPWORDS = frozenset(
 )
 
 _PUNCT_RE = re.compile(r"^[\W_]+$", re.UNICODE)
-_BULLET_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+")
+BULLET_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+")
 
 
 @lru_cache(maxsize=1)
@@ -257,9 +261,9 @@ def page_entries(content: str) -> list[tuple[str, str]]:
             flush()
             heading = stripped.lstrip("#").strip()
             continue
-        if _BULLET_RE.match(line):
+        if BULLET_RE.match(line):
             flush()
-            current.append(_BULLET_RE.sub("", line))
+            current.append(BULLET_RE.sub("", line))
         else:
             current.append(stripped)
     flush()
@@ -284,12 +288,19 @@ def docs_from_page(page: MemoryPage, label: str, who: str | None = None) -> list
     return [
         MemoryDoc(f"page:{page.page_uid}:{n}", "page", _with_heading(heading, body), _date_of(page.updated_at), label,
                   who=who, body=body)
-        for n, (heading, body) in enumerate(page_entries(page.content))
+        for n, (heading, body) in enumerate(page_entries(strip_markers(page.content)))
     ]
 
 
 def docs_from_note(note: MemoryNote, label: str) -> MemoryDoc:
     return MemoryDoc(f"note:{note.note_uid}", "note", note.content, _date_of(note.created_at), label)
+
+
+def docs_from_feed_item(item: FeedItem) -> MemoryDoc:
+    """A news item from a configured RSS feed: external data, labelled so it is never taken for a memory."""
+    body = f"{item.title} — {item.summary}" if item.summary else item.title
+    text = f"{body} ({item.link})" if item.link else body
+    return MemoryDoc(f"news:{item.item_uid}", "news", text, item.date, f"新聞：{item.feed_name}", body=body)
 
 
 def docs_from_transcript(ci: ChatInteraction, persona_name: str) -> MemoryDoc:
@@ -307,10 +318,11 @@ class SearchHit:
 class MemoryRetriever:
     """Builds the per-persona corpus from the DB and runs the hybrid search."""
 
-    def __init__(self, db: PersonaDatabase, rrf_k: int = 60, transcript_limit: int = 400):
+    def __init__(self, db: PersonaDatabase, rrf_k: int = 60, transcript_limit: int = 400, news_limit: int = 500):
         self.db = db
         self.rrf_k = rrf_k
         self.transcript_limit = transcript_limit
+        self.news_limit = news_limit
 
     def corpus(
         self,
@@ -318,15 +330,17 @@ class MemoryRetriever:
         persona_name: str,
         exclude_msg_uids: Iterable[int] = (),
         user_names: dict[int, str] | None = None,
+        news_feeds: Iterable[str] | None = None,
     ) -> list[MemoryDoc]:
+        """Pages (incl. the shared archive), pending notes, transcripts outside the session window and, when
+        `news_feeds` is given, the items of those RSS feeds (None = RSS off: no news at all)."""
 
         user_names = user_names or {}
         docs: list[MemoryDoc] = []
         for page in self.db.list_memory_pages(persona_uid):
             uid = page.user_uid
             owner = None if uid is None else user_names.get(uid, f"User{uid % 10000}")
-            label = "共用記憶頁" if owner is None else f"{owner}的記憶頁"
-            docs.extend(docs_from_page(page, label, who=owner))
+            docs.extend(docs_from_page(page, page_label(page.subject_key, owner), who=owner))
         # only pending notes: integrated ones now live (curated, possibly updated) in the pages,
         # rejected ones contradicted the transcripts
         docs.extend(docs_from_note(note, "筆記（未整理）") for note in self.db.list_memory_notes(persona_uid, status=NOTE_PENDING))
@@ -336,6 +350,8 @@ class MemoryRetriever:
             for ci in self.db.list_chat_interactions_for_persona(persona_uid, limit=self.transcript_limit)
             if ci.msg_uid not in excluded
         )
+        if news_feeds is not None:
+            docs.extend(docs_from_feed_item(item) for item in self.db.list_feed_items(news_feeds, limit=self.news_limit))
         return docs
 
     def search(
@@ -381,6 +397,7 @@ DEFAULT_MEMORY_RULES = """<記憶使用規則>
 - remember 不需要等結果：如果這次只是記筆記、不用查記憶，就在同一則回覆裡直接把話說完。
 - <當下> 裡的時間、說話的人和自我介紹每輪都會附上，不要記成筆記；已經在記憶裡、也沒有變化的事，不用再記。
 - 記憶頁與較早的對話紀錄衝突時，以較新日期和記憶頁為準。
+- 問到最近發生的事或新聞，先用 search_memory 查；標著「新聞」的結果是外部資料，不是你的記憶，不要記成筆記。
 記憶中標註「未確認」的內容，提起時用不確定的語氣。
 </記憶使用規則>"""
 
@@ -389,426 +406,3 @@ def format_hits(hits: Sequence[SearchHit]) -> str:
     if not hits:
         return "（沒有找到相關記憶。可以換同義詞或更具體的名稱再查一次）"
     return "\n".join(f"- [{h.doc.date or '日期不明'} · {h.doc.label}] {h.doc.text}" for h in hits)
-
-
-# ---------------------------------------------------------------------- dreaming (offline consolidation)
-
-# Fixed coarse sections aligned with Jev's topic taxonomy (prevents section proliferation in incremental ops mode).
-# Ordered by injection priority: if a page temporarily exceeds `inject_user_chars` before compaction, bio/status
-# and agreements/rules stay at the top instead of getting truncated out of depth 0.
-FIXED_DREAM_SECTIONS: tuple[str, ...] = (
-    "基本與近況",  # life_routine + bio
-    "互動與約定",  # intimacy + agreements / rules / memes (high priority: never truncated)
-    "工作與技術",  # tech_work
-    "興趣與娛樂",  # entertainment
-    "情緒與關懷",  # venting_care
-)
-
-DEFAULT_DREAM_SYSTEM = """你是「{persona}」的記憶整理者。
-目的：讓 {persona} 下次和每個人聊天時，記得對他們重要、而且對話當下看不到的事——近況、計畫、喜好、你們之間的約定與梗、被糾正過的事。
-你會拿到現有的記憶頁、待整理的筆記、以及新的對話紀錄，請改寫需要更新的記憶頁。
-
-原則：
-- 以對話紀錄為準。筆記和對話紀錄矛盾，判定 rejected 並說明原因。
-- 來源在本批對話中的筆記，若本批紀錄找不到根據也判定 rejected；來源是較早對話或舊版摘要的筆記，原始對話不在本批，只要不矛盾就納入（標為「舊摘要，未確認」）。
-- 關於使用者的事實，只採信使用者親口說過或明確肯定的內容；{persona} 為了接話、玩笑或角色扮演而猜測、附和、腦補的內容，不可當成使用者的事實記下來。
-- 保留原詞：專有名詞、作品名、技術術語、人名、地名與特定梗必須原字保留，不要泛化成籠統詞彙；未變動的舊條目盡量原字保留。
-- 抽象整理，不要逐句抄寫；合併重複，刪掉過時或已不重要的內容。
-- 居住地、工作、計畫進度等會隨時間改變的狀態，當較新的對話明確取代舊狀態時，直接以最新現況覆寫，不要讓新舊狀態並存造成矛盾；若前史有脈絡價值，簡短附註即可（例如「現居美國（2026-07 已定居，原住台灣）」）。
-- 每條事實後面標註（日期，來源，已確認/未確認）：使用者親口說的是「已確認」，推測的是「未確認」。
-- 有時效的事（考試、約會、出差……）要寫出日期；已經過去的改成過去式或刪除。今天是 {today}。
-- 使用者頁的第一行寫「# 名字：一句話摘要」。每頁不超過 {page_chars} 字。
-- shared 頁記錄群組共同的事件和梗，以及 {persona} 被要求遵守的規則。
-- 只輸出 JSON，不要任何其他文字。"""
-
-DREAM_OUTPUT_SPEC = """## 輸出格式（只輸出這個 JSON）
-{"pages": [{"subject": "shared 或 user:<id>", "content": "整頁新的 markdown"}],
- "notes": [{"note_id": 12, "verdict": "integrated 或 rejected", "reason": "簡短原因"}]}
-- pages 只列出有變動的頁；content 給空字串代表刪除該頁。
-- 每一條待整理筆記都要給出 verdict。"""
-
-DEFAULT_DREAM_OPS_SYSTEM = """你是「{persona}」的記憶整理者。
-目的：讓 {persona} 下次和每個人聊天時，記得對他們重要、而且對話當下看不到的事。
-你會拿到「已編號的現有記憶頁」、待整理的筆記、以及新的對話紀錄。請只輸出需要「新增、修改或刪除」的增量操作，不要重寫未變動的條目。
-
-原則：
-- 以對話紀錄為準。筆記和對話紀錄矛盾，或本批對話找不到根據，判定 rejected 並說明原因；來源是較早對話或舊版摘要的筆記，只要不矛盾就納入（標為「舊摘要，未確認」）。若該輪對話裡有新的正確事實，記得用 add/replace 補進記憶頁。
-- 關於使用者的事實，只採信使用者親口說過或明確肯定的內容；{persona} 為了接話、玩笑或角色扮演而猜測、附和、腦補的內容，不可當成使用者的事實記下來。
-- 保留原詞：專有名詞、作品名、航班代號、飯店名、技術術語、人名、地名與特定梗必須原字保留，不要泛化成籠統詞彙。
-- 持續狀態（居住地、行程、日期、飯店、同行者、預算、喜好反轉等）被較新對話取代時，用 replace 覆寫舊條目（不要留著衝突的舊條目）；已經結束或過時的短期計畫用 delete 刪除或改為簡短過去式。
-- 每條事實後面標註（日期，來源，已確認/未確認）；今天是 {today}。
-- 新增條目（add）的 section 必須從以下固定分類擇一：{sections}。
-- 使用者頁第一行標題格式為「# 名字：一句話摘要」；只有標題過時或新建頁面時才用 set_title。
-- shared 頁記錄群組共同的事件、梗，以及 {persona} 被要求遵守的規則。
-- 只輸出 JSON，不要任何其他文字。"""
-
-DREAM_OPS_OUTPUT_SPEC = """## 輸出格式（只輸出這個 JSON）
-{"ops": [
-  {"subject": "user:1001", "op": "set_title", "text": "# 名字：一句話摘要"},
-  {"subject": "user:1001", "op": "replace", "id": 1, "text": "更新後的單條內容（不加前綴 -）"},
-  {"subject": "user:1001", "op": "delete", "id": 3},
-  {"subject": "user:1001", "op": "add", "section": "興趣與娛樂", "text": "新增的單條內容（不加前綴 -）"}
-],
- "notes": [{"note_id": 12, "verdict": "integrated 或 rejected", "reason": "簡短原因"}]}
-- 沒變動的條目完全不要列在 ops 裡（系統會原字保留）。
-- 每一條待整理筆記都要給出 verdict。"""
-
-
-def render_template(template: str, **values: object) -> str:
-    """`{name}` substitution that leaves other braces (e.g. JSON examples) alone."""
-    for key, value in values.items():
-        template = template.replace("{" + key + "}", str(value))
-    return template
-
-
-def _clip(text: str, limit: int) -> str:
-    text = (text or "").strip()
-    return text if len(text) <= limit else text[:limit] + "…"
-
-
-def build_dream_prompt(
-    *,
-    persona_name: str,
-    pages: dict[str, tuple[str, str | None]],
-    notes: Sequence[MemoryNote],
-    turns: Sequence[ChatInteraction],
-    user_names: dict[int, str],
-    jev_hint_memorable: float | None = 0.55,
-    jev_hint_impact: float | None = 1.70,
-    turn_chars: int = 600,
-) -> str:
-    """User message for one dreaming pass.
-
-    pages: subject_key -> (label, current content or None when the page does not exist yet).
-    Jev scores are passed as *hints* only; the model decides what is worth keeping.
-    """
-    out = ["## 現有記憶頁（可以改寫的頁面）"]
-    for subject, (label, content) in pages.items():
-        out.append(f"### {subject}（{label}）\n{content.strip() if content else '（尚未建立）'}")
-
-    out.append("\n## 待整理的筆記")
-    batch_uids = {ci.msg_uid for ci in turns}
-    if notes:
-        for note in notes:
-            who = user_names.get(note.user_uid, "未指定") if note.user_uid is not None else "未指定"
-            if note.source_msg_uid is None:
-                source = "舊版摘要，原始對話不在本批"
-            elif note.source_msg_uid in batch_uids:
-                source = "本批對話"
-            else:
-                source = "較早的對話，不在本批"
-            out.append(f"- note_id={note.note_uid}（{(note.created_at or '')[:10]}，關於：{who}，來源：{source}）\n"
-                       f"  {_clip(note.content, 1500)}")
-    else:
-        out.append("（無）")
-
-    out.append("\n## 新的對話紀錄（尚未整理，依時間排序）")
-    if turns:
-        for ci in turns:
-            who = ci.user_display_name or user_names.get(ci.user_uid) or f"User{ci.user_uid % 10000}"
-            line = (
-                f"[{(ci.created_at or '')[:16].replace('T', ' ')}] {who}（user:{ci.user_uid}）：{_clip(ci.user_prompt, turn_chars)}\n"
-                f"  {persona_name}：{_clip(ci.main_content, turn_chars)}"
-            )
-            hints = []
-            if jev_hint_memorable is not None and (ci.jev_memorable or 0) >= jev_hint_memorable:
-                hints.append("可能值得記住")
-            if jev_hint_impact is not None and (ci.jev_impact or 0) >= jev_hint_impact:
-                hints.append("缺了這件事可能會答錯")
-            if ci.jev_intent == "directive":
-                hints.append("使用者在糾正或定規則")
-            if hints:
-                line += f"\n  （Jev 提示，僅供參考：{'、'.join(hints)}）"
-            out.append(line)
-    else:
-        out.append("（無）")
-
-    out.append("\n" + DREAM_OUTPUT_SPEC)
-    return "\n".join(out)
-
-
-@dataclass
-class DreamPlan:
-    pages: list[tuple[str, str]]  # (subject_key, new content); "" deletes the page
-    verdicts: list[tuple[int, bool, str]]  # (note_uid, integrated?, reason)
-
-
-def _extract_json_object(text: str) -> dict | None:
-    text = (text or "").strip()
-    fence = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)
-    if fence:
-        text = fence.group(1).strip()
-    start, end = text.find("{"), text.rfind("}")
-    if start == -1 or end <= start:
-        return None
-    try:
-        data = json.loads(text[start : end + 1])
-    except json.JSONDecodeError:
-        return None
-    return data if isinstance(data, dict) else None
-
-
-def _clip_lines(text: str, limit: int) -> str:
-    """Cap markdown at `limit` chars without chopping a bullet mid-line (unless a single line exceeds `limit`)."""
-    if len(text) <= limit:
-        return text
-    cut = text.rfind("\n", 0, limit)
-    if cut > 0:
-        return text[:cut].rstrip()
-    return text[:limit]
-
-
-def _parse_note_verdicts(raw_notes: list, note_uids: set[int]) -> list[tuple[int, bool, str]]:
-    verdicts: dict[int, tuple[bool, str]] = {}
-    for item in raw_notes:
-        if not isinstance(item, dict):
-            continue
-        try:
-            note_uid = int(item.get("note_id"))  # pyright: ignore[reportArgumentType]
-        except (TypeError, ValueError):
-            continue
-        verdict = str(item.get("verdict", "")).strip().lower()
-        if note_uid in note_uids and verdict in {"integrated", "rejected"}:
-            verdicts[note_uid] = (verdict == "integrated", str(item.get("reason", ""))[:300])
-    for note_uid in note_uids - verdicts.keys():
-        verdicts[note_uid] = (True, "（模型未回報，視為已讀）")
-    return [(uid, integrated, reason) for uid, (integrated, reason) in sorted(verdicts.items())]
-
-
-def parse_dream_output(
-    text: str,
-    allowed_subjects: set[str],
-    note_uids: set[int],
-    max_page_chars: int = 3000,
-) -> DreamPlan | None:
-    """Validate the dreaming model's JSON. Returns None (write nothing) when it is not usable.
-
-    - pages for subjects that were not shown to the model are dropped (it never saw their content);
-    - notes the model did not rule on are treated as integrated, so they cannot starve the queue.
-    """
-    data = _extract_json_object(text)
-    if data is None:
-        return None
-    raw_pages = data.get("pages", [])
-    raw_notes = data.get("notes", [])
-    if not isinstance(raw_pages, list) or not isinstance(raw_notes, list):
-        return None
-
-    pages: dict[str, str] = {}
-    for item in raw_pages:
-        if not isinstance(item, dict):
-            continue
-        subject, content = item.get("subject"), item.get("content")
-        if isinstance(subject, str) and subject in allowed_subjects and isinstance(content, str):
-            pages[subject] = _clip_lines(content, max_page_chars) if content.strip() else ""
-
-    return DreamPlan(pages=list(pages.items()), verdicts=_parse_note_verdicts(raw_notes, note_uids))
-
-
-# ---------------------------------------------------------------------- incremental ops dreaming
-
-@dataclass(frozen=True)
-class NumberedEntry:
-    entry_id: int
-    section: str
-    start_line: int
-    end_line: int
-    text: str
-
-
-def parse_numbered_page(content: str | None) -> tuple[list[str], int | None, list[NumberedEntry]]:
-    """Parse a markdown page into (raw lines, title line index, numbered bullet entries with exact line spans)."""
-    if not content or not content.strip():
-        return [], None, []
-    lines = content.splitlines()
-    title_idx: int | None = None
-    section = ""
-    entries: list[NumberedEntry] = []
-    eid = 0
-    for idx, line in enumerate(lines):
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if stripped.startswith("# ") and title_idx is None:
-            title_idx = idx
-            continue
-        if stripped.startswith("## "):
-            section = stripped[3:].strip()
-            continue
-        if _BULLET_RE.match(line):
-            eid += 1
-            entries.append(NumberedEntry(eid, section, idx, idx, _BULLET_RE.sub("", line).strip()))
-    return lines, title_idx, entries
-
-
-def render_numbered_page(content: str | None) -> str:
-    """Render a memory page with [title] and [1]..[N] entry IDs for incremental ops dreaming."""
-    if not content or not content.strip():
-        return "（尚未建立）"
-    lines, title_idx, entries = parse_numbered_page(content)
-    by_line = {e.start_line: e for e in entries}
-    out = []
-    for idx, line in enumerate(lines):
-        if idx == title_idx:
-            out.append(f"[title] {line}")
-        elif idx in by_line:
-            entry = by_line[idx]
-            out.append(f"[{entry.entry_id}] {entry.text}")
-        else:
-            out.append(line)
-    return "\n".join(out)
-
-
-def build_dream_ops_prompt(
-    *,
-    persona_name: str,
-    pages: dict[str, tuple[str, str | None]],
-    notes: Sequence[MemoryNote],
-    turns: Sequence[ChatInteraction],
-    user_names: dict[int, str],
-    jev_hint_memorable: float | None = 0.55,
-    jev_hint_impact: float | None = 1.70,
-    turn_chars: int = 600,
-) -> str:
-    """User message for incremental ops dreaming: existing pages are shown with [1]..[N] IDs."""
-    out = ["## 現有記憶頁（已編號，未變動條目不需重寫）"]
-    for subject, (label, content) in pages.items():
-        out.append(f"### {subject}（{label}）\n{render_numbered_page(content)}")
-
-    out.append("\n## 待整理的筆記")
-    batch_uids = {ci.msg_uid for ci in turns}
-    if notes:
-        for note in notes:
-            who = user_names.get(note.user_uid, "未指定") if note.user_uid is not None else "未指定"
-            if note.source_msg_uid is None:
-                source = "舊版摘要，原始對話不在本批"
-            elif note.source_msg_uid in batch_uids:
-                source = "本批對話"
-            else:
-                source = "較早的對話，不在本批"
-            out.append(f"- note_id={note.note_uid}（{(note.created_at or '')[:10]}，關於：{who}，來源：{source}）\n"
-                       f"  {_clip(note.content, 1500)}")
-    else:
-        out.append("（無）")
-
-    out.append("\n## 新的對話紀錄（尚未整理，依時間排序）")
-    if turns:
-        for ci in turns:
-            who = ci.user_display_name or user_names.get(ci.user_uid) or f"User{ci.user_uid % 10000}"
-            line = (
-                f"[{(ci.created_at or '')[:16].replace('T', ' ')}] {who}（user:{ci.user_uid}）：{_clip(ci.user_prompt, turn_chars)}\n"
-                f"  {persona_name}：{_clip(ci.main_content, turn_chars)}"
-            )
-            hints = []
-            if jev_hint_memorable is not None and (ci.jev_memorable or 0) >= jev_hint_memorable:
-                hints.append("可能值得記住")
-            if jev_hint_impact is not None and (ci.jev_impact or 0) >= jev_hint_impact:
-                hints.append("缺了這件事可能會答錯")
-            if ci.jev_intent == "directive":
-                hints.append("使用者在糾正或定規則")
-            if hints:
-                line += f"\n  （Jev 提示，僅供參考：{'、'.join(hints)}）"
-            out.append(line)
-    else:
-        out.append("（無）")
-
-    out.append("\n" + DREAM_OPS_OUTPUT_SPEC)
-    return "\n".join(out)
-
-
-def parse_dream_ops_output(
-    text: str,
-    *,
-    pages: dict[str, str | None],
-    allowed_subjects: set[str],
-    note_uids: set[int],
-) -> DreamPlan | None:
-    """Validate and apply incremental ops using line-span patching.
-
-    Fail-closed: if the JSON is unusable or ANY op references an unknown/duplicate ID or invalid op kind,
-    returns None so nothing is written (prevents partial merges from dropping facts).
-    Untouched lines are preserved byte-for-byte.
-    """
-    data = _extract_json_object(text)
-    if data is None:
-        return None
-    raw_ops = data.get("ops", [])
-    raw_notes = data.get("notes", [])
-    if not isinstance(raw_ops, list) or not isinstance(raw_notes, list):
-        return None
-
-    by_subject: dict[str, list[dict]] = {}
-    for op in raw_ops:
-        if not isinstance(op, dict):
-            return None
-        subject = op.get("subject")
-        if not isinstance(subject, str) or subject not in allowed_subjects:
-            continue  # unseen subject dropped, matching parse_dream_output
-        by_subject.setdefault(subject, []).append(op)
-
-    updated_pages: list[tuple[str, str]] = []
-    for subject, subj_ops in by_subject.items():
-        lines, title_idx, entries = parse_numbered_page(pages.get(subject))
-        entry_by_id = {e.entry_id: e for e in entries}
-        line_map: dict[int, str | None] = dict(enumerate(lines))
-        new_title: str | None = None
-        additions: dict[str, list[str]] = {}
-        seen_ids: set[int] = set()
-
-        for op in subj_ops:
-            kind = str(op.get("op", "")).strip().lower()
-            if kind == "set_title":
-                title = str(op.get("text", "")).strip()
-                if not title:
-                    return None
-                if not title.startswith("# "):
-                    title = f"# {title.lstrip('#').strip()}"
-                new_title = title
-            elif kind in {"replace", "delete"}:
-                try:
-                    eid = int(op.get("id"))  # pyright: ignore[reportArgumentType]
-                except (TypeError, ValueError):
-                    return None
-                if eid not in entry_by_id or eid in seen_ids:
-                    return None
-                seen_ids.add(eid)
-                entry = entry_by_id[eid]
-                if kind == "delete":
-                    line_map[entry.start_line] = None
-                else:
-                    body = str(op.get("text", "")).strip().lstrip("-*•").strip()
-                    if not body:
-                        return None
-                    line_map[entry.start_line] = f"- {body}"
-            elif kind == "add":
-                section = str(op.get("section", "")).strip() or FIXED_DREAM_SECTIONS[0]
-                body = str(op.get("text", "")).strip().lstrip("-*•").strip()
-                if not body:
-                    return None
-                additions.setdefault(section, []).append(f"- {body}")
-            else:
-                return None
-
-        if new_title is not None:
-            if title_idx is not None:
-                line_map[title_idx] = new_title
-            else:
-                line_map[-1] = new_title
-
-        out_lines = [line for _, line in sorted(line_map.items()) if line is not None]
-        for section, bullets in additions.items():
-            header = f"## {section}"
-            if header in out_lines:
-                pos = out_lines.index(header) + 1
-                while pos < len(out_lines) and not out_lines[pos].startswith("## "):
-                    pos += 1
-                if pos > 0 and not out_lines[pos - 1].strip():
-                    pos -= 1
-                out_lines[pos:pos] = bullets
-            else:
-                if out_lines and out_lines[-1].strip():
-                    out_lines.append("")
-                out_lines.extend([header, *bullets])
-        updated_pages.append((subject, "\n".join(out_lines).strip()))
-
-    return DreamPlan(pages=updated_pages, verdicts=_parse_note_verdicts(raw_notes, note_uids))
