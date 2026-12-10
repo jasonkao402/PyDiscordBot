@@ -1492,6 +1492,49 @@ class TestSharedEventCapAndArchive(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("〔", ltm.format_hits(hits))
 
 
+class TestMigrateSharedPage(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from scripts import migrate_shared_page  # ruff: ignore[import-outside-top-level]
+        self.mig = migrate_shared_page
+        self.state = ChatContextManager(db_path=":memory:")
+        self.db = self.state.db
+        self.persona = _persona(self.db)
+        self.db.commit_dream(self.persona.uid, [(user_subject(5), "# 石蓮：作者"), (user_subject(6), "# 園崎信：設定師")],
+                             [], [])
+        legacy = ["# 群組共用：梗", "", "## 互動與約定", "- 叫石蓮要加「主人」（2026-06-01，對話，已確認）"]
+        legacy += [f"- 石蓮和園崎信第{d}次聊設定（2026-06-{d:02d}，對話，已確認）" for d in range(2, 9)]
+        legacy += ["", "## 興趣與娛樂", "沒有項目符號的一行"]
+        self.db.commit_dream(self.persona.uid, [(SHARED_SUBJECT, "\n".join(legacy))], [], [])
+
+    def _client(self, entries):
+        self.state.llm_api.llm_apis = [FakeClient([_resp(content=json.dumps({"entries": entries}))])]
+
+    async def test_dry_run_writes_nothing_and_apply_rebuilds_with_archive(self):
+        events = [{"id": i, "tier": "event", "who": ["P1", "P2"]} for i in range(2, 9)]
+        self._client([{"id": 1, "tier": "rules"}, *events, {"id": 9, "tier": "event", "who": []}])
+        before = self.db.get_memory_page(self.persona.uid, SHARED_SUBJECT)
+        self.assertEqual(await self.mig._migrate(self.state, self.persona.uid, self.state.dream_route(), apply=False), 0)
+        self.assertEqual(self.db.get_memory_page(self.persona.uid, SHARED_SUBJECT).version, before.version)
+
+        self._client([{"id": 1, "tier": "rules"}, *events, {"id": 9, "tier": "event", "who": []}])
+        self.assertEqual(await self.mig._migrate(self.state, self.persona.uid, self.state.dream_route(), apply=True), 0)
+        shared = self.db.get_memory_page(self.persona.uid, SHARED_SUBJECT).content
+        archive = self.db.get_memory_page(self.persona.uid, "shared:archive").content
+        self.assertTrue(shared.startswith("# 群組共用：梗\n\n## 群組規則與默契\n- 叫石蓮要加「主人」"))
+        self.assertIn("- 沒有項目符號的一行", shared)  # unmarked event, own pool
+        self.assertIn("石蓮和園崎信第8次聊設定（2026-06-08，對話，已確認）〔u:5,6〕", shared)
+        self.assertIn("第2次聊設定", archive)  # 7 events of the same two people: the oldest 2 move out
+        self.assertNotIn("第2次聊設定", shared)
+        self.assertNotIn("## 互動與約定", shared)
+
+    async def test_incomplete_or_unknown_alias_writes_nothing(self):
+        for entries in ([{"id": 1, "tier": "rules"}],  # 8 entries unclassified
+                        [{"id": i, "tier": "event", "who": ["P9"]} for i in range(1, 10)]):
+            self._client(entries)
+            self.assertEqual(await self.mig._migrate(self.state, self.persona.uid, self.state.dream_route(), apply=True), 2)
+        self.assertIsNone(self.db.get_memory_page(self.persona.uid, "shared:archive"))
+
+
 class TestSqliteSanity(unittest.TestCase):
     def test_note_status_check_constraint(self):
         db = PersonaDatabase(":memory:")

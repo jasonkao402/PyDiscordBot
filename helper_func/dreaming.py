@@ -165,7 +165,7 @@ class Aliases:
         return MARKER_RE.sub(repl, content)
 
 
-def _marker_aliases(text: str, aliases: Aliases) -> tuple[str, list[int] | None]:
+def pop_alias_markers(text: str, aliases: Aliases) -> tuple[str, list[int] | None]:
     """Remove an alias marker the model wrote into `text`. Returns (clean text, its uids or None when there was no
     marker). Raises ValueError on an alias that was never handed out."""
     found: list[int] | None = None
@@ -314,7 +314,7 @@ class DreamPlan:
     verdicts: list[tuple[int, bool, str]]  # (note_uid, integrated?, reason)
 
 
-def _extract_json_object(text: str) -> dict | None:
+def extract_json_object(text: str) -> dict | None:
     text = (text or "").strip()
     fence = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)
     if fence:
@@ -370,7 +370,7 @@ def parse_dream_output(
       alias markers become uid markers, other pages lose them;
     - notes the model did not rule on are treated as integrated, so they cannot starve the queue.
     """
-    data = _extract_json_object(text)
+    data = extract_json_object(text)
     if data is None:
         return None
     raw_pages = data.get("pages", [])
@@ -405,7 +405,7 @@ def _resolve_page_markers(content: str, aliases: Aliases, *, keep: bool) -> str:
     """Per line: alias markers -> uid markers (`keep`) or removed. Raises ValueError on an unknown alias."""
     out = []
     for line in content.splitlines():
-        body, uids = _marker_aliases(line, aliases)
+        body, uids = pop_alias_markers(line, aliases)
         out.append(with_marker(body, uids) if keep and uids else (body if uids is not None else line))
     return "\n".join(out)
 
@@ -508,7 +508,7 @@ def parse_dream_ops_output(
     uid marker from `who`, else from an alias marker the model copied into the text, else (replace) the old
     entry's marker or (add to 近期事件) `default_who`, the batch's speakers. Other pages never keep markers.
     """
-    data = _extract_json_object(text)
+    data = extract_json_object(text)
     if data is None:
         return None
     raw_ops = data.get("ops", [])
@@ -547,7 +547,7 @@ def _op_body(op: dict, aliases: Aliases | None) -> tuple[str, list[int] | None]:
     body = str(op.get("text", "")).strip().lstrip("-*•").strip()
     copied: list[int] | None = None
     if aliases is not None:
-        body, copied = _marker_aliases(body, aliases)
+        body, copied = pop_alias_markers(body, aliases)
     body = strip_markers(body).strip()
     who = _who_uids(op.get("who"), aliases) if aliases is not None else None
     return body, who if who is not None else copied
