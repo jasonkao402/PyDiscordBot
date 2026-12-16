@@ -1,7 +1,3 @@
 # roundtable 評審設定（會進 git，不要放金鑰或 webhook：那些在 ~/.config/roundtable/config.toml）
-send_code = true              # 這個 repo 同意把程式碼送給評審模型
-context_files = [             # 每次都附上；計畫內文提到的檔案會自動加入，其他用 --context 補
-    "GEMINI.md",
-    "setup_bot.py",
-]
+send_code = true              # 這個 repo 同意把程式碼送給評審模型；要送哪些檔案由 review --context 指定
 max_context_chars = 120000
