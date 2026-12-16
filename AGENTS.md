@@ -12,13 +12,10 @@
 - 在 worktree 裡派工給 `agy -p` 時加上 `--add-dir <主目錄>/ai` 和 `--output-format json`。就算回 `SUCCESS`，也要檢查 `denied_actions` 是不是空的。
 
 ## 計畫評審（`roundtable`）
-- `roundtable review` 會呼叫付費 API，只有使用者要求時才執行；`--dry-run` 不花錢，可以隨時用。
-- 流程：讀計畫和相關程式碼 → 寫基準清單 → 挑出評審需要看的檔案 → `--dry-run` 核對清單 → 在背景執行 `roundtable review <plan> --context <檔案…>`，完成後再讀結果。
-- `--context` 只放能用來查證計畫的程式碼。代理規則、其他計畫這類文件不要附。
-- 評審前，Opus 先把自己找到的問題寫進 `ai/reviews/<plan>.opus.md`。寫完之前不要看其他評審檔。
-- 評審後寫 `ai/reviews/<plan>.verdict.md`：逐條列出是否屬實、`檔案:行號`、Opus 是否已抓到、建議採用或駁回。由使用者簽核。
-- 判定表最上面先放「需要使用者細看」：評審提出、Opus 沒抓到、而 Opus 又建議駁回（含部分駁回）的意見，並寫清楚駁回理由。Opus 在這裡等於裁決自己有沒有漏抓，最可能偏袒自己。沒有這種意見也要寫「無」。
+- 送審、裁判與收束的步驟在 `roundtable` skill（`.claude/skills/` 和 `.agents/skills/` 各有一份，內容相同）。
+- `roundtable review` 會呼叫付費 API，`roundtable judge` 會用掉 Antigravity 額度，只有使用者要求時才執行。
 - 使用者給的新計畫用 `roundtable import` 存檔，不要直接覆寫 `ai/plans/` 的檔案。
+- 計畫要由使用者定稿，才能拆任務卡和派工。
 
 ## 工作中
 - 每完成一個子步驟，就在任務卡的「進度紀錄」加一行：時間、做了什麼、結果。
