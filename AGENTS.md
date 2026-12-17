@@ -12,7 +12,7 @@
 - 在 worktree 裡派工給 `agy -p` 時加上 `--add-dir <主目錄>/ai` 和 `--output-format json`。就算回 `SUCCESS`，也要檢查 `denied_actions` 是不是空的。
 
 ## 計畫評審（`roundtable`）
-- 送審、裁判與收束的步驟在 `roundtable` skill（`.claude/skills/` 和 `.agents/skills/` 各有一份，內容相同）。
+- 送審、裁判與收束的步驟在全域的 `roundtable` skill（來自 ai-dotfiles，不放在專案裡）。
 - `roundtable review` 會呼叫付費 API，`roundtable judge` 會用掉 Antigravity 額度，只有使用者要求時才執行。
 - 使用者給的新計畫用 `roundtable import` 存檔，不要直接覆寫 `ai/plans/` 的檔案。
 - 計畫要由使用者定稿，才能拆任務卡和派工。
