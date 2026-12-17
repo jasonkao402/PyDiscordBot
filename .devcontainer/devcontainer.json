@@ -13,7 +13,9 @@
     "source=antigravity-config,target=/home/vscode/.gemini,type=volume",
     "source=uv-cache,target=/home/vscode/.cache/uv,type=volume",
     "source=vscode-extensions,target=/home/vscode/.vscode-server/extensions,type=volume",
-    "source=${localWorkspaceFolderBasename}-venv,target=${containerWorkspaceFolder}/.venv,type=volume"
+    "source=${localWorkspaceFolderBasename}-venv,target=${containerWorkspaceFolder}/.venv,type=volume",
+    "source=${localEnv:HOME}/ai-dotfiles,target=/workspaces/ai-dotfiles,type=bind",
+    "source=${localEnv:HOME}/.config/roundtable,target=/home/vscode/.config/roundtable,type=bind"
   ],
   "containerEnv": {
     "CLAUDE_CONFIG_DIR": "/home/vscode/.claude",
@@ -30,7 +32,7 @@
   "runArgs": [
     "--add-host=host.docker.internal:host-gateway"
   ],
-  "postCreateCommand": "sudo chown -R vscode:vscode /home/vscode/.claude /home/vscode/.gemini /home/vscode/.cache/uv /home/vscode/.vscode-server .venv && sudo rm -f /etc/sudoers.d/vscode && uv sync",
+  "postCreateCommand": "sudo chown -R vscode:vscode /home/vscode/.claude /home/vscode/.gemini /home/vscode/.cache/uv /home/vscode/.vscode-server .venv && sudo chown vscode:vscode /home/vscode/.config && sudo rm -f /etc/sudoers.d/vscode && uv sync && uv tool install -e /workspaces/ai-dotfiles/tools/roundtable && mkdir -p /home/vscode/.claude/skills && ln -sfn /workspaces/ai-dotfiles/claude/skills/roundtable /home/vscode/.claude/skills/roundtable",
   "customizations": {
     "vscode": {
       "extensions": [

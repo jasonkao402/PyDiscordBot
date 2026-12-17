@@ -134,3 +134,10 @@ startBot.bat
 
 # Script outputs (Jev scoring logs, provider survey TOMLs)
 /output/
+
+# AI collaboration: only rules, templates and final plans are versioned (add a final plan with `git add -f`)
+/.worktrees/
+/ai/HANDOFF.md
+/ai/plans/plan-v*.md
+/ai/reviews/
+/ai/tasks/T*.md

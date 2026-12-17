@@ -36,29 +36,10 @@ def is_admin_check():
 def dev_check(uid: int) -> bool:
     return int(uid) in config_toml.get('auth', {}).get('admin_list', [])
 
-# def sepLines(itr: Iterable, sep: str = '\n'):
-#     return sep.join(itr)
-
-# def utc_format(t: datetime):
-#     return t.replace(tzinfo=UTC).astimezone(TWTZ).strftime("%Y-%m-%d %H:%M:%S")
-
 def wcformat(s: str, w: int = 12, align_left: bool = True):
     if align_left:
-        return (s + ' ' * (w - wcswidth(s)))
-    return (' ' * (w - wcswidth(s)) + s)
-
-# def multiChk(s: str, l: list) -> int:
-#     for i in l:
-#         if i in s: return i
-#     return -1
-
-# def cosineSim(a, b) -> float:
-#     return dot(a, b) / (norm(a) * norm(b))
-
-# def simRank(a, b, K=3) -> tuple:
-#     sim = array([cosineSim(a, vector) for vector in b])
-#     idx = argsort(sim)[:-K - 1:-1]
-#     return idx, sim[idx]
+        return s + " " * (w - wcswidth(s))
+    return " " * (w - wcswidth(s)) + s
 
 def _chunks(text: str, limit: int) -> list[str]:
     """Wrap text on word/line boundaries while respecting CJK characters."""
