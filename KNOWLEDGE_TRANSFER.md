@@ -39,7 +39,7 @@ _Last updated 2026-12-10 · verified against the codebase. Collaboration habits,
 | Who | Role | Strengths / boundaries |
 |---|---|---|
 | Owner (human, repo author) | Designer and decision maker. Picks models and providers, sets budgets, approves plans, tests in Discord, runs anything touching real user data, merges and pushes. | Learns by doing. Wants the reasoning and trade-offs behind designs (prompt engineering, NLP, systems mechanics), not just patches. Decides cost/quality trade-offs. |
-| AI agent (Claude Code / Gemini) | Implementer, reviewer, tester. Plans, implements on a branch, tests on synthetic data, measures within an explicit budget, reports numbers. | Never reads real chat data. Asks before paid API calls beyond the granted budget. Commits only when asked, split by phase. |
+| AI agent (Claude Code / Gemini) | Implementer, reviewer, tester. Plans, implements on a branch, tests on synthetic data, measures within an explicit budget, reports numbers. | Never reads real chat data. Asks before paid API calls beyond the granted budget. Commits snapshots on feature branches, split by phase; the owner merges. |
 
 **Find your role, stay in it, and flag cross-role issues to the human instead of silently fixing them.**
 
@@ -47,7 +47,7 @@ _Last updated 2026-12-10 · verified against the codebase. Collaboration habits,
 1. The agent proposes a plan or finding with evidence.
 2. The owner approves or redirects.
 3. The agent implements and tests on synthetic data, then reports results and anything uncertain.
-4. The owner tries it for real and asks for commits.
+4. The owner tries it for real and merges.
 
 ## 3. Design intent (why things are the way they are)
 

@@ -4,7 +4,7 @@
 
 ## 1. Team Roles & Collaboration Flow
 
-- **Owner (human, repo author)**: Designer & decision maker. Picks architectures, models, and cost/quality trade-offs; tests in real Discord and runs anything touching real user data; decides when to commit, merge, and push.
+- **Owner (human, repo author)**: Designer & decision maker. Picks architectures, models, and cost/quality trade-offs; tests in real Discord and runs anything touching real user data; decides when to merge and push.
   - Learns by doing — **always explain the reasoning and trade-offs** behind designs (including prompt engineering and NLP/systems mechanics), not just the final patch.
 - **Agent (implementer, reviewer, tester)**:
   - **Propose before major changes**: inspect the code first, present findings/plans with exact file evidence, and wait for approval or redirection.
@@ -21,9 +21,10 @@
 ## 3. Git Workflow
 
 - Work on dedicated branches (`feat/...`, `fix/...`, `refactor/...`); do not develop directly on `master` unless asked.
-- **Commit only when asked** — let the owner review and test live first.
+- **Commit snapshots on your own** on a feature branch, once a step works and its tests pass. No need to ask; the owner reviews and tests live before merging.
+- **Only the owner merges into `master`**, and only the owner rewrites existing commits (amend, rebase, reset), unless explicitly requested. A reviewing agent (B) does not commit.
 - **Split commits by topological phase**, keeping every intermediate commit runnable and passing tests.
-- **Merge into `master` with `--no-ff`** to preserve branch history.
+- **Merges into `master` use `--no-ff`** to preserve branch history.
 - **Never push to remote** unless explicitly requested.
 - Never stage or modify unrelated working-tree changes or untracked files.
 
