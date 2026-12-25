@@ -38,6 +38,11 @@ enabled = false
 [usage.daily_limits]
 # "some-model" = 200
 
+[milestones]
+ingest_channel_id = -1
+[milestones.webhooks]
+# "123456789012345678" = "desktop"
+
 [api_token.deepseek]
 model = "m"
 url = "https://api.deepseek.com"
@@ -75,6 +80,11 @@ dream = """custom"""
 [usage.daily_limits]
 "gemini-4-hydrogen" = 200
 
+[milestones]
+ingest_channel_id = 42
+[milestones.webhooks]
+"987654321098765432" = "secret-machine"
+
 [api_token.ggchan]
 model = "secret-model-name"
 url = "https://proxy.example"
@@ -110,7 +120,7 @@ class TestCheckConfig(unittest.TestCase):
     def test_providers_by_shape_and_freeform_tables_ignored(self):
         paths = [p for p, *_ in self.report.missing + self.report.extra]
         self.assertNotIn("api_token.*.parallel_tool_calls", paths)  # optional: never "missing"
-        self.assertFalse([p for p in paths if "extra_body" in p or "daily_limits" in p])
+        self.assertFalse([p for p in paths if "extra_body" in p or "daily_limits" in p or "milestones" in p])
 
     def test_output_never_contains_values(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -123,7 +133,8 @@ class TestCheckConfig(unittest.TestCase):
         text = out.getvalue()
         self.assertEqual(code, 1)
         self.assertIn("mailbox  (whole table, 2 keys)", text)
-        for secret in ("sk-REAL-SECRET-123", "sk-ANOTHER-SECRET", "secret-model-name", "proxy.example", "custom"):
+        for secret in ("sk-REAL-SECRET-123", "sk-ANOTHER-SECRET", "secret-model-name", "proxy.example", "custom",
+                       "987654321098765432", "secret-machine"):
             self.assertNotIn(secret, text)
 
     def test_same_tree_passes_and_bad_toml_is_reported_without_values(self):

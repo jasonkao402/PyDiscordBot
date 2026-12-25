@@ -11,6 +11,7 @@ preload = [
     "llm_debug",
     "llm_chat",
     "persona_manager",
+    # "milestones",  # 里程碑看板，要先填好 [milestones]
 ]
 
 [database]
@@ -124,6 +125,16 @@ date_window_days = 1              # "a date near today": within this many days
 news_days = 3                     # only news this recent
 news_min_score = 3.0              # BM25 of the user's 興趣與娛樂 / 工作與技術 entries against one news item
 max_per_tick = 2                  # LLM calls per check at most
+
+[milestones]
+# Milestones pushed from your machines through a Discord webhook: stored in config/milestones.db, shown on a pinned
+# board (cog/milestones.py). Switched on by listing "milestones" in [discord_bot] preload.
+ingest_channel_id = -1            # the channel the webhooks post to; keep it private
+board_channel_id = -1             # the channel with the pinned board and the announcements
+# Whose messages count: webhook id -> machine name. Only the id, never the webhook URL (it works like a password).
+# Send one milestone and the console prints the id of the unknown webhook.
+[milestones.webhooks]
+# "123456789012345678" = "desktop"
 
 [prompt_template]
 # Optional overrides; defaults live in helper_func/long_term_memory.py (memory_rules)

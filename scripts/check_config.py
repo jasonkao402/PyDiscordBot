@@ -10,7 +10,7 @@ tokens), so the output is safe to paste anywhere.
 
 * Provider sections are named by you (`[api_token.<name>]`), so they are compared by shape: every key of
   every provider must be a key some example provider has. A missing provider is never reported.
-* Free-form tables (`extra_body`, `[usage.daily_limits]`) hold whatever the provider / model needs: not compared.
+* Free-form tables (`extra_body`, `[usage.daily_limits]`, `[milestones.webhooks]`) have keys only you know: not compared.
 * Keys that are commented out in the example (`# [[rss.feed]]`, `# url = …`) are documented options: having
   them only in config.toml is fine, and `--strict` doesn't count them.
 """
@@ -27,7 +27,7 @@ from typing import Any
 DEFAULT_CONFIG = Path("config/config.toml")
 DEFAULT_EXAMPLE = Path("config/config_example.toml")
 DYNAMIC_TABLES = ("api_token",)  # children are names you choose; compared as `api_token.*`
-FREEFORM = ("api_token.*.extra_body", "usage.daily_limits")  # nothing below these is compared
+FREEFORM = ("api_token.*.extra_body", "usage.daily_limits", "milestones.webhooks")  # nothing below these is compared
 
 TABLE, ARRAY_OF_TABLES = "table", "array of tables"
 
