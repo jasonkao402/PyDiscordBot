@@ -5,7 +5,12 @@ Offline: HTTP goes through httpx.MockTransport and URLs use IP literals, so noth
 """
 from __future__ import annotations
 
+import sqlite3
+import tempfile
 import unittest
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import httpx
 
@@ -134,6 +139,64 @@ class TestStorageAndSearch(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(state.search_memory(persona, "FF14 版本更新"), [])
         finally:
             await state.cleanup()
+
+
+def _days_ago(days: float) -> str:
+    return (datetime.now(UTC) - timedelta(days=days)).isoformat(timespec="seconds")
+
+
+def _row(guid: str, title: str, published_at: str | None = None) -> tuple[str, str, str, str, str | None]:
+    return guid, title, f"{title}的摘要", f"https://news.example/{guid}", published_at
+
+
+class TestCuratedItems(unittest.TestCase):
+    def test_an_old_database_keeps_every_item_as_active(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "old.db")
+            with closing(sqlite3.connect(path)) as conn, conn:
+                conn.execute(
+                    "CREATE TABLE feed_items (item_uid INTEGER PRIMARY KEY AUTOINCREMENT, feed_name TEXT NOT NULL, "
+                    "guid TEXT NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', "
+                    "link TEXT NOT NULL DEFAULT '', published_at TEXT DEFAULT NULL, fetched_at TEXT NOT NULL, "
+                    "UNIQUE (feed_name, guid))")
+                conn.executemany("INSERT INTO feed_items (feed_name, guid, title, fetched_at) VALUES ('A', ?, ?, ?)",
+                                 [("1", "一", _days_ago(1)), ("2", "二", _days_ago(2))])
+            for _ in range(2):  # the second start finds the columns already there
+                db = PersonaDatabase(path)
+                self.assertEqual([(i.title, i.state, i.edited) for i in db.list_feed_items()],
+                                 [("一", "active", 0), ("二", "active", 0)])
+                db._conn.close()
+
+    def test_deleted_and_curated_items_never_come_back(self):
+        db = PersonaDatabase(":memory:")
+        rows = [_row("dated", "有日期", _days_ago(20)), _row("undated", "沒日期"), _row("edited", "舊標題", _days_ago(20)),
+                _row("expired", "過期", _days_ago(20)), _row("plain", "沒動過", _days_ago(20))]
+        db.add_feed_items("A", rows)
+        items = {i.guid: i for i in db.list_feed_items()}
+        db.delete_feed_item(items["dated"].item_uid)
+        db.delete_feed_item(items["undated"].item_uid)
+        items["edited"].title, items["edited"].edited = "新標題", 1
+        items["expired"].state = "expired"
+        db.update_feed_item(items["edited"])
+        db.update_feed_item(items["expired"])
+        db.add_feed_items("A", rows)
+        self.assertEqual({i.title for i in db.list_feed_items()}, {"新標題", "沒動過"})
+
+        for cutoff in (_days_ago(14), "2999-01-01"):  # the second one is past every date, also the undated item's
+            db.purge_feed_items(cutoff)
+            db.add_feed_items("A", rows)
+            self.assertEqual({i.title for i in db.list_feed_items()}, {"沒動過"})
+        self.assertEqual(db.browse_feed_items()[1], 1)
+
+    def test_manual_items_are_purged_and_leave_nothing_behind(self):
+        db = PersonaDatabase(":memory:")
+        old = db.add_manual_feed_item("A", "舊", "", "", _days_ago(20))
+        kept = db.add_manual_feed_item("A", "新", "", "", None)
+        self.assertEqual(db.purge_feed_items(_days_ago(14)), 1)
+        self.assertIsNone(db.get_feed_item(old))
+        self.assertTrue(db.delete_feed_item(kept))
+        self.assertFalse(db.delete_feed_item(kept))
+        self.assertEqual(db._conn.execute("SELECT COUNT(*) FROM feed_items").fetchone()[0], 0)
 
 
 if __name__ == "__main__":

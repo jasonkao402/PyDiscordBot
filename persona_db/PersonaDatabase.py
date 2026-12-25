@@ -20,7 +20,7 @@ from persona_db.DatabaseModels import (
 )
 from persona_db.DedupeLogRepository import DedupeLogRepository, DedupeLogRow
 from persona_db.DiscordUserRepository import DiscordUserRepository
-from persona_db.FeedRepository import FeedItem, FeedRepository, FeedState
+from persona_db.FeedRepository import FEED_ITEM_COLUMNS, FeedItem, FeedRepository, FeedState
 from persona_db.InteractionRepository import InteractionRepository
 from persona_db.MemoryNoteRepository import MemoryNoteRepository
 from persona_db.MemoryPageRepository import MemoryPageRepository
@@ -132,6 +132,8 @@ class PersonaDatabase:
                 self._ensure_column("personas", column, decl)
             for column, decl in USER_COLUMNS.items():
                 self._ensure_column("discord_users", column, decl)
+            for column, decl in FEED_ITEM_COLUMNS.items():
+                self._ensure_column("feed_items", column, decl)
 
             self._run_migrations()
 
@@ -622,6 +624,28 @@ class PersonaDatabase:
     def purge_feed_items(self, cutoff_iso: str) -> int:
         with self.transaction():
             return self.feeds.purge_before(cutoff_iso)
+
+    def browse_feed_items(self, feed_name: str | None = None, state: str | None = None, limit: int = 200,
+                          offset: int = 0) -> tuple[list[FeedItem], int]:
+        return self.feeds.browse(feed_name, state, limit, offset)
+
+    def stored_feed_names(self) -> list[str]:
+        return self.feeds.feed_names()
+
+    def get_feed_item(self, item_uid: int) -> FeedItem | None:
+        return self.feeds.get_item(item_uid)
+
+    def add_manual_feed_item(self, feed_name: str, title: str, summary: str, link: str, published_at: str | None) -> int:
+        with self.transaction():
+            return self.feeds.add_manual(feed_name, title, summary, link, published_at)
+
+    def update_feed_item(self, item: FeedItem) -> None:
+        with self.transaction():
+            self.feeds.update_item(item)
+
+    def delete_feed_item(self, item_uid: int) -> bool:
+        with self.transaction():
+            return self.feeds.delete_item(item_uid)
 
     def get_feed_state(self, feed_name: str) -> FeedState | None:
         return self.feeds.get_state(feed_name)
