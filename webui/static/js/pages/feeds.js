@@ -55,7 +55,7 @@ export function mountFeeds(root) {
     let shown = new Map();  // uid -> item, as listed
     let feeds = [];
     let retentionDays = 0;
-    let rssEnabled = true;
+    let rssEnabled = null;  // unknown until the list has loaded once
     let total = 0;
     let request = 0;  // only the newest answer counts when the filters change quickly
 
@@ -72,13 +72,15 @@ export function mountFeeds(root) {
     }
 
     async function search(q) {
-        if (!persona.value) await loadPersonas();  // the page was opened before the bot was ready
+        // the page was opened before the bot was ready
+        if (!persona.value) await loadPersonas();
+        if (rssEnabled === null) await reload();
         if (!persona.value) return [note('還沒有角色，所以沒有搜尋可以測。')];
         const params = new URLSearchParams({ q });
         if (hitCount.value) params.set('k', hitCount.value);
         const found = await getJSON(`/api/memory/personas/${persona.value}/search?${params}`);
         const news = found.hits.filter((h) => h.kind === 'news').length;
-        const summary = !rssEnabled ? 'RSS 目前關閉，所以角色搜不到任何新聞。'
+        const summary = rssEnabled === false ? 'RSS 目前關閉，所以角色搜不到任何新聞。'
             : news ? `${found.hits.length} 筆裡有 ${news} 則新聞。`
                 : '沒有新聞命中：可能沒有相符的、已過期或刪除、來源不給這個角色看，或排在顯示的筆數之後。';
         return [
