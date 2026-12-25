@@ -135,8 +135,6 @@ startBot.bat
 # Script outputs (Jev scoring logs, provider survey TOMLs)
 /output/
 
-# AI collaboration: only rules and final plans are versioned. Task folders (ai/T001_name/) ignore themselves
+# AI collaboration: only AGENTS.md is versioned. Task folders (ai/T001_name/) ignore themselves
 /.worktrees/
-/ai/HANDOFF.md
-/ai/plans/plan-v*.md
-/ai/reviews/
+/ai/archive/
