@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from helper_func.milestone_db import MILESTONE_DB_PATH
 from helper_func.moderation import ActionState
 from helper_func.turn_trace import TraceRecorder
 
@@ -100,6 +101,7 @@ class WebRuntime:
     get_state: Callable[[], MemoryBackend | None]  # None while the bot is still starting
     allowed_hosts: tuple[str, ...] = LOCAL_HOSTS
     traces: TraceRecorder = field(default_factory=TraceRecorder)  # shared with ChatContextManager or fed via /internal/trace
+    milestones_db: str = MILESTONE_DB_PATH  # written by the bot, only read here
     started_at: float = field(default_factory=time.time)
     bot_status: dict[str, Any] = field(default_factory=dict)
     bot_last_seen: float | None = None

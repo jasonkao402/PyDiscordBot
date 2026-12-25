@@ -2,7 +2,7 @@
 // manage pending/rejected notes, check consolidation status, and run the search_memory probe.
 // Routes: #memory (first persona) and #memory/<persona uid>.
 import { ConflictError, getJSON, NotReadyError, sendJSON } from '../api.js';
-import { diffPre, el, fmtStamp } from '../dom.js';
+import { diffPre, el, fmtStamp, twoStepConfirm } from '../dom.js';
 
 const NOTE_STATUS = {
     pending: { text: '待整理', class: 'note-pending' },
@@ -476,34 +476,6 @@ function pageCard(pid, page, pageChars, onChanged) {
         statusLine,
         history,
     );
-}
-
-/** Inline two-step confirmation button (no window.confirm, CSP-safe). */
-function twoStepConfirm(label, confirmLabel, onConfirm) {
-    const wrap = el('span', { class: 'confirm-wrap' });
-    function showIdle() {
-        wrap.replaceChildren(el('button', {
-            class: 'btn-plain btn-sm btn-danger-outline',
-            text: label,
-            onclick: showConfirm,
-        }));
-    }
-    function showConfirm() {
-        const yes = el('button', {
-            class: 'btn-reject btn-sm',
-            text: confirmLabel,
-            onclick: async () => {
-                yes.disabled = true;
-                no.disabled = true;
-                await onConfirm();
-                if (wrap.isConnected) showIdle();
-            },
-        });
-        const no = el('button', { class: 'btn-plain btn-sm', text: '取消', onclick: showIdle });
-        wrap.replaceChildren(yes, no);
-    }
-    showIdle();
-    return wrap;
 }
 
 async function toggleHistory(button, box, pid, page, onChanged) {

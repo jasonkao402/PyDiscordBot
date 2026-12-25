@@ -17,6 +17,7 @@ import signal
 import uvicorn
 
 from config_loader import cfg
+from helper_func.milestone_db import MILESTONE_DB_PATH
 from helper_func.moderation import TIME_WINDOW, PendingMessageManager
 from helper_func.turn_trace import TraceRecorder
 from persona_db.PersonaDatabase import DB_DEFAULT_PATH
@@ -47,6 +48,7 @@ async def run_webui(args: argparse.Namespace) -> None:
         get_state=lambda: store,
         allowed_hosts=allowed_hosts_for(args.host),
         traces=traces,
+        milestones_db=args.milestones_db,
     )
     runtime_holder["rt"] = runtime
     server = uvicorn.Server(uvicorn.Config(create_app(runtime), host=args.host, port=args.port, log_level="info"))
@@ -62,6 +64,7 @@ async def run_webui(args: argparse.Namespace) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--db", default=cfg("database", "path", DB_DEFAULT_PATH), help="SQLite database path")
+    parser.add_argument("--milestones-db", default=MILESTONE_DB_PATH, help="milestone database path (only read)")
     parser.add_argument("--host", default=cfg("webui", "host", "localhost"))
     parser.add_argument("--port", type=int, default=int(cfg("webui", "port", 8070)))
     parser.add_argument("--window", type=float, default=float(cfg("webui", "moderation_window", TIME_WINDOW)),
