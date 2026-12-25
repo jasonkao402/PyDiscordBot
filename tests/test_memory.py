@@ -1523,7 +1523,8 @@ class TestMigrateSharedPage(unittest.IsolatedAsyncioTestCase):
         archive = self.db.get_memory_page(self.persona.uid, "shared:archive").content
         self.assertTrue(shared.startswith("# 群組共用：梗\n\n## 群組規則與默契\n- 叫石蓮要加「主人」"))
         self.assertIn("- 沒有項目符號的一行", shared)  # unmarked event, own pool
-        self.assertIn("石蓮和園崎信第8次聊設定（2026-06-08，對話，已確認）〔u:5,6〕", shared)
+        # P1 is whoever's page was updated last, so either order is right
+        self.assertRegex(shared, r"石蓮和園崎信第8次聊設定（2026-06-08，對話，已確認）〔u:(5,6|6,5)〕")
         self.assertIn("第2次聊設定", archive)  # 7 events of the same two people: the oldest 2 move out
         self.assertNotIn("第2次聊設定", shared)
         self.assertNotIn("## 互動與約定", shared)
