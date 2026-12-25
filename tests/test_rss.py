@@ -10,7 +10,6 @@ import tempfile
 import unittest
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
-from email.utils import format_datetime
 from pathlib import Path
 
 import httpx
@@ -110,14 +109,12 @@ class TestStorageAndSearch(unittest.IsolatedAsyncioTestCase):
 
     async def test_refresh_stores_new_items_once_and_keeps_errors_per_feed(self):
         db = PersonaDatabase(":memory:")
-        yesterday = format_datetime(datetime.now(UTC) - timedelta(days=1)).encode()
-        rss = RSS.replace(b"Tue, 08 Dec 2026 10:00:00 GMT", yesterday)  # items past retention_days are purged
-        client = _transport({PUBLIC: httpx.Response(200, content=rss)})
+        client = _transport({PUBLIC: httpx.Response(200, content=RSS)})
         status = await rss_feed.refresh_feeds(db, client=client)
         self.assertEqual(status["Game news"], "2 new of 2")
         self.assertTrue(status["Private"].startswith("error"))  # 404 for that feed; the other one still worked
         self.assertIn("404", db.get_feed_state("Private").last_error)
-        client = _transport({PUBLIC: httpx.Response(200, content=rss)})
+        client = _transport({PUBLIC: httpx.Response(200, content=RSS)})
         self.assertEqual((await rss_feed.refresh_feeds(db, client=client))["Game news"], "0 new of 2")
         self.assertEqual(len(db.list_feed_items(["Game news"])), 2)
         self.assertEqual(db.purge_feed_items("2999-01-01"), 2)
