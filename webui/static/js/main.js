@@ -1,6 +1,8 @@
 // Page shell: one websocket for everything live, the moderation rail, the "bot is starting" banner, views.
 import { getJSON } from './api.js';
+import { mountFeeds } from './pages/feeds.js';
 import { mountMemory } from './pages/memory.js';
+import { mountMilestones } from './pages/milestones.js';
 import { mountModeration } from './pages/moderation.js';
 import { mountTurns } from './pages/turns.js';
 import { mountStrip } from './strip.js';
@@ -24,6 +26,8 @@ const moderation = mountModeration(document.getElementById('moderation'), {
 });
 const turns = mountTurns(document.getElementById('turns'));
 const memory = mountMemory(document.getElementById('memory'));
+const feeds = mountFeeds(document.getElementById('feeds'));
+const milestones = mountMilestones(document.getElementById('milestones'));
 const strip = mountStrip(document.getElementById('health'));
 
 const handlers = new Map([
@@ -73,8 +77,8 @@ async function pollStatus() {
     setTimeout(pollStatus, 3000);
 }
 
-// Hash routes: #turns, #memory, #memory/<persona uid>. Unknown names fall back to #turns.
-const VIEWS = new Set(['turns', 'memory']);
+// Hash routes: #turns, #memory, #memory/<persona uid>, #feeds, #milestones. Unknown names fall back to #turns.
+const VIEWS = new Set(['turns', 'memory', 'feeds', 'milestones']);
 
 function route() {
     const [hashName, arg] = location.hash.slice(1).split('/');
@@ -82,6 +86,8 @@ function route() {
     for (const view of document.querySelectorAll('.view')) view.hidden = view.id !== name;
     for (const link of document.querySelectorAll('#nav a')) link.classList.toggle('active', link.dataset.view === name);
     if (name === 'memory') memory.show(arg ? Number(arg) : null);  // reloads each time: memory changes after dreams
+    if (name === 'feeds') feeds.show();
+    if (name === 'milestones') milestones.show();
 }
 
 window.addEventListener('hashchange', route);

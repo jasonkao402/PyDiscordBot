@@ -11,7 +11,8 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from webui import health, internal, memory, moderation, traces
+from helper_func.milestone_db import MILESTONE_DB_PATH
+from webui import feeds, health, internal, memory, milestones, moderation, traces
 from webui.deps import RuntimeDep
 from webui.runtime import LOCAL_HOSTS, WebRuntime, allowed_hosts_for
 
@@ -78,6 +79,8 @@ def create_app(runtime: WebRuntime) -> FastAPI:
     app.include_router(traces.router)
     app.include_router(health.router)
     app.include_router(memory.router)
+    app.include_router(feeds.router)
+    app.include_router(milestones.router)
     app.include_router(internal.router)
     app.mount("/static", _NoCacheStaticFiles(directory=STATIC_DIR), name="static")
 
@@ -95,6 +98,7 @@ def build_server(
     traces: TraceRecorder,
     host: str,
     port: int,
+    milestones_db: str = MILESTONE_DB_PATH,
 ) -> uvicorn.Server:
     """The uvicorn server every entry point runs. Pass the app object: an import string would re-import modules.
 
@@ -103,5 +107,6 @@ def build_server(
     """
     if host not in LOCAL_HOSTS:
         print(f"[webui] warning: host={host!r} exposes the dashboard, which has no login, beyond this machine")
-    runtime = WebRuntime(pending=pending, get_state=get_state, allowed_hosts=allowed_hosts_for(host), traces=traces)
+    runtime = WebRuntime(pending=pending, get_state=get_state, allowed_hosts=allowed_hosts_for(host), traces=traces,
+                         milestones_db=milestones_db)
     return uvicorn.Server(uvicorn.Config(create_app(runtime), host=host, port=port, log_level="info"))

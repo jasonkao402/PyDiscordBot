@@ -211,6 +211,40 @@ table.hits td.hit-edit-cell { text-align: left; white-space: normal; background:
     .note-content, .note-row .time, .note-actions { grid-column: 1 / -1; }
 }
 
+/* ---- RSS and milestones pages */
+.feed-status { margin-bottom: 14px; font-size: 0.9em; }
+.feed-line { display: flex; gap: 4px 12px; flex-wrap: wrap; margin-bottom: 4px; overflow-wrap: anywhere; }
+.feed-note { margin: 0 0 6px; color: var(--yellow); }
+.feed-hint { margin: 6px 0 0; }
+.feed-error { color: var(--red); }
+.feed-item, .milestone-row, .project-card { overflow-wrap: anywhere; }
+.feed-item.is-expired .feed-title, .feed-item.is-expired .feed-summary { color: var(--muted); }
+.feed-summary { margin: 6px 0 0; line-height: 1.5; }
+.feed-link { margin: 6px 0 0; font-size: 0.85em; }
+.toolbar select.filter { max-width: 100%; }
+.search-test { margin-bottom: 18px; }
+.search-hit {
+    display: grid; grid-template-columns: 1.6rem minmax(0, 1fr); gap: 8px; padding: 8px 10px; margin-bottom: 6px;
+    background: var(--surface); border-radius: 4px; border-left: 3px solid transparent; overflow-wrap: anywhere;
+}
+.search-hit.is-highlighted { border-left-color: var(--green); }
+.search-rank { color: var(--muted); text-align: right; }
+.search-hit-info { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; font-size: 0.85em; }
+.search-hit-text { margin-top: 4px; white-space: pre-wrap; max-height: 9rem; overflow-y: auto; }
+input[type="date"].filter { color-scheme: dark; align-self: flex-start; }
+.project-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px; }
+.project-card { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; text-align: left; font-size: 0.9rem; }
+.project-card[aria-pressed="true"] { border-color: var(--accent); }
+.milestone-row {
+    display: grid; grid-template-columns: auto minmax(90px, 180px) minmax(0, 1fr) minmax(0, 120px); gap: 12px;
+    align-items: baseline; padding: 8px 10px; background: var(--surface); border-radius: 4px;
+}
+.milestone-machine { font-size: 0.85em; text-align: right; }
+@media (max-width: 700px) {
+    .milestone-row { grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px; }
+    .milestone-summary, .milestone-machine { grid-column: 1 / -1; text-align: left; }
+}
+
 /* ---- health strip */
 .pill {
     padding: 2px 10px; border-radius: 10px; background: var(--surface); color: var(--text);

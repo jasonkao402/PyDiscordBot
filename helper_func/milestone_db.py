@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import starmap
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from persona_db.helper_func import TWTZ
@@ -134,3 +136,45 @@ class MilestoneDatabase:
 
     def set_board_message(self, channel_id: int, message_id: int) -> None:
         self._set(f"board:{channel_id}", message_id)
+
+
+# ---------------------------------------------------------------------- reading from outside the cog
+
+@dataclass(frozen=True)
+class StoredMilestone:
+    project: str
+    summary: str
+    machine: str
+    message_id: int
+
+
+@dataclass(frozen=True)
+class ProjectSummary:
+    project: str
+    count: int
+    message_id: int  # of the newest milestone
+
+
+@dataclass(frozen=True)
+class MilestoneOverview:
+    projects: list[ProjectSummary]  # every project, most recently updated first
+    items: list[StoredMilestone]  # newest first
+
+
+def read_milestones(db_path: str = MILESTONE_DB_PATH, *, project: str | None = None,
+                    limit: int = 200) -> MilestoneOverview | None:
+    """What is stored right now (`limit` -1 = every item); None when there is no database. Opened read-only for this one call, so it never
+    creates the file (MilestoneDatabase does) and never gets in the bot's way. May raise sqlite3.Error."""
+    path = Path(db_path).resolve()
+    if not path.is_file():
+        return None
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=5, isolation_level=None)) as conn:
+        conn.execute("BEGIN")  # one snapshot for both queries, so the totals match the list; closing ends it
+        projects = conn.execute(
+            "SELECT project, COUNT(*), MAX(message_id) AS newest FROM milestones GROUP BY project ORDER BY newest DESC"
+        ).fetchall()
+        items = conn.execute(
+            "SELECT project, summary, machine, message_id FROM milestones WHERE ? IS NULL OR project = ? "
+            "ORDER BY message_id DESC LIMIT ?", (project, project, limit)
+        ).fetchall()
+    return MilestoneOverview(list(starmap(ProjectSummary, projects)), list(starmap(StoredMilestone, items)))

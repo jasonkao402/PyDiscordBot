@@ -134,3 +134,25 @@ CREATE TABLE IF NOT EXISTS dedupe_log (            -- every pair `remember` dedu
     labeled_by TEXT DEFAULT NULL,               -- owner | judge:<model> | …
     created_at TEXT NOT NULL
 )
+
+CREATE TABLE IF NOT EXISTS feed_items (            -- RSS / Atom items (external data, never memory)
+    item_uid INTEGER PRIMARY KEY AUTOINCREMENT,
+    feed_name TEXT NOT NULL,                    -- [[rss.feed]] name
+    guid TEXT NOT NULL,                         -- id given by the feed, or webui-manual:<uuid>
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    link TEXT NOT NULL DEFAULT '',
+    published_at TEXT DEFAULT NULL,
+    fetched_at TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'active',       -- active | expired (hidden from personas) | deleted (emptied, kept so the next fetch can't add it again)
+    edited INTEGER NOT NULL DEFAULT 0,          -- 1 = changed in the WebUI
+    UNIQUE (feed_name, guid)
+)
+
+CREATE TABLE IF NOT EXISTS feed_state (            -- last fetch of each feed
+    feed_name TEXT PRIMARY KEY,
+    etag TEXT DEFAULT NULL,
+    last_modified TEXT DEFAULT NULL,
+    last_fetched_at TEXT DEFAULT NULL,
+    last_error TEXT DEFAULT NULL
+)

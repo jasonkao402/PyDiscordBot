@@ -57,3 +57,31 @@ export function diffPre(diff) {
 export function fmtStamp(iso) {
     return iso ? iso.slice(0, 16).replace('T', ' ') : '–';
 }
+
+/** Inline two-step confirmation button (no window.confirm, CSP-safe). */
+export function twoStepConfirm(label, confirmLabel, onConfirm) {
+    const wrap = el('span', { class: 'confirm-wrap' });
+    function showIdle() {
+        wrap.replaceChildren(el('button', {
+            class: 'btn-plain btn-sm btn-danger-outline',
+            text: label,
+            onclick: showConfirm,
+        }));
+    }
+    function showConfirm() {
+        const yes = el('button', {
+            class: 'btn-reject btn-sm',
+            text: confirmLabel,
+            onclick: async () => {
+                yes.disabled = true;
+                no.disabled = true;
+                await onConfirm();
+                if (wrap.isConnected) showIdle();
+            },
+        });
+        const no = el('button', { class: 'btn-plain btn-sm', text: '取消', onclick: showIdle });
+        wrap.replaceChildren(yes, no);
+    }
+    showIdle();
+    return wrap;
+}

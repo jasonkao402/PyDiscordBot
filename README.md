@@ -230,7 +230,7 @@ uv run python run_webui.py                                      # uses config.to
 uv run python run_webui.py --db config/llm_character_cards.db --port 8070 --window 6
 ```
 
-It has four parts:
+It has six parts:
 
 - **Turns.** Every chat turn pushed by the running bot since boot, failed ones included, newest first. Live in-flight lines show the current phase (`LLM request 1`, `tool search_memory`, `moderation`). Click a turn to inspect requests (tokens, cache hit, latency, cost, errors), full tool results, and prompt layout / prefix-cache stability diffs.
 - **Health strip** (top bar). Today's requests per model against `[usage.daily_limits]`, plus the chat cache-hit rate over the last hour. Set `billing = "token"` or `"request"` on each `[api_token.<name>]`.
@@ -240,6 +240,8 @@ It has four parts:
   - **Memory pages**: inline markdown editor with `Ctrl+Enter` save, optimistic locking (`409` on concurrent dream conflict), oversize warning badge when exceeding `page_chars`, version history diffs, and two-step **one-click restore** to any prior version (old versions are always archived to `memory_page_history`).
   - **Notes**: filter by status (`pending`, `integrated`, `rejected`), click to collapse/expand long notes, and edit, reject, reopen, or delete pending/rejected notes.
   - **Search probe & transcript cleaner**: runs the persona's real `search_memory` (BM25 + grep + RRF), collapses long hits on click, and lets you **edit or delete `chat_interactions` transcript hits** directly to clean up bad historical replies.
+- **RSS.** The stored news items, filtered by feed and state. Edit an item, mark it expired (personas no longer find or mention it; you can restore it), delete it for good, or add one by hand to an existing feed. Changes count from the next search on, and fetching the feed again neither undoes an edit nor brings a deleted item back. The feeds themselves are set in `config.toml` (`[[rss.feed]]`). A search test runs a persona's real `search_memory` and marks the news among the hits.
+- **里程碑 (milestones).** Read-only: the newest 200 milestones, with a count and the last date per project. Reads `config/milestones.db` (another path: `--milestones-db`), also while the bot is off. Its search test ranks all milestones the way `search_memory` would; personas can't search milestones yet.
 - **Moderation rail.** Appears on the right whenever a reply is waiting. Active **only when `run_webui.py` is running and at least one browser tab is connected to `/ws`** (otherwise replies send in 0 s). Admins can send immediately, hold, edit, or reject; if the WebUI drops mid-moderation, the bot fails closed (`REJECTED`) so a held reply is never accidentally sent.
 
 Traces live in memory only (`[webui] trace_limit`, default 200 turns). Static assets are served with `Cache-Control: no-cache` so browser reloads always pick up UI edits.
@@ -334,8 +336,8 @@ Run everything from the repository root: `config/config.toml` and the default da
 | `helper_func/webui_bridge.py` | Bot → WebUI HTTP bridge (`RemotePendingMessageManager` + best-effort trace/status push) |
 | `helper_func/moderation.py` | Moderation queue (`PendingMessageManager`; the process-wide `pending_manager` is installed by each entry point) |
 | `persona_db/` | SQLite repositories and schema migrations (`DDL.txt` documents the schema) |
-| `webui/` | Dashboard: FastAPI app (`app.py`), standalone `store.py`, `/internal/*` bridge (`internal.py`), live websocket + moderation, `/api/traces`, `/api/health`, `/api/memory` (pages/notes/transcripts/persona editor + prompt preview), static page (`static/`, no build step) |
-| `tests/` | Offline unit tests (`test_memory.py`, `test_db.py`, `test_webui.py`, `test_rss.py`, `test_mailbox.py`, `test_proactive.py`, `test_eval_dedupe.py`, `test_milestones.py`) plus `fake_config.py` (fake LLM provider) and `fake_llm.py` (scripted fake OpenAI client) |
+| `webui/` | Dashboard: FastAPI app (`app.py`), standalone `store.py`, `/internal/*` bridge (`internal.py`), live websocket + moderation, `/api/traces`, `/api/health`, `/api/memory` (pages/notes/transcripts/persona editor + prompt preview), `/api/feeds` (RSS items), `/api/milestones` (read-only), static page (`static/`, no build step) |
+| `tests/` | Offline unit tests (`test_memory.py`, `test_db.py`, `test_webui.py`, `test_webui_pages.py`, `test_rss.py`, `test_mailbox.py`, `test_proactive.py`, `test_eval_dedupe.py`, `test_milestones.py`) plus `fake_config.py` (fake LLM provider) and `fake_llm.py` (scripted fake OpenAI client) |
 | `scripts/` | Hand-run CLIs: `seed_test_persona.py` (test data), `headless_runner.py` (terminal chat), `webui_dev.py` (dashboard on synthetic data, port 8071), `backfill_memory_pages.py` (history backfill), `provider_probe.py` (provider/model feature survey), `eval_dedupe.py` · `build_dedupe_set.py` (measure the note dedupe thresholds; labeled pairs in `data/`), `jev_scoring.py` · `jev_postprocess.py` (Jev analysis), `peek_screen/` (OBS frame-grid service), `migrate_shared_page.py` (one-time split of old shared pages into the two parts), `stress_shared_dream.py` (shared-page dreaming on synthetic data), `check_config.py` (key-tree diff of `config.toml` against the example, no values shown) |
 | `docs/` | Developer notes |
 | `output/` | Script outputs (gitignored) |
