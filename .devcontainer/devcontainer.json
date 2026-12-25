@@ -32,7 +32,7 @@
   "runArgs": [
     "--add-host=host.docker.internal:host-gateway"
   ],
-  "postCreateCommand": "sudo chown -R vscode:vscode /home/vscode/.claude /home/vscode/.gemini /home/vscode/.cache/uv /home/vscode/.vscode-server .venv && sudo chown vscode:vscode /home/vscode/.config && sudo rm -f /etc/sudoers.d/vscode && uv sync && uv tool install -e /workspaces/ai-dotfiles/tools/roundtable && mkdir -p /home/vscode/.claude/skills && ln -sfn /workspaces/ai-dotfiles/claude/skills/roundtable /home/vscode/.claude/skills/roundtable",
+  "postCreateCommand": "sudo chown -R vscode:vscode /home/vscode/.claude /home/vscode/.gemini /home/vscode/.cache/uv /home/vscode/.vscode-server .venv && sudo chown vscode:vscode /home/vscode/.config && sudo rm -f /etc/sudoers.d/vscode && uv sync && uv tool install -e /workspaces/ai-dotfiles/tools/roundtable && mkdir -p /home/vscode/.claude/skills && ln -sfn /workspaces/ai-dotfiles/claude/skills/roundtable /workspaces/ai-dotfiles/claude/skills/task-handoff /home/vscode/.claude/skills/",
   "customizations": {
     "vscode": {
       "extensions": [
