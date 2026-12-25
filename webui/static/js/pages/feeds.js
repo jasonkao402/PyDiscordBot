@@ -257,6 +257,12 @@ function itemForm(values, { extra = null, submitLabel, onSubmit, onCancel }) {
     async function submit(event) {
         event.preventDefault();
         if (submitBtn.disabled) return;
+        if (date.validity.badInput) {  // half a date, or 2/30: its value reads as '', which would be saved as "no date"
+            message.textContent = '日期不完整或不存在，請填完整，或把整欄清空。';
+            message.hidden = false;
+            date.focus();
+            return;
+        }
         submitBtn.disabled = true;
         message.hidden = true;
         try {

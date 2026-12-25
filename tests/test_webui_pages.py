@@ -5,10 +5,12 @@ Offline: fake config, synthetic databases, no Discord, no network.
 """
 from __future__ import annotations
 
+import sqlite3
 import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest import mock
 
 import config_loader
 from tests import fake_config
@@ -19,7 +21,7 @@ from fastapi.testclient import TestClient  # ruff: ignore[module-import-not-at-t
 
 from helper_func.chat_context_manager import ChatContextManager  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.milestone import Milestone  # ruff: ignore[module-import-not-at-top-of-file]
-from helper_func.milestone_db import MilestoneDatabase  # ruff: ignore[module-import-not-at-top-of-file]
+from helper_func.milestone_db import MilestoneDatabase, read_milestones  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.moderation import PendingMessageManager  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.proactive import news_reasons  # ruff: ignore[module-import-not-at-top-of-file]
 from webui.app import create_app  # ruff: ignore[module-import-not-at-top-of-file]
@@ -209,6 +211,26 @@ class TestMilestonesApi(unittest.TestCase):
         self.assertEqual(len(self._get()["items"]), 2)
         db.close()
         self.assertEqual(len(self._get()["items"]), 2)
+
+    def test_totals_and_list_come_from_the_same_moment(self):
+        db = MilestoneDatabase(str(self.path))
+        self.addCleanup(db.close)
+        self._record(db, 1, "甲")
+        record, connect = self._record, sqlite3.connect
+
+        class BotStoresOneAfterTheTotals(sqlite3.Connection):
+            def execute(self, sql: str, *args: tuple) -> sqlite3.Cursor:
+                cursor = super().execute(sql, *args)
+                if "COUNT(*)" in sql:
+                    record(db, 2, "乙")
+                return cursor
+
+        with mock.patch("helper_func.milestone_db.sqlite3.connect",
+                        lambda *args, **kwargs: connect(*args, factory=BotStoresOneAfterTheTotals, **kwargs)):
+            before = read_milestones(str(self.path))
+        after = read_milestones(str(self.path))
+        self.assertEqual(([p.project for p in before.projects], [i.project for i in before.items]), (["甲"], ["甲"]))
+        self.assertEqual(([p.project for p in after.projects], [i.project for i in after.items]), (["乙", "甲"], ["乙", "甲"]))
 
     def test_newest_200_with_totals_per_project(self):
         db = MilestoneDatabase(str(self.path))

@@ -168,7 +168,8 @@ def read_milestones(db_path: str = MILESTONE_DB_PATH, *, project: str | None = N
     path = Path(db_path).resolve()
     if not path.is_file():
         return None
-    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=5)) as conn:
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=5, isolation_level=None)) as conn:
+        conn.execute("BEGIN")  # one snapshot for both queries, so the totals match the list; closing ends it
         projects = conn.execute(
             "SELECT project, COUNT(*), MAX(message_id) AS newest FROM milestones GROUP BY project ORDER BY newest DESC"
         ).fetchall()
