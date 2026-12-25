@@ -1,0 +1,136 @@
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from itertools import starmap
+from typing import TYPE_CHECKING
+
+from persona_db.helper_func import TWTZ
+
+if TYPE_CHECKING:
+    from helper_func.milestone import Milestone
+
+MILESTONE_DB_PATH = "config/milestones.db"
+
+# announce_state
+SILENT = "silent"  # announce was false
+PENDING = "pending"  # still to be announced
+DONE = "done"  # announced, or too old to announce
+
+
+def sent_at(message_id: int) -> datetime:
+    """When Discord received a message: its id holds the milliseconds since 2015."""
+    return datetime.fromtimestamp(((message_id >> 22) + 1420070400000) / 1000, tz=UTC)
+
+
+@dataclass(frozen=True)
+class BoardRow:
+    project: str
+    summary: str
+    message_id: int
+
+    @property
+    def date(self) -> str:
+        return sent_at(self.message_id).astimezone(TWTZ).date().isoformat()
+
+
+@dataclass(frozen=True)
+class PendingAnnouncement:
+    event_id: str
+    project: str
+    summary: str
+    message_id: int
+
+
+class MilestoneDatabase:
+    """Received milestones, in their own file: nothing here belongs to a persona or a chat. No discord import, so
+    that the WebUI can read it later.
+
+    `message_id` (a Discord snowflake) is the only clock: it orders milestones and holds the time they were sent.
+    """
+
+    def __init__(self, db_path: str = MILESTONE_DB_PATH):
+        self._conn = sqlite3.connect(db_path, isolation_level=None)
+        self._conn.execute("PRAGMA busy_timeout = 5000")
+        self._conn.execute("PRAGMA journal_mode = WAL")
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS milestones (
+                event_id TEXT PRIMARY KEY,
+                message_id INTEGER NOT NULL,
+                project TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                machine TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                announce_state TEXT NOT NULL
+            )
+            """
+        )
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_milestones_project ON milestones (project, message_id)")
+        # backfill:<channel id> = last message read by the backfill, board:<channel id> = the board message
+        self._conn.execute("CREATE TABLE IF NOT EXISTS milestone_state (key TEXT PRIMARY KEY, value INTEGER NOT NULL)")
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def record(self, milestone: Milestone, message_id: int, machine: str) -> bool:
+        """Store a milestone once per event_id. True when something changed.
+
+        When the same event was sent twice, the earlier message counts, whichever arrives here first: a live
+        message can overtake the backfill, and the result must not depend on that. An announcement that was
+        already made stays made."""
+        cursor = self._conn.execute(
+            """
+            INSERT INTO milestones (event_id, message_id, project, summary, machine, created_at, announce_state)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(event_id) DO UPDATE SET
+                message_id = excluded.message_id,
+                project = excluded.project,
+                summary = excluded.summary,
+                machine = excluded.machine,
+                created_at = excluded.created_at,
+                announce_state = CASE announce_state WHEN 'done' THEN 'done' ELSE excluded.announce_state END
+            WHERE excluded.message_id < milestones.message_id
+            """,
+            (milestone.event_id, message_id, milestone.project, milestone.summary, machine, milestone.created_at,
+             PENDING if milestone.announce else SILENT),
+        )
+        return cursor.rowcount > 0
+
+    def latest_per_project(self) -> list[BoardRow]:
+        """The newest milestone of every project, most recently updated project first."""
+        rows = self._conn.execute(
+            # SQLite takes the other columns from the row that holds the MAX
+            "SELECT project, summary, MAX(message_id) AS newest FROM milestones GROUP BY project ORDER BY newest DESC"
+        )
+        return list(starmap(BoardRow, rows))
+
+    def pending_announcements(self) -> list[PendingAnnouncement]:
+        rows = self._conn.execute(
+            "SELECT event_id, project, summary, message_id FROM milestones WHERE announce_state = ? ORDER BY message_id",
+            (PENDING,),
+        )
+        return list(starmap(PendingAnnouncement, rows))
+
+    def set_announce_state(self, event_id: str, state: str) -> None:
+        self._conn.execute("UPDATE milestones SET announce_state = ? WHERE event_id = ?", (state, event_id))
+
+    def _get(self, key: str) -> int | None:
+        row = self._conn.execute("SELECT value FROM milestone_state WHERE key = ?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def _set(self, key: str, value: int) -> None:
+        self._conn.execute("INSERT OR REPLACE INTO milestone_state (key, value) VALUES (?, ?)", (key, value))
+
+    def backfill_position(self, channel_id: int) -> int:
+        return self._get(f"backfill:{channel_id}") or 0
+
+    def set_backfill_position(self, channel_id: int, message_id: int) -> None:
+        self._set(f"backfill:{channel_id}", message_id)
+
+    def board_message(self, channel_id: int) -> int | None:
+        return self._get(f"board:{channel_id}")
+
+    def set_board_message(self, channel_id: int, message_id: int) -> None:
+        self._set(f"board:{channel_id}", message_id)

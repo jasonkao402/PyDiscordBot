@@ -259,6 +259,17 @@ uv run python scripts/peek_screen/obs_peek.py    # serves a grid of recent frame
 ```
 Then set `[obs_peek] enabled = true`. `/peek` sends the frame grid to the selected persona. Only the text `[畫面截圖] <prompt>` is remembered, never the image.
 
+### Milestone board (`cog/milestones.py`)
+Push a one-line milestone from any of your machines through a Discord webhook; the bot stores it in `config/milestones.db` and keeps one pinned board with the newest milestone of every project. Milestones sent while the bot was offline are picked up when it comes back. No LLM is involved.
+
+1. Make a private channel for the incoming messages and create a webhook in it. The sender is not part of this repo; the message format is described in `helper_func/milestone.py`.
+2. Fill in `[milestones]` in `config.toml`: `ingest_channel_id` (that channel) and `board_channel_id` (where the board goes).
+3. Give the bot View Channel and Read Message History in the first channel, and Send Messages, Embed Links and Pin Messages in the second.
+4. Add `"milestones"` to `[discord_bot] preload` and restart (or `/toml`, then `%load milestones`).
+5. Send one milestone. The console prints the id of the unknown webhook; add it to `[milestones.webhooks]` as `"<id>" = "<machine name>"` and run `/toml`. Then send that milestone again: messages from an unknown webhook are not picked up later.
+
+A milestone with `"announce": true` also gets its own message in the board channel, unless it is more than 24 hours old when the bot sees it. After changing a channel id, run `/toml` and then `/reload`.
+
 ### Terminal chat (`scripts/headless_runner.py`)
 `uv run python -m scripts.headless_runner` runs the whole memory stack without Discord. It uses these environment variables:
 - `HEADLESS_DB`: the database file.
@@ -291,6 +302,7 @@ Besides chatting, you can type these commands:
 | `404 Model not found` | The section's `model` has to match the provider's list exactly. `/refreshmodels` shows the chat provider's list. |
 | `[Jev] disabled` / `Jev analyze_turn skipped` | Harmless if you don't use Jev; set `use_jev = false`. A `415` error from a local Jev server means request compression: leave `compression` unset for local servers. |
 | A new feature does nothing after an update | Its config section is probably missing: run `uv run python -m scripts.check_config`. |
+| The milestone board doesn't change | Look for `[milestones]` lines in the console: they name the missing setting or permission, and say why a message was skipped. |
 | Replies feel slow | That's the 6-second moderation wait (see [Moderation](#moderation-web-page)). |
 | A persona "forgot" something | Check `/mymemory` or `/memorypage`, run `/memo`, and look at the dream report in the debug channel. |
 
@@ -307,7 +319,7 @@ Run everything from the repository root: `config/config.toml` and the default da
 |---|---|
 | `setup_bot.py` | Pure Discord bot entry point and owner commands (delegates optional moderation & traces via `webui_bridge.py`) |
 | `run_webui.py` | Standalone dashboard & memory editor server (SQLite WAL, no Discord/LLM dependency) |
-| `cog/` | Discord commands. `llm_chat.py`: chatting and memory commands. `llm_debug.py`: admin commands. `persona_manager.py`: persona commands. `archive/`: old, unused cogs |
+| `cog/` | Discord commands. `llm_chat.py`: chatting and memory commands. `llm_debug.py`: admin commands. `persona_manager.py`: persona commands. `milestones.py`: the milestone board. `archive/`: old, unused cogs |
 | `helper_func/chat_context_manager.py` | Shared state, one chat turn, dreaming (`ops` / `rewrite`), usage counters |
 | `helper_func/llm_agent_API.py` | OpenAI-compatible client pools, the tool-call loop, the session window |
 | `helper_func/long_term_memory.py` | Search (BM25 + grep + RRF), memory-tool rules, note-dedupe helpers |
@@ -316,13 +328,14 @@ Run everything from the repository root: `config/config.toml` and the default da
 | `helper_func/mailbox.py` | Batching mentions per persona and channel (reactive / passive timing) |
 | `helper_func/proactive.py` | Personas starting conversations: reasons, backoff, quiet hours |
 | `helper_func/rss_feed.py` | RSS / Atom fetcher (conditional GET, public addresses only) |
+| `helper_func/milestone.py` · `milestone_db.py` | Milestones: settings, message check and board text · their own SQLite file |
 | `helper_func/prompt_preset.py` | Prompt layout (cache-friendly order, depth 0, labelled preview segments) |
 | `helper_func/turn_trace.py` | Per-turn traces for the dashboard (local + remote ingestion) |
 | `helper_func/webui_bridge.py` | Bot → WebUI HTTP bridge (`RemotePendingMessageManager` + best-effort trace/status push) |
 | `helper_func/moderation.py` | Moderation queue (`PendingMessageManager`; the process-wide `pending_manager` is installed by each entry point) |
 | `persona_db/` | SQLite repositories and schema migrations (`DDL.txt` documents the schema) |
 | `webui/` | Dashboard: FastAPI app (`app.py`), standalone `store.py`, `/internal/*` bridge (`internal.py`), live websocket + moderation, `/api/traces`, `/api/health`, `/api/memory` (pages/notes/transcripts/persona editor + prompt preview), static page (`static/`, no build step) |
-| `tests/` | Offline unit tests (`test_memory.py`, `test_db.py`, `test_webui.py`, `test_rss.py`, `test_mailbox.py`, `test_proactive.py`, `test_eval_dedupe.py`) plus `fake_config.py` (fake LLM provider) and `fake_llm.py` (scripted fake OpenAI client) |
+| `tests/` | Offline unit tests (`test_memory.py`, `test_db.py`, `test_webui.py`, `test_rss.py`, `test_mailbox.py`, `test_proactive.py`, `test_eval_dedupe.py`, `test_milestones.py`) plus `fake_config.py` (fake LLM provider) and `fake_llm.py` (scripted fake OpenAI client) |
 | `scripts/` | Hand-run CLIs: `seed_test_persona.py` (test data), `headless_runner.py` (terminal chat), `webui_dev.py` (dashboard on synthetic data, port 8071), `backfill_memory_pages.py` (history backfill), `provider_probe.py` (provider/model feature survey), `eval_dedupe.py` · `build_dedupe_set.py` (measure the note dedupe thresholds; labeled pairs in `data/`), `jev_scoring.py` · `jev_postprocess.py` (Jev analysis), `peek_screen/` (OBS frame-grid service), `migrate_shared_page.py` (one-time split of old shared pages into the two parts), `stress_shared_dream.py` (shared-page dreaming on synthetic data), `check_config.py` (key-tree diff of `config.toml` against the example, no values shown) |
 | `docs/` | Developer notes |
 | `output/` | Script outputs (gitignored) |
