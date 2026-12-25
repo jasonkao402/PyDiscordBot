@@ -119,6 +119,22 @@ class TestFeedsApi(unittest.IsolatedAsyncioTestCase):
         self.assertIn("FF14 版本更新", self._found("FF14 版本更新"))
         self.assertEqual(len(reasons()), 1)
 
+    def test_search_probe_finds_what_the_persona_may_see(self):
+        def news(query: str) -> list[str]:
+            r = self.client.get(f"/api/memory/personas/{self.persona.uid}/search", params={"q": query, "k": 20})
+            self.assertEqual(r.status_code, 200, r.text)
+            return [hit["text"].split(" — ")[0] for hit in r.json()["hits"] if hit["kind"] == "news"]
+
+        self.assertEqual(news("FF14 版本更新"), ["FF14 版本更新"])
+        self.assertEqual(news("粗體"), [])  # in the feed that only another persona sees
+        self._patch({"title": "水晶塔重製"})
+        self.assertEqual(news("水晶塔"), ["水晶塔重製"])
+        self._patch({"state": "expired"})
+        self.assertEqual(news("水晶塔"), [])
+        self.assertEqual(news("魔物獵人"), ["魔物獵人聯動"])
+        config_loader.config_toml["rss"]["enabled"] = False
+        self.assertEqual(news("魔物獵人"), [])
+
     def test_delete_is_final(self):
         self.assertEqual(self.client.delete(f"/api/feeds/items/{self.uid}").status_code, 200)
         self.db.add_feed_items("遊戲", self.rows)
@@ -192,6 +208,33 @@ class TestMilestonesApi(unittest.TestCase):
     def test_no_database_is_not_created(self):
         self.assertEqual(self._get()["status"], "missing")
         self.assertFalse(self.path.exists())
+
+    def test_search_covers_every_milestone(self):
+        db = MilestoneDatabase(str(self.path))
+        self._record(db, 0, "記帳工具", "可以匯出 CSV 報表")
+        for number in range(1, 251):
+            self._record(db, number, "甲", f"第{number}筆")
+        self._record(db, 251, "報表產生器", "完成")
+        db.close()
+
+        def search(query: str) -> list[str]:
+            return [hit["project"] for hit in self._get(f"/search?q={query}")["hits"]]
+
+        self.assertNotIn("記帳工具", [i["project"] for i in self._get()["items"]])  # older than the newest 200
+        self.assertEqual(search("csv"), ["記帳工具"])
+        self.assertEqual(search("記帳"), ["記帳工具"])
+        self.assertEqual(search("報表"), ["記帳工具", "報表產生器"])  # a match in the summary counts more
+        self.assertEqual(search("企鵝"), [])
+        self.assertEqual(self._get("/search?q=甲")["total"], 252)
+        self.assertEqual(len(search("甲")), 20)
+        self.assertEqual(self.client.get("/api/milestones/search?q=").status_code, 422)
+
+    def test_search_without_a_usable_database(self):
+        data = self._get("/search?q=x")
+        self.assertEqual((data["status"], data["hits"], self.path.exists()), ("missing", [], False))
+        self.path.write_bytes(b"not a database" * 100)
+        data = self._get("/search?q=x")
+        self.assertEqual((data["status"], data["hits"], bool(data["error"])), ("unreadable", [], True))
 
     def test_a_broken_file_is_reported(self):
         self.path.write_bytes(b"not a database" * 100)

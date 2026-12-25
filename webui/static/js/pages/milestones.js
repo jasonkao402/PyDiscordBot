@@ -1,6 +1,7 @@
 // Milestones page: what the bot collected from the milestone channel. Read-only.
 import { getJSON } from '../api.js';
 import { el, fmtInt, fmtStamp } from '../dom.js';
+import { hitRow, note, searchBox } from '../search.js';
 
 /** @param {HTMLElement} root */
 export function mountMilestones(root) {
@@ -11,10 +12,28 @@ export function mountMilestones(root) {
         el('div', { class: 'toolbar' }, el('h2', { text: '里程碑' }),
             el('button', { class: 'btn-plain', text: '重新整理', onclick: show }),
             el('span', { class: 'muted', text: '唯讀，由 bot 從里程碑頻道收進來' })),
+        searchBox({
+            hint: '預覽：角色目前還搜不到里程碑。這裡用和 search_memory 同一套演算法，只搜里程碑（全部專案，不只下面列出的）。',
+            placeholder: '專案名稱或摘要裡的字',
+            run: search,
+        }),
         projects, summary, list,
     );
     let selected = null;  // project name, null = all
     let request = 0;
+
+    async function search(q) {
+        const data = await getJSON(`/api/milestones/search?${new URLSearchParams({ q })}`);
+        if (data.status === 'unreadable') return [note(`里程碑資料庫讀不出來：${data.error}`)];
+        if (data.status === 'missing' || !data.total) return [note('還沒有里程碑。')];
+        if (!data.hits.length) return [note(`${fmtInt(data.total)} 筆里程碑裡沒有相符的。`)];
+        const full = data.hits.length === data.limit ? `，最多顯示 ${data.limit} 筆` : '';
+        return [
+            note(`從 ${fmtInt(data.total)} 筆里程碑裡找，最相關的在前${full}。`),
+            ...data.hits.map((h, i) => hitRow(i + 1, { score: h.score, date: fmtStamp(h.sent_at), text: h.summary },
+                [el('strong', { class: 'milestone-project', text: h.project })])),
+        ];
+    }
 
     function fail(text) {
         projects.replaceChildren();

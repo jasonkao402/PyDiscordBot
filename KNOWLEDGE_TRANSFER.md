@@ -194,7 +194,8 @@ _Last updated 2026-12-10 · verified against the codebase. Collaboration habits,
   - Turns view (turn debugger: requests, full tool results, prompt layout + "system prompt unchanged" check), billing-aware health strip (`/api/health`), moderation rail.
   - Memory view: page editor (optimistic lock `expected_version` → 409 on conflict, version history, one-click restore, oversize badge > `page_chars`), pending/rejected note manager (collapsible long text), search probe running the real `search_memory` with an inline transcript cleaner (edit/delete `chat_interactions`, collapsible long hits), dream status.
   - Persona card editor + Prompt Structure Preview popup (`POST /preview_prompt`, read-only, works on unsaved drafts, labels `sys`/`user`/`bot` roles and collapsible `prompt_preset.*` segments).
-  - RSS view (`webui/feeds.py`): list, edit, expire / restore, delete, add. Errors carry a Chinese string in `detail`, because the page only shows string details. Milestones view (`webui/milestones.py`): read-only through `read_milestones`, which opens `config/milestones.db` with `mode=ro` per call, so it never creates the file; `WebRuntime.milestones_db` holds the path.
+  - RSS view (`webui/feeds.py`): list, edit, expire / restore, delete, add. Errors carry a Chinese string in `detail`, because the page only shows string details. Milestones view (`webui/milestones.py`): read-only through `read_milestones`, which opens `config/milestones.db` with `mode=ro` per call, so it never creates the file; `WebRuntime.milestones_db` holds the path. Both queries of `read_milestones` share one read transaction, so the totals match the list.
+  - Search tests on both pages (`static/js/search.js`): RSS calls the memory page's `/api/memory/personas/{pid}/search`; `/api/milestones/search` is a preview that ranks milestones alone with `MemoryRetriever.search`, until personas can search them.
   - `Cache-Control: no-cache` on `/static` so browser reloads always revalidate edited JS/CSS.
 - **Providers and cost:** one `_ProviderPool` per `[api_token.<name>]`, which must have a url. `model` and `extra_body` are per provider (`provider_model()`, `LLMAPI.model_for()`, `ChatContextManager.dream_route()`). A usage hook records every request into `llm_usage`; see it with `/usage` and `[usage.daily_limits]`.
 - **Backfill:** `scripts/backfill_memory_pages.py` replays transcripts with `is_memorized=1 AND consolidated_at IS NULL`, oldest first; resumable and quota-aware. Already run on the real DB.
@@ -225,7 +226,7 @@ _Last updated 2026-12-10 · verified against the codebase. Collaboration habits,
 - Mailbox and proactive messages: offline tests only (`tests/test_mailbox.py`, `tests/test_proactive.py`); not yet tried in Discord. `news_min_score` (3.0) is a guess. The live config has no `[mailbox]` / `[proactive]` section yet (defaults: reactive 2 s; proactive off).
 
 - WebUI RSS and milestones pages (branch `feat/webui-rss-milestones`): offline tests, and both pages operated in headless Chrome on `webui_dev`'s synthetic data; not yet used with the live bot.
-- Milestones (branch `feat/milestone-board`): offline tests only (`tests/test_milestones.py`, in-memory fake channel); not yet tried in Discord.
+- Milestones: offline tests (`tests/test_milestones.py`, in-memory fake channel), and the owner saw a real milestone reach the pinned board in Discord (2026-12-26).
 
 **Not done / known issues:**
 - Moderation HOLD has no timeout (a held reply waits forever), and the WebUI has no auth. Fine while localhost-only.

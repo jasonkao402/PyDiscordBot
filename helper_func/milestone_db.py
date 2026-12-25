@@ -163,7 +163,7 @@ class MilestoneOverview:
 
 def read_milestones(db_path: str = MILESTONE_DB_PATH, *, project: str | None = None,
                     limit: int = 200) -> MilestoneOverview | None:
-    """What is stored right now; None when there is no database. Opened read-only for this one call, so it never
+    """What is stored right now (`limit` -1 = every item); None when there is no database. Opened read-only for this one call, so it never
     creates the file (MilestoneDatabase does) and never gets in the bot's way. May raise sqlite3.Error."""
     path = Path(db_path).resolve()
     if not path.is_file():

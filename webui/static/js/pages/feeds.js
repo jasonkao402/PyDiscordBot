@@ -2,6 +2,7 @@
 // configured in config.toml. Links are shown as text: user data never goes into an href (see dom.js).
 import { getJSON, NotReadyError, sendJSON } from '../api.js';
 import { el, fmtStamp, twoStepConfirm } from '../dom.js';
+import { hitRow, note, searchBox } from '../search.js';
 
 const FIELDS = ['title', 'summary', 'link', 'date'];
 
@@ -26,6 +27,10 @@ export function mountFeeds(root) {
         el('option', { value: '', text: '全部狀態' }),
         el('option', { value: 'active', text: '有效' }),
         el('option', { value: 'expired', text: '已過期' }));
+    const persona = el('select', { class: 'filter', 'aria-label': '角色' });
+    const hitCount = el('select', { class: 'filter', 'aria-label': '筆數' },
+        el('option', { value: '', text: '筆數：和正式一樣' }),
+        ...[5, 10, 20].map((n) => el('option', { value: String(n), text: `筆數：${n}` })));
     const count = el('span', { class: 'muted num' });
     const addBtn = el('button', { class: 'btn-submit btn-sm', text: '新增一則', disabled: true, onclick: openAdd });
     const addSlot = el('div');
@@ -37,6 +42,12 @@ export function mountFeeds(root) {
             el('button', { class: 'btn-plain', text: '重新整理', onclick: reload }),
             el('span', { class: 'muted', text: '改完後，角色下次搜尋就會用新內容' })),
         statusBox,
+        searchBox({
+            hint: '跑的是角色真正的 search_memory：新聞和記憶、對話一起排名，所以看得出新聞會不會被擠掉。',
+            placeholder: '像模型一樣下關鍵字，例如「FF14 版本更新」',
+            controls: [persona, hitCount],
+            run: search,
+        }),
         el('div', { class: 'toolbar' }, feedFilter, stateFilter, count, addBtn),
         addSlot, list, moreBtn, moreError,
     );
@@ -44,6 +55,7 @@ export function mountFeeds(root) {
     let shown = new Map();  // uid -> item, as listed
     let feeds = [];
     let retentionDays = 0;
+    let rssEnabled = true;
     let total = 0;
     let request = 0;  // only the newest answer counts when the filters change quickly
 
@@ -52,6 +64,34 @@ export function mountFeeds(root) {
         if (feedFilter.value) query.set('feed', feedFilter.value);
         if (stateFilter.value) query.set('state', stateFilter.value);
         return getJSON(`/api/feeds?${query}`);
+    }
+
+    async function loadPersonas() {
+        const personas = await getJSON('/api/memory/personas');
+        setOptions(persona, personas.map((p) => [String(p.uid), `角色：${p.name}`]));
+    }
+
+    async function search(q) {
+        if (!persona.value) await loadPersonas();  // the page was opened before the bot was ready
+        if (!persona.value) return [note('還沒有角色，所以沒有搜尋可以測。')];
+        const params = new URLSearchParams({ q });
+        if (hitCount.value) params.set('k', hitCount.value);
+        const found = await getJSON(`/api/memory/personas/${persona.value}/search?${params}`);
+        const news = found.hits.filter((h) => h.kind === 'news').length;
+        const summary = !rssEnabled ? 'RSS 目前關閉，所以角色搜不到任何新聞。'
+            : news ? `${found.hits.length} 筆裡有 ${news} 則新聞。`
+                : '沒有新聞命中：可能沒有相符的、已過期或刪除、來源不給這個角色看，或排在顯示的筆數之後。';
+        return [
+            note(summary),
+            ...found.hits.map((h, i) => hitRow(i + 1, h,
+                [el('span', { class: h.kind === 'news' ? 'chip ok' : 'chip empty', text: h.label })], h.kind === 'news')),
+            el('details', {}, el('summary', { text: '模型會讀到的工具結果' }), el('pre', { text: found.formatted })),
+        ];
+    }
+
+    function show() {
+        loadPersonas().catch(() => {});  // searching loads them again and shows what is wrong
+        return reload();
     }
 
     async function reload() {
@@ -70,6 +110,7 @@ export function mountFeeds(root) {
         if (mine !== request) return;
         feeds = data.feeds;
         retentionDays = data.retention_days;
+        rssEnabled = data.enabled;
         renderStatus(data);
         const wanted = feedFilter.value;
         setOptions(feedFilter, [['', '全部來源'], ...feeds.map((f) => [f.name, f.name]),
@@ -240,7 +281,7 @@ export function mountFeeds(root) {
         return card;
     }
 
-    return { show: reload };
+    return { show };
 }
 
 /** Title, summary, link and date. `onSubmit(values)` may throw: the message is shown and the text is kept. */

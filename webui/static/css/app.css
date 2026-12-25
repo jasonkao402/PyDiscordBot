@@ -222,6 +222,15 @@ table.hits td.hit-edit-cell { text-align: left; white-space: normal; background:
 .feed-summary { margin: 6px 0 0; line-height: 1.5; }
 .feed-link { margin: 6px 0 0; font-size: 0.85em; }
 .toolbar select.filter { max-width: 100%; }
+.search-test { margin-bottom: 18px; }
+.search-hit {
+    display: grid; grid-template-columns: 1.6rem minmax(0, 1fr); gap: 8px; padding: 8px 10px; margin-bottom: 6px;
+    background: var(--surface); border-radius: 4px; border-left: 3px solid transparent; overflow-wrap: anywhere;
+}
+.search-hit.is-highlighted { border-left-color: var(--green); }
+.search-rank { color: var(--muted); text-align: right; }
+.search-hit-info { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; font-size: 0.85em; }
+.search-hit-text { margin-top: 4px; white-space: pre-wrap; max-height: 9rem; overflow-y: auto; }
 input[type="date"].filter { color-scheme: dark; align-self: flex-start; }
 .project-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px; }
 .project-card { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; text-align: left; font-size: 0.9rem; }
