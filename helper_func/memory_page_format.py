@@ -46,9 +46,10 @@ def marker_uids(line: str) -> list[int]:
 
 
 def with_marker(body: str, uids: Iterable[int]) -> str:
-    """`body` with its marker replaced by one for `uids` (no marker when `uids` is empty)."""
+    """`body` with its marker replaced by one for `uids` (no marker when `uids` is empty). The marker is a set of
+    people: they are sorted, so the same people are always written the same way."""
     body = strip_markers(body).rstrip()
-    unique = list(dict.fromkeys(uids))
+    unique = sorted(set(uids))
     return f"{body}〔u:{','.join(str(u) for u in unique)}〕" if unique else body
 
 

@@ -35,6 +35,7 @@ import feedparser
 import httpx
 
 from config_loader import cfg
+from persona_db.helper_func import TWTZ
 
 if TYPE_CHECKING:
     from persona_db.PersonaDatabase import PersonaDatabase
@@ -191,9 +192,14 @@ async def fetch_feed(
 
 async def refresh_feeds(
     db: PersonaDatabase, feeds: list[FeedConfig] | None = None, client: httpx.AsyncClient | None = None,
+    now: datetime | None = None,
 ) -> dict[str, str]:
     """Fetch every configured feed once, store new items, purge old ones. Returns feed name -> short status.
-    One feed failing never stops the others; its error is kept in feed_state."""
+    One feed failing never stops the others; its error is kept in feed_state. Feeds go on listing items that are
+    past retention_days: those are not stored at all, or personas could find them until the purge."""
+    now = now or datetime.now(UTC)
+    cutoff = (now - timedelta(days=float(cfg("rss", "retention_days", 14)))).astimezone(UTC).isoformat(timespec="seconds")
+    fetched_at = now.astimezone(TWTZ).isoformat(timespec="milliseconds")  # like iso_timestamp()
     feeds = feed_configs() if feeds is None else feeds
     timeout = float(cfg("rss", "timeout", 15))
     max_bytes = int(cfg("rss", "max_bytes", 2_000_000))
@@ -211,9 +217,9 @@ async def refresh_feeds(
                 status[feed.name] = f"error: {e}"
                 logger.warning("[rss] %s: %s", feed.name, e)
                 continue
-            added = 0 if result.not_modified else db.add_feed_items(feed.name, (i.row() for i in result.items))
+            fresh = [i.row() for i in result.items if i.published_at is None or i.published_at >= cutoff]
+            added = 0 if result.not_modified else db.add_feed_items(feed.name, fresh, fetched_at)
             db.set_feed_state(feed.name, etag=result.etag, last_modified=result.last_modified, error=None)
             status[feed.name] = "not modified" if result.not_modified else f"{added} new of {len(result.items)}"
-    days = float(cfg("rss", "retention_days", 14))
-    db.purge_feed_items((datetime.now(UTC) - timedelta(days=days)).isoformat(timespec="seconds"))
+    db.purge_feed_items(cutoff)
     return status

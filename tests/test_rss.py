@@ -110,14 +110,38 @@ class TestStorageAndSearch(unittest.IsolatedAsyncioTestCase):
     async def test_refresh_stores_new_items_once_and_keeps_errors_per_feed(self):
         db = PersonaDatabase(":memory:")
         client = _transport({PUBLIC: httpx.Response(200, content=RSS)})
-        status = await rss_feed.refresh_feeds(db, client=client)
+        now = datetime(2026, 12, 9, tzinfo=UTC)  # the day after the dated item in RSS
+        status = await rss_feed.refresh_feeds(db, client=client, now=now)
         self.assertEqual(status["Game news"], "2 new of 2")
         self.assertTrue(status["Private"].startswith("error"))  # 404 for that feed; the other one still worked
         self.assertIn("404", db.get_feed_state("Private").last_error)
         client = _transport({PUBLIC: httpx.Response(200, content=RSS)})
-        self.assertEqual((await rss_feed.refresh_feeds(db, client=client))["Game news"], "0 new of 2")
+        self.assertEqual((await rss_feed.refresh_feeds(db, client=client, now=now))["Game news"], "0 new of 2")
         self.assertEqual(len(db.list_feed_items(["Game news"])), 2)
         self.assertEqual(db.purge_feed_items("2999-01-01"), 2)
+
+    async def test_expired_news_is_never_shown_and_never_comes_back(self):
+        """A feed keeps listing an item for longer than retention_days, with or without a date."""
+        db = PersonaDatabase(":memory:")
+        seen_during_fetch = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if str(request.url) != PUBLIC:  # the second feed: what the first one just stored is already searchable
+                seen_during_fetch.append([i.title for i in db.list_feed_items(["Game news"])])
+                return httpx.Response(404)
+            return httpx.Response(200, content=RSS)
+
+        async def refresh(now: datetime) -> tuple[str, list[str]]:
+            client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+            status = await rss_feed.refresh_feeds(db, client=client, now=now)
+            return status["Game news"], [i.title for i in db.list_feed_items(["Game news"])]
+
+        stored = datetime(2026, 12, 24, tzinfo=UTC)
+        self.assertEqual(await refresh(stored), ("1 new of 2", ["No date item"]))  # the dated one is already too old
+        self.assertEqual(await refresh(stored + timedelta(days=13)), ("0 new of 2", ["No date item"]))
+        for days in (15, 16, 40):
+            self.assertEqual(await refresh(stored + timedelta(days=days)), ("0 new of 2", []), days)
+        self.assertEqual(seen_during_fetch[:2], [["No date item"]] * 2)
 
     async def test_news_is_searchable_labelled_and_scoped_per_persona(self):
         self.assertEqual(rss_feed.feeds_for_persona(1), ["Game news"])
