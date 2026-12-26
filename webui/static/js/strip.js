@@ -4,6 +4,7 @@ import { getJSON, NotReadyError } from './api.js';
 import { el, fmtPercent } from './dom.js';
 
 const POLL_MS = 15000;
+const MARQUEE_MS = 12000;  // there and back: twice the animation-duration of .pill-name-text
 const BILLING_TITLE = {
     request: '依次計費：每次請求扣 1 次額度，看次數',
     token: '依 token 計費：看花費',
@@ -18,8 +19,15 @@ function fmtDuration(seconds) {
     return h < 48 ? `${h}h ${m % 60}m` : `${Math.floor(h / 24)}d ${h % 24}h`;
 }
 
+/** The model name in a box of limited width; CSS scrolls it when it does not fit. */
+function modelName(name) {
+    const text = el('span', { class: 'pill-name-text', text: name });
+    text.style.animationDelay = `-${Date.now() % MARQUEE_MS}ms`;  // go on where the previous render was
+    return el('span', { class: 'pill-name' }, text);
+}
+
 function modelPill(m) {
-    const parts = [m.model, m.limit ? `${m.requests}/${m.limit} req` : `${m.requests} req`];
+    const parts = [m.limit ? `${m.requests}/${m.limit} req` : `${m.requests} req`];
     if (m.cost !== null) parts.push(`$${m.cost.toFixed(4)}`);
     if (m.errors) parts.push(`${m.errors} err`);
     const used = m.limit ? m.requests / m.limit : 0;
@@ -27,9 +35,8 @@ function modelPill(m) {
     const flag = m.billing === 'mixed' || m.billing === 'unknown' ? '⚠️ ' : '';
     return el('span', {
         class: `pill ${level}`,
-        title: `${BILLING_TITLE[m.billing] ?? m.billing}\n今日 cache 命中 ${fmtPercent(m.cache_hit)}`,
-        text: flag + parts.join(' · '),
-    });
+        title: `${m.model}\n${BILLING_TITLE[m.billing] ?? m.billing}\n今日 cache 命中 ${fmtPercent(m.cache_hit)}`,
+    }, flag, modelName(m.model), ` · ${parts.join(' · ')}`);
 }
 
 /** @param {HTMLElement} root  @returns {{refreshSoon: () => void}} */

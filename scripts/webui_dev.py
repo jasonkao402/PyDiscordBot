@@ -60,6 +60,7 @@ SCENARIO: list[tuple[tuple[int, str, str] | None, str, tuple[str, str] | None]] 
 ]
 REPLIES = ["好的，馬上來～喵", "小橘記得喔！是芒果，要小心喵", "嗯嗯，交給小橘吧", "喵？讓小橘想想…\n（第二行不會出現在列表）"]
 LONG_TEXT = "<script>alert(1)</script> **不是粗體** " + "很長的字" * 40 + " " + "x" * 160
+LONG_MODEL = "fake-provider/jev-model-with-a-long-name-20261226"  # does not fit its box in the top strip
 CARD_CHANGE = "\n今天店裡在辦週年慶，小橘心情特別好。"
 
 
@@ -71,7 +72,7 @@ def install_dev_config() -> None:
     config["api_token"]["fake"]["billing"] = "request"
     config["api_token"]["fake_dream"] = {"url": "http://127.0.0.1:9", "keys": ["sk-test"], "model": "fake-dream-model",
                                          "billing": "token"}
-    config["api_token"]["fake_jev"] = {"url": "http://127.0.0.1:9", "keys": ["sk-test"], "model": "fake-jev-model"}
+    config["api_token"]["fake_jev"] = {"url": "http://127.0.0.1:9", "keys": ["sk-test"], "model": LONG_MODEL}
     config["rss"] = {"enabled": True, "feed": [  # never fetched here: no bot is running
         {"name": "遊戲新聞", "url": "http://127.0.0.1:9/games"},
         {"name": "科技新聞", "url": "http://127.0.0.1:9/tech", "personas": [1]},
@@ -85,7 +86,7 @@ def seed_usage(state: ChatContextManager) -> None:
         state.db.record_llm_usage(day, "fake-dream-model", "dream", prompt_tokens=42_000, completion_tokens=3_100,
                                   cached_tokens=30_000, cost=0.0041)
     for _ in range(12):
-        state.db.record_llm_usage(day, "fake-jev-model", "jev", prompt_tokens=900, completion_tokens=40)
+        state.db.record_llm_usage(day, LONG_MODEL, "jev", prompt_tokens=900, completion_tokens=40)
 
 
 def seed_feeds(state: ChatContextManager) -> None:

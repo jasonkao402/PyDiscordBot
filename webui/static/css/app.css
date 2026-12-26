@@ -252,6 +252,19 @@ input[type="date"].filter { color-scheme: dark; align-self: flex-start; }
 }
 .pill.warn { background: var(--yellow); color: var(--on-accent); }
 .pill.bad { background: var(--red); color: var(--on-accent); }
+/* A long model name scrolls inside its box; one that fits stays still (its distance is 0). The numbers never move. */
+.pill-name { --name-width: 16ch; display: inline-block; max-width: var(--name-width); overflow: hidden; vertical-align: bottom; }
+.pill-name-text { display: inline-block; animation: pill-name 6s ease-in-out infinite alternate; }
+.pill:hover .pill-name-text { animation-play-state: paused; }
+@media (max-width: 420px) { .pill-name { --name-width: 12ch; } }
+@keyframes pill-name {
+    0%, 15% { transform: none; }
+    85%, 100% { transform: translateX(min(0px, calc(var(--name-width) - 100%))); }
+}
+@media (prefers-reduced-motion: reduce) {
+    .pill-name { text-overflow: ellipsis; }
+    .pill-name-text { display: inline; animation: none; }
+}
 
 /* ---- moderation queue */
 .queue { display: flex; flex-direction: column; gap: 15px; }
