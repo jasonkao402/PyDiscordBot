@@ -8,10 +8,11 @@ from discord import ButtonStyle, Color, Embed, Interaction, Message, app_command
 from discord.ext import commands, tasks
 
 from config_loader import cfg
+from helper_func.discord_util import long_message_splitter
 from helper_func.mailbox import Mailbox, build_batch
 from helper_func.proactive import ProactiveRunner
 from helper_func.rss_feed import feed_configs, refresh_feeds
-from helper_func.utilFunc import UserDict, dev_check, download_image, fetch_obs_grid, long_message_splitter
+from helper_func.utilFunc import UserDict, dev_check, download_image, fetch_obs_grid
 from persona_db.ChatFlowRepository import REPLY_PASSIVE, REPLY_REACTIVE
 from persona_db.DatabaseModels import user_subject
 from persona_db.helper_func import TWTZ

@@ -331,6 +331,7 @@ Run everything from the repository root: `config/config.toml` and the default da
 | `helper_func/proactive.py` | Personas starting conversations: reasons, backoff, quiet hours |
 | `helper_func/rss_feed.py` | RSS / Atom fetcher (conditional GET, public addresses only) |
 | `helper_func/milestone.py` · `milestone_db.py` | Milestones: settings, message check and board text · their own SQLite file |
+| `helper_func/utilFunc.py` · `discord_util.py` | Shared helpers, no `discord.py` (the WebUI imports them) · helpers that need `discord.py`: splitting long messages, the admin check |
 | `helper_func/prompt_preset.py` | Prompt layout (cache-friendly order, depth 0, labelled preview segments) |
 | `helper_func/turn_trace.py` | Per-turn traces for the dashboard (local + remote ingestion) |
 | `helper_func/webui_bridge.py` | Bot → WebUI HTTP bridge (`RemotePendingMessageManager` + best-effort trace/status push) |
