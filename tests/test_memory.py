@@ -1357,6 +1357,7 @@ class TestSharedPageFormat(unittest.TestCase):
         line = mpf.with_marker("- 一起打副本（2026-06-01，對話，已確認）", [1, 2, 1])
         self.assertTrue(line.endswith("〔u:1,2〕"))
         self.assertEqual(mpf.marker_uids(line), [1, 2])
+        self.assertEqual(mpf.with_marker(line, [2, 1]), line)  # the same people are always stored the same way
         self.assertEqual(mpf.strip_markers(line), "- 一起打副本（2026-06-01，對話，已確認）")
         self.assertEqual(mpf.with_marker(line, []), "- 一起打副本（2026-06-01，對話，已確認）")
         self.assertEqual(mpf.entry_date("- 下週 2026-12-24 聚餐（2026-06-03，對話，已確認）〔u:1〕"), "2026-06-03")

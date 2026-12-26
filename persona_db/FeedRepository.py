@@ -87,10 +87,11 @@ class FeedRepository(SQLiteRepository):
             """
         )
 
-    def add_items(self, feed_name: str, items: Iterable[tuple[str, str, str, str, str | None]]) -> int:
+    def add_items(self, feed_name: str, items: Iterable[tuple[str, str, str, str, str | None]],
+                  fetched_at: str | None = None) -> int:
         """Insert (guid, title, summary, link, published_at) rows; already known guids are skipped.
-        Returns how many were new."""
-        now = iso_timestamp()
+        `fetched_at` None means now. Returns how many were new."""
+        now = fetched_at or iso_timestamp()
         added = 0
         with self.connection() as conn:
             for guid, title, summary, link, published_at in items:
@@ -122,12 +123,15 @@ class FeedRepository(SQLiteRepository):
             return list(starmap(FeedItem, conn.execute(sql, params).fetchall()))
 
     def purge_before(self, cutoff_iso: str) -> int:
-        """Remove items published (or, without a date, fetched) before `cutoff_iso`. Items the owner edited or
-        expired leave a DELETED row, so a feed that still lists them can't bring the original back."""
+        """Remove items published (or, without a date, fetched) before `cutoff_iso`. The feed may go on listing them.
+        refresh_feeds refuses one whose own date is too old, so nothing has to stay of it. The others leave a DELETED
+        row: without a date an item would come back as new, and the owner may have edited or expired it."""
         with self.connection() as conn:
             old = f"{_DATE} < ? AND state != '{DELETED}'"
-            untouched = f"((state = '{ACTIVE}' AND edited = 0) OR guid LIKE '{MANUAL_GUID}%')"
-            purged = conn.execute(f"DELETE FROM feed_items WHERE {old} AND {untouched}", (cutoff_iso,)).rowcount
+            untouched = f"state = '{ACTIVE}' AND edited = 0 AND published_at IS NOT NULL"
+            purged = conn.execute(
+                f"DELETE FROM feed_items WHERE {old} AND (({untouched}) OR guid LIKE '{MANUAL_GUID}%')", (cutoff_iso,)
+            ).rowcount
             return purged + self._bury(conn, old, (cutoff_iso,))
 
     # ------------------------------------------------------------------ management (WebUI)

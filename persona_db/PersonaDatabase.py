@@ -614,9 +614,10 @@ class PersonaDatabase:
 
     # ------------------------------------------------------------------ RSS feeds (external data, not memory)
 
-    def add_feed_items(self, feed_name: str, items: Iterable[tuple[str, str, str, str, str | None]]) -> int:
+    def add_feed_items(self, feed_name: str, items: Iterable[tuple[str, str, str, str, str | None]],
+                       fetched_at: str | None = None) -> int:
         with self.transaction():
-            return self.feeds.add_items(feed_name, items)
+            return self.feeds.add_items(feed_name, items, fetched_at)
 
     def list_feed_items(self, feed_names: Iterable[str] | None = None, limit: int | None = None) -> list[FeedItem]:
         return self.feeds.list_items(feed_names, limit)
