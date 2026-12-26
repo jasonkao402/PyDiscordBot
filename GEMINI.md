@@ -32,7 +32,7 @@
 
 ### Decoupled Bot & WebUI
 - `setup_bot.py` is a **pure Discord bot** (no Uvicorn). It connects to an optional standalone WebUI over localhost HTTP via `helper_func/webui_bridge.py` (`RemotePendingMessageManager` + `WebUIBridge`).
-- `run_webui.py` runs **standalone** against SQLite WAL (`webui/store.py::MemoryStore`) with zero import-time dependency on `discord.py`, `openai`, `LLMAPI`, `JevAPI`, or `config.toml`.
+- `run_webui.py` runs **standalone** against SQLite WAL (`webui/store.py::MemoryStore`) with zero import-time dependency on `discord.py`, `openai`, `LLMAPI`, `JevAPI`, or `config.toml` (the four modules are enforced by `TestRunsWithoutBotModules`). Helpers that need `discord.py` go in `helper_func/discord_util.py`, never in `utilFunc.py`, which the WebUI imports.
 - **Moderation behavior**:
   - WebUI unreachable (`ConnectError` / `ConnectTimeout`) → **0 s bypass** (send immediately).
   - WebUI running, **0 browser tabs on `/ws`** → WebUI immediately returns `send` (**0 s bypass**).

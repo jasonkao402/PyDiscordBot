@@ -5,8 +5,12 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import importlib.util
 import json
+import os
 import re
+import subprocess  # ruff: ignore[suspicious-subprocess-import]
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -702,6 +706,86 @@ class TestStandaloneStoreAndBridge(unittest.IsolatedAsyncioTestCase):
         r_ok = await self.client.post("/internal/bot_status", json={"main_model": "x"},
                                       headers={"X-Internal-Token": "s3cr3t"})
         self.assertEqual(r_ok.status_code, 200)
+
+
+# What the standalone WebUI must start and run without (GEMINI.md section 4), and what each one is.
+BOT_ONLY_MODULES = {
+    "discord": "discord.py",
+    "openai": "openai",
+    "helper_func.llm_agent_API": "LLMAPI",
+    "helper_func.jev_API": "JevAPI",
+}
+# Runs in a new Python process: this one has long since loaded all of them. argv: the modules as JSON, then
+# run_webui.py's own arguments. Instead of listening on a port, "serving" sends the requests the four pages send.
+WEBUI_WITHOUT_BOT_MODULES = """
+import json, os, sys, traceback
+
+root = os.environ["PYTHONPATH"] + os.sep
+names = json.loads(sys.argv.pop(1))
+attempts = {}  # also catches an import that somebody wraps in try/except
+
+class Blocker:
+    def find_spec(self, name, path=None, target=None):
+        for blocked, label in names.items():
+            if name == blocked or name.startswith(blocked + "."):
+                chain = [f"{f.filename.removeprefix(root)}:{f.lineno}" for f in traceback.extract_stack()
+                         if f.filename.startswith(root) and "site-packages" not in f.filename]
+                attempts.setdefault(f"{label} ({blocked})", " -> ".join(chain))
+                raise ModuleNotFoundError(f"{name} is blocked in this test", name=name)
+        return None
+
+sys.meta_path.insert(0, Blocker())
+
+async def visit_pages(server):
+    transport = httpx.ASGITransport(app=server.config.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+        async def call(method, url, **kwargs):
+            response = await client.request(method, url, **kwargs)
+            assert response.status_code == 200, f"{method} {url}: {response.status_code} {response.text}"
+            return response
+        for url in ("/", "/api/status", "/api/health", "/api/traces", "/api/feeds", "/api/milestones"):
+            await call("GET", url)
+        await call("GET", "/api/milestones/search", params={"q": "test"})
+        [persona] = (await call("GET", "/api/memory/personas")).json()
+        memory = f"/api/memory/personas/{persona['uid']}"
+        await call("GET", memory)
+        found = (await call("GET", memory + "/search", params={"q": "芒果 過敏", "speaker_uid": "1001"})).json()
+        assert found["hits"], "the search test found nothing"
+        await call("POST", memory + "/preview_prompt", json={"speaker_uid": "1001"})
+    print("PAGES OK")
+
+try:
+    import httpx
+    import run_webui
+    run_webui.uvicorn.Server.serve = visit_pages
+    run_webui.main()
+finally:
+    for module, chain in attempts.items():
+        print(f"The WebUI tried to load {module}. Import chain: {chain}", file=sys.stderr)
+sys.exit(1 if attempts else 0)
+"""
+
+
+class TestRunsWithoutBotModules(unittest.TestCase):
+    def test_blocked_modules_exist(self):  # after a rename the test below would block nothing and always pass
+        for module in BOT_ONLY_MODULES:
+            with self.subTest(module):
+                self.assertIsNotNone(importlib.util.find_spec(module))
+
+    def test_run_webui_never_loads_a_bot_only_module(self):
+        root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "synthetic.db"
+            seed_test_persona.seed(db)
+            result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
+                [sys.executable, "-c", WEBUI_WITHOUT_BOT_MODULES, json.dumps(BOT_ONLY_MODULES),
+                 "--db", str(db), "--milestones-db", str(Path(tmp) / "milestones.db")],
+                cwd=tmp,  # no config/config.toml there, so the real one is never read
+                env={**os.environ, "PYTHONPATH": str(root), "PYTHONIOENCODING": "utf-8"},
+                capture_output=True, encoding="utf-8", timeout=120, check=False,
+            )
+        self.assertEqual(result.returncode, 0, f"run_webui.py failed without the bot's modules:\n{result.stderr}")
+        self.assertIn("PAGES OK", result.stdout)
 
 
 if __name__ == "__main__":
