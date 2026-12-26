@@ -1,10 +1,22 @@
 FROM python:3.12.10-bookworm
 
-# Copy uv binary directly from the official Astral image
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
-
 # pipefail: a failed `curl | bash` must fail the build instead of silently piping nothing
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+# Headless Chromium for scripts/page_shots.py, with its system libraries and a Chinese font (`--with-deps`).
+# - Playwright only starts the browser build of its own version: change this version, pyproject.toml and uv.lock together.
+# - Kept above `COPY uv:latest` and installed with pip, so that a new uv release doesn't download the browser again.
+# - The venv is only the installer; `uv sync` (postCreateCommand) installs the Python package itself.
+ARG PLAYWRIGHT_VERSION=1.66.1
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+RUN python -m venv /tmp/playwright \
+    && /tmp/playwright/bin/pip install --no-cache-dir "playwright==${PLAYWRIGHT_VERSION}" \
+    && /tmp/playwright/bin/playwright install --with-deps --only-shell chromium \
+    && chmod -R a+rX "${PLAYWRIGHT_BROWSERS_PATH}" \
+    && rm -rf /tmp/playwright /var/lib/apt/lists/*
+
+# Copy uv binary directly from the official Astral image
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

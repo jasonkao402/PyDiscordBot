@@ -36,5 +36,6 @@ typeCheckingMode = "standard"
 
 [dependency-groups]
 dev = [
+    "playwright==1.66.1",  # scripts/page_shots.py; same version as PLAYWRIGHT_VERSION in .devcontainer/Dockerfile
     "ruff",
 ]
