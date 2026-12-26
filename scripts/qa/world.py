@@ -11,8 +11,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import itertools
+import re
 import shutil
+import sys
 import tempfile
 import threading
 from datetime import datetime, timedelta
@@ -54,6 +57,25 @@ DM_BASE = 9100
 STEP_S = 10.0  # how finely time is skipped for mailbox timers
 MAX_SKIP_S = 72 * 3600
 ACTIVITY_LIMIT = 20
+_LOOP_ERR_LINE_RE = re.compile(r"^\[[^\]]+\].*(?:\bfailed\b|\berror\b|失敗)|^Traceback \(most recent call last\):", re.IGNORECASE)
+
+
+class _TeeStdout(io.StringIO):
+    """Capture stdout written during a loop tick while still forwarding it to the original stream."""
+
+    def __init__(self, target: Any) -> None:
+        super().__init__()
+        self._target = target
+
+    def write(self, s: str) -> int:
+        if self._target is not None:
+            self._target.write(s)
+        return super().write(s)
+
+    def flush(self) -> None:
+        if self._target is not None:
+            self._target.flush()
+        super().flush()
 
 
 class FakeUser(SimpleNamespace):
@@ -413,6 +435,23 @@ class World:
         self._add(uid, channel, "user", user.display_name, text, label=user.label)
         await self.cog.on_message(FakeMessage(uid, channel, f"<@{BOT_UID}> {text}", user))  # ty: ignore[invalid-argument-type]
 
+    async def _run_loop_tick(self, loop: FakeLoop) -> None:
+        captured = _TeeStdout(sys.stdout)
+        try:
+            with contextlib.redirect_stdout(captured):
+                await loop.run_once()
+        except Exception as e:
+            self._record_error(f"背景迴圈 {loop.name} 因錯誤停止（正式環境也會停）：{e!r}")
+        finally:
+            for raw_line in captured.getvalue().splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if self._active_debug is not None:
+                    self._active_debug.append(line)
+                if _LOOP_ERR_LINE_RE.search(line):
+                    self._record_error(f"背景迴圈 {loop.name} 回報錯誤：{line}")
+
     async def advance(self, seconds: float, *, stop_at_message: bool = False) -> float:
         """Skip time, firing due mailbox timers and `FakeLoop`s synchronously. Returns seconds skipped."""
         seconds = min(seconds, MAX_SKIP_S)
@@ -450,10 +489,7 @@ class World:
                 for loop in list(self.loops.values()):
                     if loop.is_due(now):
                         loop_counts[loop.name] = loop_counts.get(loop.name, 0) + 1
-                        try:
-                            await loop.run_once()
-                        except Exception as e:
-                            self._record_error(f"背景迴圈 {loop.name} 因錯誤停止（正式環境也會停）：{e!r}")
+                        await self._run_loop_tick(loop)
                         await self.settle()
                         if stop_at_message and len(self.messages) > seen:
                             break

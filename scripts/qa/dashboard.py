@@ -147,7 +147,7 @@ class DashboardController:
         if self._ever_started and not self.running and not self.last_error:
             code = self._proc.poll() if self._proc is not None else None
             err_tail = self._drain_stderr()
-            suffix = f"：{err_tail[:300]}" if err_tail else ""
+            suffix = f"：{err_tail[-300:]}" if err_tail else ""
             self.last_error = f"儀表板子程序已意外中斷（結束碼 {code}）{suffix}"
 
     def status(self) -> dict[str, Any]:
@@ -203,6 +203,7 @@ class DashboardController:
             self.pid = int(event["pid"])
             self.port = int(event["port"])
             self._ever_started = True
+            self._stderr_lines.clear()  # drop startup messages so crash reports only show post-startup stderr
             return {
                 "running": True,
                 "url": self.url,

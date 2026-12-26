@@ -301,6 +301,25 @@ class TestWorld(unittest.TestCase):
         self.assertTrue(any("boom from loop" in e and "停止" in e for e in state["last_advance"]["errors"]))
         self.assertTrue(any("boom from loop" in e and "停止" in e for e in state["failures"]))
 
+    def test_caught_loop_stdout_errors_are_captured_in_activity_and_failures(self):
+        class QuietErrorCog(LLMChatCog):
+            async def cog_load(self):
+                await super().cog_load()
+                self.caught_loop.start()
+
+            @tasks.loop(seconds=30)
+            async def caught_loop(self):
+                print("[worker] tick failed: RuntimeError('simulated caught error')")
+
+        async def steps(t):
+            await t.start("free")
+            await t.advance(35)
+
+        state = self.play(steps, cog_factory=QuietErrorCog)
+        self.assertTrue(any("simulated caught error" in d for d in state["last_advance"]["debug"]))
+        self.assertTrue(any("simulated caught error" in e for e in state["last_advance"]["errors"]))
+        self.assertTrue(any("simulated caught error" in e for e in state["failures"]))
+
     def test_advance_reports_nothing_happened(self):
         async def steps(t):
             await t.start("free")
@@ -525,6 +544,7 @@ class TestDashboard(unittest.TestCase):
                 snap = await thread.read("snapshot")
                 self.assertFalse(snap["dashboard"]["running"])
                 self.assertIn("意外中斷", snap["dashboard"]["error"])
+                self.assertNotIn("config.toml not found", snap["dashboard"]["error"])
                 with self.assertRaises(Exception):
                     await thread.start("two-people")
                 with self.assertRaises(Exception):
