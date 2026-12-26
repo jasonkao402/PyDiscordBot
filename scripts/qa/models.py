@@ -47,6 +47,13 @@ _PAGE_HEAD_RE = re.compile(r"^###\s+(shared|user:P\d+)（([^）]+)）\s*$")
 _NOTE_HEAD_RE = re.compile(r"^- note_id=(\d+)（([^，]+)，關於：([^，]+)，來源：([^）]+)）\s*$")
 _ALIAS_IN_WHO_RE = re.compile(r"（(P\d+)）")
 _LEGEND_RE = re.compile(r"^- (P\d+)：(.+)$")
+_TOP_SECTIONS = (
+    "## 人物代號",
+    "## 現有記憶頁",
+    "## 待整理的筆記",
+    "## 新的對話紀錄",
+    "## 輸出格式",
+)
 
 PROTOCOL = """
 
@@ -123,7 +130,7 @@ def _parse_dream_prompt(prompt: str) -> tuple[str, dict[str, tuple[str, str]], l
     i = 0
     while i < len(lines):
         line = lines[i]
-        if line.startswith("## "):
+        if any(line.startswith(prefix) for prefix in _TOP_SECTIONS):
             _flush_page()
             section = line[3:].strip()
             i += 1

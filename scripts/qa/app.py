@@ -13,7 +13,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from scripts.qa.cards import CardError, Cards
 from scripts.qa.dashboard import DashboardError
 from scripts.qa.models import CLAUDE, CLAUDE_MODEL
-from scripts.qa.world import MAX_SKIP_S, PLACES, USERS, WorldThread
+from scripts.qa.world import MAX_SKIP_S, PLACES, USERS, WorldNotReadyError, WorldThread
 from webui.app import CSP
 from webui.app import STATIC_DIR as SHARED_DIR
 from webui.deps import require_same_origin
@@ -78,10 +78,7 @@ async def setup(request: Request) -> dict:
 
 @read.get("/state")
 async def state(request: Request) -> dict:
-    try:
-        return await request.app.state.world.read("snapshot")
-    except RuntimeError as e:  # between two scenarios or prepare failed
-        raise bad(str(e), 503) from e
+    return await request.app.state.world.read("snapshot")
 
 
 @act.post("/scenario")
@@ -165,12 +162,17 @@ async def dashboard_error(_request: Request, error: Exception) -> Response:  # r
     return JSONResponse({"detail": str(error)}, status_code=502)
 
 
+async def world_not_ready(_request: Request, error: Exception) -> Response:  # ruff: ignore[unused-async]
+    return JSONResponse({"detail": str(error)}, status_code=503)
+
+
 def create_app(world: WorldThread, cards: Cards) -> FastAPI:
     app = FastAPI(title="QA console", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.world, app.state.cards = world, cards
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(LOCAL_HOSTS))
     app.add_exception_handler(CardError, card_error)
     app.add_exception_handler(DashboardError, dashboard_error)
+    app.add_exception_handler(WorldNotReadyError, world_not_ready)
     app.include_router(read)
     app.include_router(act)
     app.mount("/shared", StaticFiles(directory=SHARED_DIR), name="shared")  # the dashboard's colours and DOM helpers

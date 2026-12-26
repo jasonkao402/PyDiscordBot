@@ -144,6 +144,10 @@ class TestModularity(unittest.TestCase):
                     mod = node.module or ""
                     self.assertFalse(mod.startswith("scripts.qa.scenarios") or mod == "scenarios",
                                      f"{path.name} imports from {mod}")
+                    for alias in node.names:
+                        full = f"{mod}.{alias.name}" if mod else alias.name
+                        self.assertFalse(alias.name == "scenarios" or full.startswith("scripts.qa.scenarios"),
+                                         f"{path.name} imports {alias.name} from {mod}")
             for word in forbidden_names:
                 self.assertNotIn(word, source, f"{path.name} hardcodes {word!r}")
 
@@ -292,10 +296,10 @@ class TestWorld(unittest.TestCase):
         self.assertEqual(state["last_advance"]["loops"].get("resized_loop"), 4)
         # idle_not_started_loop never ran
         self.assertNotIn("idle_not_started_loop", state["last_advance"]["loops"])
-        # failing_loop ran at 45s and 90s and recorded errors loudly
-        self.assertEqual(state["last_advance"]["loops"].get("failing_loop"), 2)
-        self.assertTrue(any("boom from loop" in e for e in state["last_advance"]["errors"]))
-        self.assertTrue(any("boom from loop" in e for e in state["failures"]))
+        # failing_loop ran once at 45s, stopped on unhandled error (did NOT run again at 90s), and reported loudly
+        self.assertEqual(state["last_advance"]["loops"].get("failing_loop"), 1)
+        self.assertTrue(any("boom from loop" in e and "停止" in e for e in state["last_advance"]["errors"]))
+        self.assertTrue(any("boom from loop" in e and "停止" in e for e in state["failures"]))
 
     def test_advance_reports_nothing_happened(self):
         async def steps(t):
@@ -331,13 +335,60 @@ class TestWorld(unittest.TestCase):
                 state = self.play(steps, scenarios=[scenario])
                 self.assertGreaterEqual(seen["notes_before"], 1)
                 self.assertIn("烏龍茶", seen["page"])
+                # Existing seeded sections on 小明's page must survive rewrite & ops dreaming intact
+                self.assertIn("對芒果過敏", seen["page"])
+                self.assertIn("美式咖啡", seen["page"])
                 self.assertEqual(seen["pending_after"], 0)
                 self.assertGreaterEqual(seen["integrated_after"], 1)
                 self.assertGreaterEqual(state["model_requests"].get("dream", 0), 1)
 
-        # Unparseable prompt fails loudly instead of pretending integrated
+        # Multi-speaker notes in one dream pass (ops mode) must all integrate without failing on ## subheadings
+        multi_scenario = Scenario(
+            "dream-multi", "多人做夢", steps=("s",), expect=("e",),
+            config={"memory": {"use_jev": False, "agent_tools": True, "auto_dream": True, "dream_mode": "ops"}},
+        )
+        multi_seen = {}
+
+        async def multi_steps(t):
+            await t.start("dream-multi")
+            await t.say("ming", "lounge", "記住 我喜歡喝烏龍茶")
+            await t.advance(5)
+            await t.say("owner", "lounge", "記住 我養了一隻貓")
+            await t.advance(5)
+            await t.say("hua", "lounge", "記住 豆豆三歲了")
+            await t.advance(5)
+            await t.advance(35 * 60)
+            multi_seen["pending"] = len(t.world.db.list_memory_notes(t.world.persona_uid, status=NOTE_PENDING))
+            multi_seen["integrated"] = len(t.world.db.list_memory_notes(t.world.persona_uid, status=NOTE_INTEGRATED))
+
+        multi_state = self.play(multi_steps, scenarios=[multi_scenario])
+        self.assertEqual(multi_seen["pending"], 0)
+        self.assertGreaterEqual(multi_seen["integrated"], 3)
+        self.assertEqual(multi_state["failures"], [])
+
+        # Unparseable prompt fails loudly instead of pretending integrated, and surfaces in failures / last_advance
         with self.assertRaises(openai.APIError):
             models.FakeModel._dream("this is not a valid dream prompt", 10)
+
+        bad_dream_scenario = Scenario(
+            "dream-fail-visible", "做夢失敗要看得到", steps=("s",), expect=("e",),
+            config={"memory": {"use_jev": False, "agent_tools": True, "auto_dream": True, "dream_mode": "ops"}},
+        )
+
+        async def fail_steps(t):
+            await t.start("dream-fail-visible")
+            await t.say("ming", "lounge", "記住 會失敗的筆記")
+            await t.advance(5)
+            orig_dream = t.model.fake._dream
+            t.model.fake._dream = lambda _p, _s: (_ for _ in ()).throw(models.api_error("模擬做夢解析失敗"))
+            try:
+                await t.advance(35 * 60)
+            finally:
+                t.model.fake._dream = orig_dream
+
+        fail_state = self.play(fail_steps, scenarios=[bad_dream_scenario])
+        self.assertTrue(any("做夢整理失敗" in e for e in fail_state["last_advance"]["errors"]))
+        self.assertTrue(any("做夢整理失敗" in e for e in fail_state["failures"]))
 
     def test_claude_mode_still_uses_fake_model_for_dreaming(self):
         claude = models.ClaudeModel(command="/no/such/claude", limit=10)
@@ -444,12 +495,42 @@ class TestDashboard(unittest.TestCase):
                     new_personas = client.get("/api/memory/personas").json()
                     self.assertEqual(new_personas[0]["dream"]["threshold"], 99)
 
+                    # Chat + fast-forward AFTER dashboard is already open -> trace arrives on dashboard
+                    await thread.say("ming", "lounge", "打開儀表板後說的話")
+                    await thread.advance(3600)
+                    after_traces = client.get("/api/traces").json()["traces"]
+                    self.assertGreaterEqual(len(after_traces), 1)
+
                 return pid1
 
         pid = asyncio.run(run())
         self.assertFalse(dashboard.running)
         with self.assertRaises(OSError):
             os.kill(pid, 0)
+
+    def test_dashboard_crash_mid_session_reports_error_on_status_switch_and_advance(self):
+        dashboard = DashboardController(port=0)
+        thread = world.WorldThread(SCENARIOS, dashboard=dashboard)
+        self.addCleanup(fake_config.install)
+
+        async def run():
+            with thread.running():
+                await thread.start("free")
+                info = await thread.open_dashboard()
+                os.kill(info["pid"], 9)
+                for _ in range(40):
+                    if not dashboard.running:
+                        break
+                    await asyncio.sleep(0.05)
+                snap = await thread.read("snapshot")
+                self.assertFalse(snap["dashboard"]["running"])
+                self.assertIn("意外中斷", snap["dashboard"]["error"])
+                with self.assertRaises(Exception):
+                    await thread.start("two-people")
+                with self.assertRaises(Exception):
+                    await thread.advance(60)
+
+        asyncio.run(run())
 
     def test_dashboard_port_occupied_reports_clear_error_and_chat_still_works(self):
         blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -720,6 +801,34 @@ class TestApi(CardCase):
                               ("/api/advance", {"minutes": 1e9})):
             with self.subTest(payload):
                 self.assertIn(self.client.post(path, json=payload).status_code, (400, 404, 422))
+
+    def test_prepare_failure_returns_503_on_subsequent_actions(self):
+        async def boom(_w: world.World) -> None:
+            msg = "模擬準備失敗"
+            raise RuntimeError(msg)
+
+        bad_scenario = Scenario("boom", "壞情境", prepare=boom, steps=("s",), expect=("e",))
+        thread = world.WorldThread([*SCENARIOS, bad_scenario])
+        running = thread.running()
+        running.__enter__()
+        self.addCleanup(fake_config.install)
+        self.addCleanup(running.__exit__, None, None, None)
+        asyncio.run(thread.start("free"))
+        client = TestClient(create_app(thread, self.cards), base_url="http://localhost:8090")
+
+        res = client.post("/api/scenario", json={"scenario": "boom"})
+        self.assertEqual(res.status_code, 500)
+        self.assertIn("模擬準備失敗", res.json()["detail"])
+        for method, path, payload in (
+            ("GET", "/api/state", None),
+            ("POST", "/api/say", {"user": "ming", "place": "lounge", "text": "嗨"}),
+            ("POST", "/api/advance", {"minutes": 1}),
+            ("POST", "/api/dashboard/open", {}),
+        ):
+            with self.subTest(path):
+                r = client.get(path) if method == "GET" else client.post(path, json=payload)
+                self.assertEqual(r.status_code, 503)
+                self.assertIn("模擬準備失敗", r.json()["detail"])
 
     def test_the_page_has_a_strict_policy_and_never_parses_html(self):
         page = self.client.get("/")

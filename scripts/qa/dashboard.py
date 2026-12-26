@@ -14,6 +14,7 @@ import subprocess  # ruff: ignore[suspicious-subprocess-import]
 import sys
 import tempfile
 import threading
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -112,6 +113,8 @@ class DashboardController:
         self._proc: subprocess.Popen[str] | None = None
         self._cwd: Path | None = None
         self._lock = threading.Lock()
+        self._stderr_lines: deque[str] = deque(maxlen=50)
+        self._ever_started: bool = False
         self.pid: int | None = None
         self.last_error: str = ""
 
@@ -120,17 +123,43 @@ class DashboardController:
         return self._proc is not None and self._proc.poll() is None
 
     @property
+    def was_started(self) -> bool:
+        return self._ever_started
+
+    @property
     def url(self) -> str:
         return f"http://127.0.0.1:{self.port}"
 
+    def _start_stderr_drain(self, stream: Any) -> None:
+        self._stderr_lines.clear()
+        buf = self._stderr_lines
+
+        def _drain() -> None:
+            with contextlib.suppress(OSError, ValueError):
+                for line in stream:
+                    text = line.rstrip()
+                    if text:
+                        buf.append(text)
+
+        threading.Thread(target=_drain, name="qa-dashboard-stderr", daemon=True).start()
+
+    def _check_alive_locked(self) -> None:
+        if self._ever_started and not self.running and not self.last_error:
+            code = self._proc.poll() if self._proc is not None else None
+            err_tail = self._drain_stderr()
+            suffix = f"：{err_tail[:300]}" if err_tail else ""
+            self.last_error = f"儀表板子程序已意外中斷（結束碼 {code}）{suffix}"
+
     def status(self) -> dict[str, Any]:
-        return {
-            "running": self.running,
-            "url": self.url if self.running else None,
-            "port": self.port,
-            "pid": self.pid if self.running else None,
-            "error": self.last_error,
-        }
+        with self._lock:
+            self._check_alive_locked()
+            return {
+                "running": self.running,
+                "url": self.url if self.running else None,
+                "port": self.port,
+                "pid": self.pid if self.running else None,
+                "error": self.last_error,
+            }
 
     def ensure_started(self, db_path: Path, config_path: Path, sim_time: float) -> dict[str, Any]:
         with self._lock:
@@ -160,6 +189,9 @@ class DashboardController:
                 self._cleanup_locked()
                 raise DashboardError(self.last_error) from e
 
+            if self._proc.stderr is not None:
+                self._start_stderr_drain(self._proc.stderr)
+
             try:
                 event = self._read_startup_event()
             except Exception as e:
@@ -170,7 +202,14 @@ class DashboardController:
                 raise DashboardError(self.last_error) from e
             self.pid = int(event["pid"])
             self.port = int(event["port"])
-            return self.status()
+            self._ever_started = True
+            return {
+                "running": True,
+                "url": self.url,
+                "port": self.port,
+                "pid": self.pid,
+                "error": "",
+            }
 
     def _read_startup_event(self) -> dict[str, Any]:
         if self._proc is None:
@@ -201,11 +240,14 @@ class DashboardController:
 
     def close(self) -> None:
         with self._lock:
+            self._ever_started = False
+            self.last_error = ""
             self._cleanup_locked()
 
     def _send_locked(self, payload: dict[str, Any]) -> dict[str, Any]:
         if not self.running or self._proc is None or self._proc.stdin is None or self._proc.stdout is None:
-            msg = "儀表板子程序已中斷連線，無法同步狀態。"
+            self._check_alive_locked()
+            msg = self.last_error or "儀表板子程序已中斷連線，無法同步狀態。"
             self.last_error = msg
             self._cleanup_locked()
             raise DashboardError(msg)
@@ -237,13 +279,7 @@ class DashboardController:
         return json.loads(raw)
 
     def _drain_stderr(self) -> str:
-        if self._proc is None or self._proc.stderr is None:
-            return ""
-        if self._proc.poll() is None:
-            return ""
-        with contextlib.suppress(Exception):
-            return self._proc.stderr.read().strip()
-        return ""
+        return "\n".join(self._stderr_lines).strip()
 
     def _cleanup_locked(self) -> None:
         proc, self._proc = self._proc, None

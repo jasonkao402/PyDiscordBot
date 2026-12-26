@@ -125,6 +125,10 @@ class FakeBot:
         pass
 
 
+class WorldNotReadyError(RuntimeError):
+    """Raised when no scenario is currently loaded (e.g. prepare failed or between switches)."""
+
+
 class FakeLoop:
     """Explicit stand-in for a `discord.ext.tasks.Loop` on a cog.
 
@@ -186,12 +190,17 @@ class FakeLoop:
 
     async def run_once(self) -> None:
         self._in_tick = True
+        failed = False
         try:
             self.runs += 1
             await self.coro(self.cog, *self._args, **self._kwargs)
+        except BaseException:
+            failed = True
+            self.cancel()
+            raise
         finally:
             self._in_tick = False
-            if self.running:
+            if not failed and self.running:
                 self.next_due = self.clock.time() + self.interval_s
 
 
@@ -219,6 +228,7 @@ class World:
         self.last_advance: dict[str, Any] | None = None
         self._active_req_counts: dict[str, int] | None = None
         self._active_errors: list[str] | None = None
+        self._active_debug: list[str] | None = None
         self._reported_tasks: set[int] = set()
         self._ids = itertools.count(1)
         self._folder = Path(tempfile.mkdtemp(prefix="qa_world_"))
@@ -321,6 +331,16 @@ class World:
 
         self.state.spawn = watched_spawn  # type: ignore[method-assign]
 
+        orig_dream = self.state.dream
+
+        async def watched_dream(*args: Any, **kwargs: Any) -> Any:
+            result = await orig_dream(*args, **kwargs)
+            if not result.ok:
+                self._record_error(f"做夢整理失敗：{result.message}")
+            return result
+
+        self.state.dream = watched_dream  # type: ignore[method-assign]
+
     def _watch_turns(self) -> None:
         deliver = self.cog.mailbox.deliver
 
@@ -343,16 +363,27 @@ class World:
     async def attach_dashboard(self, base_url: str, *, replay_traces: bool = True) -> None:
         if self.bridge is not None:
             await self.bridge.close()
-        self.bridge = WebUIBridge(base_url=base_url)
-        self.bridge.attach(self.traces, lambda: self.state)
+        bridge = WebUIBridge(base_url=base_url)
+
+        async def checked_post(path: str, body: dict[str, Any]) -> None:
+            try:
+                res = await bridge._get_event_client().post(path, json=body)
+                if res.status_code >= 400:
+                    self._record_error(f"推送資料到儀表板失敗（{path} HTTP {res.status_code}）：{res.text[:200]}")
+            except Exception as e:
+                self._record_error(f"推送資料到儀表板失敗（{path}）：{e!r}")
+
+        bridge._post_quiet = checked_post  # type: ignore[method-assign]
+        bridge.attach(self.traces, lambda: self.state)
+        self.bridge = bridge
         if replay_traces:
             for header in reversed(self.traces.headers()):
                 detail = self.traces.get_detail(header["trace_id"])
                 if detail is not None:
-                    await self.bridge._post_quiet(
+                    await bridge._post_quiet(
                         "/internal/trace", {"kind": "trace", "header": header, "detail": detail},
                     )
-        await self.bridge.push_status(self.state)
+        await bridge.push_status(self.state)
 
     async def close(self) -> None:
         try:
@@ -393,10 +424,12 @@ class World:
         loop_counts: dict[str, int] = {}
         req_counts: dict[str, int] = {}
         advance_errors: list[str] = []
+        advance_debug: list[str] = []
         skipped = 0.0
 
         self._active_req_counts = req_counts
         self._active_errors = advance_errors
+        self._active_debug = advance_debug
         try:
             while skipped < seconds and not (stop_at_message and len(self.messages) > seen):
                 now = self.clock.time()
@@ -420,17 +453,21 @@ class World:
                         try:
                             await loop.run_once()
                         except Exception as e:
-                            self._record_error(f"背景迴圈 {loop.name} 出錯：{e!r}")
+                            self._record_error(f"背景迴圈 {loop.name} 因錯誤停止（正式環境也會停）：{e!r}")
                         await self.settle()
                         if stop_at_message and len(self.messages) > seen:
                             break
         finally:
             self._active_req_counts = None
             self._active_errors = None
+            self._active_debug = None
 
         bot_sent = sum(1 for m in self.messages if m["kind"] == "bot") - bot_before
         outbound_slice = [dict(e) for e in self.http.log[outbound_before:]]
-        nothing = not loop_counts and not req_counts and bot_sent == 0 and not outbound_slice and not advance_errors
+        nothing = (
+            not loop_counts and not req_counts and bot_sent == 0
+            and not outbound_slice and not advance_errors and not advance_debug
+        )
         report: dict[str, Any] = {
             "from": start_iso,
             "to": self.clock.now().isoformat(timespec="seconds"),
@@ -440,6 +477,7 @@ class World:
             "messages_sent": bot_sent,
             "outbound": outbound_slice,
             "errors": advance_errors,
+            "debug": advance_debug,
             "nothing_happened": nothing,
         }
         self.last_advance = report
@@ -450,10 +488,14 @@ class World:
         return skipped
 
     async def settle(self) -> None:
-        """Let due timers fire and wait for replies and background tasks they start."""
+        """Let due timers fire and wait for replies, background tasks, and dashboard pushes before skipping clock."""
         for _ in range(4):  # timer -> waiting task -> flush task
             await asyncio.sleep(0)
-        while pending := (set(self.cog.mailbox._running) | set(self.state._background)):
+        while True:
+            bridge_tasks = set(self.bridge._tasks) if self.bridge is not None else set()
+            pending = set(self.cog.mailbox._running) | set(self.state._background) | bridge_tasks
+            if not pending:
+                break
             done, _ = await asyncio.wait(pending)
             for task in done:
                 if not task.cancelled() and (exc := task.exception()) is not None and id(task) not in self._reported_tasks:
@@ -475,7 +517,10 @@ class World:
 
     def posted(self, channel: FakeChannel, content: str) -> FakeMessage:
         message = FakeMessage(next(self._ids), channel, content)
-        if channel.place != "debug":  # the page shows the traces instead
+        if channel.place == "debug":
+            if self._active_debug is not None:
+                self._active_debug.append(content)
+        else:
             latest = next(iter(self.traces.headers()), None)  # one persona: its turns never overlap
             message.entry = self._add(message.id, channel, "bot", "小橘", content, trace_id=latest and latest["trace_id"])
         return message
@@ -601,15 +646,19 @@ class WorldThread:
                 raise
             self.last_start_error = ""
             self.world = world
-            if self.dashboard is not None and self.dashboard.running:
-                self.dashboard.switch(world.db_path, world.config_path, self.clock.time())
+            if self.dashboard is not None and (self.dashboard.running or self.dashboard.was_started):
+                try:
+                    self.dashboard.switch(world.db_path, world.config_path, self.clock.time())
+                except DashboardError as e:
+                    world._record_error(f"儀表板換情境失敗：{e}")
+                    raise
                 self.http.allowed_loopback_ports.add(self.dashboard.port)
                 await world.attach_dashboard(self.dashboard.url, replay_traces=False)
 
     def _current(self) -> World:
         if self.world is None:
             msg = self.last_start_error or "情境還沒準備好"
-            raise RuntimeError(msg)
+            raise WorldNotReadyError(msg)
         return self.world
 
     async def start(self, scenario_id: str) -> None:
@@ -629,7 +678,7 @@ class WorldThread:
             async with self._lock:
                 world = self._current()
                 skipped = await world.advance(seconds, stop_at_message=stop_at_message)
-                if self.dashboard is not None and self.dashboard.running:
+                if self.dashboard is not None and (self.dashboard.running or self.dashboard.was_started):
                     try:
                         self.dashboard.sync_clock(self.clock.time())
                     except DashboardError as e:
@@ -641,10 +690,10 @@ class WorldThread:
     async def open_dashboard(self) -> dict[str, Any]:
         async def work() -> dict[str, Any]:
             async with self._lock:
+                world = self._current()
                 if self.dashboard is None:
                     msg = "這個測試台實例沒有設定儀表板控制器。"
                     raise DashboardError(msg)
-                world = self._current()
                 status = self.dashboard.ensure_started(world.db_path, world.config_path, self.clock.time())
                 self.http.allowed_loopback_ports.add(self.dashboard.port)
                 await world.attach_dashboard(self.dashboard.url, replay_traces=True)

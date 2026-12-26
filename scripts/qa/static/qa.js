@@ -89,7 +89,17 @@ async function actCard(work) {
 }
 
 const start = (id) => actWorld(async () => {
-    state = await sendJSON('POST', '/api/scenario', { scenario: id });
+    try {
+        state = await sendJSON('POST', '/api/scenario', { scenario: id });
+    } catch (err) {
+        try {
+            state = await getJSON('/api/state');
+        } catch {
+            state = null;
+            shown = '';
+        }
+        throw err;
+    }
 });
 
 const skip = ({ minutes, stop_at_message = false }) => actWorld(async () => {
@@ -124,6 +134,9 @@ function drawDashboard() {
         btn.textContent = `打開儀表板（:${dash.port}）`;
         link.href = dash.url;
         link.hidden = false;
+    } else if (dash?.error) {
+        btn.textContent = '重新打開儀表板（已中斷）';
+        link.hidden = true;
     } else {
         btn.textContent = '打開儀表板';
         link.hidden = true;
@@ -207,6 +220,11 @@ function renderActivity(rep) {
             nodes.push(el('div', { class: 'activity-line wrap muted', text: `連外 [${o.method}] ${o.url} → ${tag}` }));
         }
     }
+    if (rep.debug?.length) {
+        for (const d of rep.debug) {
+            nodes.push(el('div', { class: 'activity-line wrap muted', text: d }));
+        }
+    }
     if (rep.errors?.length) {
         for (const e of rep.errors) {
             nodes.push(el('div', { class: 'activity-line editor-msg error wrap', text: e }));
@@ -229,13 +247,25 @@ function drawActivityBox() {
 }
 
 function drawState() {
-    if (!state) return;
+    if (!state) {
+        $('now').textContent = '–';
+        $('waiting').textContent = '';
+        $('activity').hidden = true;
+        $('activity').replaceChildren();
+        $('chat').replaceChildren(el('p', { class: 'muted', text: '目前沒有載入情境，請從左側選擇一個情境。' }));
+        $('turns').replaceChildren(el('p', { class: 'muted', text: '目前沒有載入情境。' }));
+        drawDashboard();
+        return;
+    }
     $('now').textContent = fmtStamp(state.now);
     const replying = state.busy ? ['角色正在回覆…'] : [];
     $('waiting').textContent = [...replying, ...state.waiting.map((w) => `${w.channel}：${w.count} 則待回`
         + (w.due ? `，預定 ${w.due.slice(11, 19)} 一起回` : ''))].join('　');
     drawDashboard();
     drawActivityBox();
+    if (state.dashboard?.error && !$('action-message').textContent) {
+        tellAction(state.dashboard.error);
+    }
     const key = JSON.stringify([state.messages, state.turns, state.failures, state.activity, user]);
     if (key === shown) return;
     shown = key;
