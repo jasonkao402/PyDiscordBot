@@ -250,6 +250,8 @@ The page has **no login**, so keep `[webui] host = "localhost"`. All mutating ro
 
 To work on the dashboard without Discord or an LLM, run `uv run python -m scripts.webui_dev` and open http://localhost:8071.
 
+In the dev container, `uv run python -m scripts.page_shots` takes a screenshot of every dashboard page at 1280, 768, 420 and 320 px and reports pages wider than the window and JavaScript errors. It starts `webui_dev` by itself; use `--url` for a dashboard that is already running and `--out` to choose the folder. It needs the container's headless browser: if it says the browser is missing, run **Rebuild Container** in VS Code.
+
 ### Jev scorer
 An optional local classifier (it uses the `typesafe-sdk` package) that scores each turn for intent, topic and how memorable it is. Its scores are only hints for dreaming. Configure it with `[llm_model] provider_jev` and the matching `[api_token.jev_local]` section: `url` is the server's base URL and `model` is the Jev model id (such as `jev-latest`). If you don't run Jev, set `[memory] use_jev = false`.
 
@@ -338,7 +340,7 @@ Run everything from the repository root: `config/config.toml` and the default da
 | `persona_db/` | SQLite repositories and schema migrations (`DDL.txt` documents the schema) |
 | `webui/` | Dashboard: FastAPI app (`app.py`), standalone `store.py`, `/internal/*` bridge (`internal.py`), live websocket + moderation, `/api/traces`, `/api/health`, `/api/memory` (pages/notes/transcripts/persona editor + prompt preview), `/api/feeds` (RSS items), `/api/milestones` (read-only), static page (`static/`, no build step) |
 | `tests/` | Offline unit tests (`test_memory.py`, `test_db.py`, `test_webui.py`, `test_webui_pages.py`, `test_rss.py`, `test_mailbox.py`, `test_proactive.py`, `test_eval_dedupe.py`, `test_milestones.py`) plus `fake_config.py` (fake LLM provider) and `fake_llm.py` (scripted fake OpenAI client) |
-| `scripts/` | Hand-run CLIs: `seed_test_persona.py` (test data), `headless_runner.py` (terminal chat), `webui_dev.py` (dashboard on synthetic data, port 8071), `backfill_memory_pages.py` (history backfill), `provider_probe.py` (provider/model feature survey), `eval_dedupe.py` · `build_dedupe_set.py` (measure the note dedupe thresholds; labeled pairs in `data/`), `jev_scoring.py` · `jev_postprocess.py` (Jev analysis), `peek_screen/` (OBS frame-grid service), `migrate_shared_page.py` (one-time split of old shared pages into the two parts), `stress_shared_dream.py` (shared-page dreaming on synthetic data), `check_config.py` (key-tree diff of `config.toml` against the example, no values shown) |
+| `scripts/` | Hand-run CLIs: `seed_test_persona.py` (test data), `headless_runner.py` (terminal chat), `webui_dev.py` (dashboard on synthetic data, port 8071), `page_shots.py` (dashboard screenshots and layout check, dev container only), `backfill_memory_pages.py` (history backfill), `provider_probe.py` (provider/model feature survey), `eval_dedupe.py` · `build_dedupe_set.py` (measure the note dedupe thresholds; labeled pairs in `data/`), `jev_scoring.py` · `jev_postprocess.py` (Jev analysis), `peek_screen/` (OBS frame-grid service), `migrate_shared_page.py` (one-time split of old shared pages into the two parts), `stress_shared_dream.py` (shared-page dreaming on synthetic data), `check_config.py` (key-tree diff of `config.toml` against the example, no values shown) |
 | `docs/` | Developer notes |
 | `output/` | Script outputs (gitignored) |
 
