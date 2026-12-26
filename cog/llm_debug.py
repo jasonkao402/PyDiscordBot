@@ -7,8 +7,8 @@ from discord import Interaction, app_commands
 from discord.app_commands import Choice
 from discord.ext import commands
 
+from helper_func.discord_util import is_admin_check, long_message_splitter
 from helper_func.ui_modal import TestSelect
-from helper_func.utilFunc import is_admin_check, long_message_splitter
 from persona_db.DatabaseModels import SHARED_SUBJECT, user_subject
 
 if TYPE_CHECKING:
