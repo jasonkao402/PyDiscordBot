@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>QA 測試台</title>
+    <!-- No inline scripts or styles: strict Content-Security-Policy, like the dashboard. -->
+    <link rel="stylesheet" href="/shared/css/app.css">
+    <link rel="stylesheet" href="/static/qa.css">
+    <script type="module" src="/static/qa.js"></script>
+</head>
+<body>
+    <header id="bar">
+        <span class="brand">QA 測試台</span>
+        <span>模擬時間 <strong id="now" class="num">–</strong></span>
+        <span id="skips" class="group"></span>
+        <span id="model" class="group"></span>
+    </header>
+    <div id="message" class="banner" role="status" hidden></div>
+    <div id="columns">
+        <section id="left" aria-label="情境">
+            <h2>情境</h2>
+            <div id="scenarios"></div>
+            <div id="guide"></div>
+        </section>
+        <section id="middle" aria-label="聊天">
+            <div id="who" class="group" role="group" aria-label="我是誰"></div>
+            <div id="where" class="group" role="group" aria-label="在哪裡"></div>
+            <div id="chat" aria-live="polite"></div>
+            <div id="waiting" class="muted"></div>
+            <form id="say">
+                <input id="text" class="filter" maxlength="2000" autocomplete="off" aria-label="要說的話">
+                <button class="btn-submit" type="submit">送出</button>
+            </form>
+        </section>
+        <section id="right" aria-label="驗收和證據">
+            <div class="group" role="group" aria-label="右側內容">
+                <button id="tab-cards" class="choice" type="button">驗收</button>
+                <button id="tab-turns" class="choice" type="button">每一輪的證據</button>
+            </div>
+            <div id="cards"></div>
+            <div id="turns" hidden></div>
+        </section>
+    </div>
+</body>
+</html>
