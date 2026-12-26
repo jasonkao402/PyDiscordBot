@@ -291,6 +291,17 @@ class TestCards(CardCase):
         shown = Cards(self.root / "ai", self.root).apply("T901", "按一下 → 會動")  # also after a restart
         self.assertEqual((shown["conditions"][0]["ticked"], shown["conditions"][0]["result"]["note"]), (True, "順"))
 
+    def test_clear_goes_back_to_not_tested(self):
+        self.review()
+        before = self.text()
+        self.cards.record("T901", "按一下 → 會動", "pass", "按錯了", {})
+        shown = self.cards.clear("T901", "按一下 → 會動")
+        self.assertEqual((self.text(), shown["conditions"][0]["result"]), (before, None))
+        self.cards.clear("T901", "已經勾過 → 還在")  # ticked by hand, never recorded here: not ours to untick
+        self.assertEqual(self.text(), before)
+        with self.assertRaisesRegex(CardError, "只能看"):
+            self.cards.clear("T901", "送出空白 → 被拒絕")
+
     def test_refuses_what_it_cannot_place(self):
         self.review()
         before = self.text()
@@ -342,7 +353,8 @@ class TestApi(CardCase):
         self.review()
         before = self.text()
         body = {"condition": "按一下 → 會動", "verdict": "pass"}
-        paths = [("/api/cards/T901/result", body), ("/api/cards/T901/apply", body), ("/api/model", {"mode": "claude", "confirm": True}),
+        paths = [("/api/cards/T901/result", body), ("/api/cards/T901/apply", body), ("/api/cards/T901/clear", body),
+                 ("/api/model", {"mode": "claude", "confirm": True}),
                  ("/api/scenario", {"scenario": "free"}), ("/api/advance", {"minutes": 1}),
                  ("/api/say", {"user": "ming", "place": "lounge", "text": "x"})]
         for path, payload in paths:

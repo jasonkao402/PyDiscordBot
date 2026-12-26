@@ -130,6 +130,11 @@ async def apply(task: str, body: Apply, request: Request) -> dict:
     return request.app.state.cards.apply(task, body.condition)
 
 
+@act.post("/cards/{task}/clear")
+async def clear(task: str, body: Apply, request: Request) -> dict:
+    return request.app.state.cards.clear(task, body.condition)
+
+
 async def card_error(_request: Request, error: Exception) -> Response:  # ruff: ignore[unused-async]
     conflict = isinstance(error, CardError) and error.conflict
     return JSONResponse({"detail": str(error)}, status_code=409 if conflict else 400)

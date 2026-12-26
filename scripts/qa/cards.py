@@ -167,6 +167,16 @@ class Cards:
         self._tick(folder, condition, ticked=True)
         return self.show(task)
 
+    def clear(self, task: str, condition: str) -> dict:
+        """Back to "not tested": no stored verdict, no tick."""
+        folder = self.folder(task)
+        self._find(folder, condition)
+        results = self._results(folder)
+        if results.pop(condition, None) is not None:
+            self._replace(folder / RESULTS, json.dumps({"results": results}, ensure_ascii=False, indent=1) + "\n")
+            self._tick(folder, condition, ticked=False)
+        return self.show(task)
+
     def _find(self, folder: Path, condition: str) -> tuple[list[str], Condition]:
         lines = self._lines(folder)
         same = [c for c in parse(lines) if c.text == condition]

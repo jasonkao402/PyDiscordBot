@@ -189,6 +189,11 @@ function conditionItem(c, typed) {
             r?.waiting && card.reviewed ? el('button', { class: 'btn-submit btn-sm', type: 'button', text: '套用', onclick: () => act(async () => {
                 card = await sendJSON('POST', `/api/cards/${task}/apply`, { condition: c.text });
                 drawCard();
+            }) }) : null,
+            r ? el('button', { class: 'btn-plain btn-sm', type: 'button', text: '清除', title: '回到還沒測的狀態，備註也會刪除', onclick: () => act(async () => {
+                card = await sendJSON('POST', `/api/cards/${task}/clear`, { condition: c.text });
+                note.value = '';
+                drawCard();
             }) }) : null),
         ...lines.map((text) => el('div', { class: 'item-state', text })));
 }
