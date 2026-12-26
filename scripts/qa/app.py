@@ -11,8 +11,9 @@ from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from scripts.qa.cards import CardError, Cards
+from scripts.qa.dashboard import DashboardError
 from scripts.qa.models import CLAUDE, CLAUDE_MODEL
-from scripts.qa.world import MAX_SKIP_S, PLACES, USERS, WorldThread
+from scripts.qa.world import MAX_SKIP_S, PLACES, USERS, WorldNotReadyError, WorldThread
 from webui.app import CSP
 from webui.app import STATIC_DIR as SHARED_DIR
 from webui.deps import require_same_origin
@@ -64,27 +65,35 @@ def bad(detail: str, status: int = 400) -> HTTPException:
 @read.get("/setup")
 async def setup(request: Request) -> dict:
     app = request.app.state
-    return {"scenarios": [s.to_dict() for s in app.world.scenarios.values()],
-            "users": [{"key": u.key, "label": u.label, "name": u.display_name, "id": str(u.id)} for u in USERS.values()],
-            "places": [{"key": key, "name": name} for key, (_, name) in PLACES.items()],
-            "tasks": app.cards.list(), "claude_model": CLAUDE_MODEL}
+    return {
+        "scenarios": [s.to_dict() for s in app.world.scenarios.values()],
+        "scenario_errors": [e.to_dict() for e in app.world.scenario_errors],
+        "users": [{"key": u.key, "label": u.label, "name": u.display_name, "id": str(u.id)} for u in USERS.values()],
+        "places": [{"key": key, "name": name} for key, (_, name) in PLACES.items()],
+        "tasks": app.cards.list(),
+        "claude_model": CLAUDE_MODEL,
+        "dashboard": app.world.dashboard.status() if app.world.dashboard else None,
+    }
 
 
 @read.get("/state")
 async def state(request: Request) -> dict:
-    try:
-        return await request.app.state.world.read("snapshot")
-    except RuntimeError as e:  # between two scenarios
-        raise bad(str(e), 503) from e
+    return await request.app.state.world.read("snapshot")
 
 
 @act.post("/scenario")
 async def start(body: Start, request: Request) -> dict:
     world = request.app.state.world
     if body.scenario not in world.scenarios:
-        msg = "沒有這個情境。"
+        msg = f"找不到情境「{body.scenario}」。"
         raise bad(msg, 404)
-    await world.start(body.scenario)
+    try:
+        await world.start(body.scenario)
+    except DashboardError:
+        raise
+    except Exception as e:
+        msg = f"情境「{body.scenario}」準備失敗：{e}"
+        raise bad(msg, 500) from e
     return await world.read("snapshot")
 
 
@@ -114,6 +123,11 @@ async def model(body: Model, request: Request) -> dict:
     return request.app.state.world.model.status()
 
 
+@act.post("/dashboard/open")
+async def open_dashboard(request: Request) -> dict:
+    return await request.app.state.world.open_dashboard()
+
+
 @read.get("/cards/{task}")
 async def card(task: str, request: Request) -> dict:
     return request.app.state.cards.show(task)
@@ -122,7 +136,11 @@ async def card(task: str, request: Request) -> dict:
 @act.post("/cards/{task}/result")
 async def record(task: str, body: Verdict, request: Request) -> dict:
     app = request.app.state
-    return app.cards.record(task, body.condition, body.verdict, body.note, await app.world.read("evidence"))
+    try:
+        evidence = await app.world.read("evidence")
+    except RuntimeError as e:
+        evidence = {"scenario": None, "error": str(e)}
+    return app.cards.record(task, body.condition, body.verdict, body.note, evidence)
 
 
 @act.post("/cards/{task}/apply")
@@ -140,11 +158,21 @@ async def card_error(_request: Request, error: Exception) -> Response:  # ruff: 
     return JSONResponse({"detail": str(error)}, status_code=409 if conflict else 400)
 
 
+async def dashboard_error(_request: Request, error: Exception) -> Response:  # ruff: ignore[unused-async]
+    return JSONResponse({"detail": str(error)}, status_code=502)
+
+
+async def world_not_ready(_request: Request, error: Exception) -> Response:  # ruff: ignore[unused-async]
+    return JSONResponse({"detail": str(error)}, status_code=503)
+
+
 def create_app(world: WorldThread, cards: Cards) -> FastAPI:
     app = FastAPI(title="QA console", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.world, app.state.cards = world, cards
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(LOCAL_HOSTS))
     app.add_exception_handler(CardError, card_error)
+    app.add_exception_handler(DashboardError, dashboard_error)
+    app.add_exception_handler(WorldNotReadyError, world_not_ready)
     app.include_router(read)
     app.include_router(act)
     app.mount("/shared", StaticFiles(directory=SHARED_DIR), name="shared")  # the dashboard's colours and DOM helpers
