@@ -15,8 +15,14 @@
         <span>模擬時間 <strong id="now" class="num">–</strong></span>
         <span id="skips" class="group"></span>
         <span id="model" class="group"></span>
+        <span id="dashboard" class="group">
+            <button id="open-dashboard" class="btn-plain btn-sm" type="button">打開儀表板</button>
+            <a id="dashboard-link" class="btn-plain btn-sm" target="_blank" rel="noopener" hidden>開新分頁 ↗</a>
+        </span>
     </header>
-    <div id="message" class="banner" role="status" hidden></div>
+    <div id="scenario-errors" class="banner error" role="alert" hidden></div>
+    <div id="action-message" class="banner" role="status" hidden></div>
+    <div id="poll-message" class="banner error" role="alert" hidden></div>
     <div id="columns">
         <section id="left" aria-label="情境">
             <h2>情境</h2>
@@ -28,6 +34,7 @@
             <div id="where" class="group" role="group" aria-label="在哪裡"></div>
             <div id="chat" aria-live="polite"></div>
             <div id="waiting" class="muted"></div>
+            <div id="activity" class="activity-box" hidden></div>
             <form id="say">
                 <input id="text" class="filter" maxlength="2000" autocomplete="off" aria-label="要說的話">
                 <button class="btn-submit" type="submit">送出</button>

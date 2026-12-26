@@ -4,6 +4,9 @@ Ticking is plain text editing: the condition is found by its full text, and only
 changes. Only「使用者驗收」can be ticked. `roundtable handoff` refuses a card with ticks before the first review, so
 until then a pass is only stored, and applied later when the owner presses「套用」.
 
+A condition may be followed on the next line by `<!-- qa: scenario-id -->`, which attaches a scenario shortcut
+without changing the condition text read by `roundtable`.
+
 Verdicts go to `qa.json` in the task's folder (git-ignored like the rest of it), for the agent to read.
 """
 from __future__ import annotations
@@ -23,6 +26,7 @@ from persona_db.helper_func import TWTZ
 TASK_ID = re.compile(r"T\d{3,}")
 HEADING = re.compile(r"(#{1,6})\s+(.*?)\s*")
 CHECKBOX = re.compile(r"\s*[-*+]\s+\[([ xX])\]\s*(.*?)\s*")
+QA_TAG = re.compile(r"\s*<!--\s*qa:\s*([^\s>]+?)\s*-->\s*")
 USER, AGENT = "user", "agent"
 PASS, FAIL = "pass", "fail"
 RESULTS = "qa.json"
@@ -44,34 +48,51 @@ class Condition:
     ticked: bool
     line: int
     column: int  # of the character between the brackets
+    scenario: str | None = None
 
 
 def git(folder: Path, *args: str) -> str:
-    done = subprocess.run(["git", "-C", str(folder), *args],  # ruff: ignore[subprocess-without-shell-equals-true, start-process-with-partial-path]
-                          capture_output=True, text=True, check=False)
+    """Run git in `folder`; raise CardError on non-zero exit instead of silently returning empty text."""
+    try:
+        done = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
+            ["git", "-C", str(folder), *args],  # ruff: ignore[start-process-with-partial-path]
+            capture_output=True, text=True, check=False,
+        )
+    except OSError as e:
+        msg = f"無法執行 git {' '.join(args)}：{e}"
+        raise CardError(msg) from e
+    if done.returncode != 0:
+        detail = (done.stderr or done.stdout).strip()
+        msg = f"git {' '.join(args)} 失敗（結束碼 {done.returncode}）：{detail}"
+        raise CardError(msg)
     return done.stdout.strip()
 
 
 def task_home(checkout: Path) -> Path:
     """ai/ of the main checkout, also when the console runs from a worktree."""
     common = git(checkout, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    return (Path(common).parent if common else checkout) / "ai"
+    return Path(common).parent / "ai"
 
 
 def parse(lines: list[str]) -> list[Condition]:
-    found, inside, kind, comment = [], False, AGENT, False
+    found: list[Condition] = []
+    inside, kind, comment = False, AGENT, False
     for number, line in enumerate(lines):
+        stripped = line.rstrip("\r\n")
+        if not comment and found and found[-1].line == number - 1 and (tag := QA_TAG.fullmatch(stripped)):
+            found[-1].scenario = tag.group(1)
+            continue
         if comment or line.lstrip().startswith("<!--"):
             comment = "-->" not in line
             continue
-        if heading := HEADING.fullmatch(line.rstrip("\r\n")):
+        if heading := HEADING.fullmatch(stripped):
             level, title = len(heading[1]), heading[2]
             if level <= 2:
                 inside, kind = title.startswith("驗收條件"), AGENT
             elif level == 3:
                 kind = USER if title.startswith("使用者驗收") else AGENT
             continue
-        if inside and (box := CHECKBOX.fullmatch(line.rstrip("\r\n"))) and box[2]:
+        if inside and (box := CHECKBOX.fullmatch(stripped)) and box[2]:
             found.append(Condition(kind, box[2], box[1] != " ", number, box.start(1)))
     return found
 
@@ -105,37 +126,57 @@ class Cards:
         if not path.exists():
             return {}
         try:
-            return json.loads(path.read_text(encoding="utf-8"))["results"]
-        except (ValueError, KeyError, TypeError) as e:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or not isinstance(data.get("results"), dict):
+                msg = "缺少 results 物件"
+                raise TypeError(msg)
+            return data["results"]
+        except (OSError, ValueError, KeyError, TypeError) as e:
             msg = f"{path} 讀不出來，先不要寫入，以免蓋掉之前的結果：{e}"
             raise CardError(msg) from e
 
     @staticmethod
     def reviewed(folder: Path) -> bool:
-        """A reviewer has handed in a report (roundtable keeps the sealed text in state.json)."""
-        try:
-            rounds = json.loads((folder / "state.json").read_text(encoding="utf-8"))["rounds"]
-            return any(r.get("review") for r in rounds)
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        """A reviewer has handed in a report (roundtable keeps the sealed text in state.json).
+
+        Missing `state.json` means not reviewed yet; a damaged `state.json` raises CardError instead of silently
+        returning False.
+        """
+        path = folder / "state.json"
+        if not path.exists():
             return False
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            msg = f"{path} 損壞，無法判斷審查狀態：{e}"
+            raise CardError(msg) from e
+        rounds = data.get("rounds") if isinstance(data, dict) else None
+        if not isinstance(rounds, list) or not all(isinstance(r, dict) for r in rounds):
+            msg = f"{path} 損壞，無法判斷審查狀態：rounds 格式不正確"
+            raise CardError(msg)
+        return any(r.get("review") for r in rounds)
 
     def commit(self) -> dict:
-        return {"commit": git(self.checkout, "rev-parse", "HEAD"), "branch": git(self.checkout, "branch", "--show-current"),
-                "uncommitted": bool(git(self.checkout, "status", "--porcelain"))}
+        return {
+            "commit": git(self.checkout, "rev-parse", "HEAD"),
+            "branch": git(self.checkout, "branch", "--show-current"),
+            "uncommitted": bool(git(self.checkout, "status", "--porcelain")),
+        }
 
     def show(self, task: str) -> dict:
         folder = self.folder(task)
         results, head = self._results(folder), self.commit()["commit"]
+        is_reviewed = self.reviewed(folder)
         conditions = []
         for c in parse(self._lines(folder)):
             stored = results.get(c.text) if c.kind == USER else None
             conditions.append({
-                "kind": c.kind, "text": c.text, "ticked": c.ticked,
+                "kind": c.kind, "text": c.text, "ticked": c.ticked, "scenario": c.scenario,
                 "result": stored and {**{k: stored.get(k) for k in ("verdict", "note", "at", "commit")},
                                       "waiting": stored.get("verdict") == PASS and not c.ticked,
                                       "older_code": stored.get("commit") != head},
             })
-        return {"id": task, "name": folder.name, "path": str(folder), "reviewed": self.reviewed(folder),
+        return {"id": task, "name": folder.name, "path": str(folder), "reviewed": is_reviewed,
                 "conditions": conditions}
 
     def record(self, task: str, condition: str, verdict: str, note: str, evidence: dict[str, Any]) -> dict:
@@ -148,10 +189,11 @@ class Cards:
         folder = self.folder(task)
         self._find(folder, condition)
         results = self._results(folder)
+        is_reviewed = self.reviewed(folder)
         results[condition] = {"verdict": verdict, "note": note, "at": datetime.now(TWTZ).isoformat(timespec="seconds"),
                               **self.commit(), **(evidence if verdict == FAIL else {"scenario": evidence.get("scenario")})}
         self._replace(folder / RESULTS, json.dumps({"results": results}, ensure_ascii=False, indent=1) + "\n")
-        if verdict == FAIL or self.reviewed(folder):
+        if verdict == FAIL or is_reviewed:
             self._tick(folder, condition, ticked=verdict == PASS)
         return self.show(task)
 
