@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from persona_db.DatabaseModels import PersonaMemories
 from persona_db.helper_func import SQLiteRepository, iso_timestamp, join_uid_list, split_uid_list
+
+if TYPE_CHECKING:
+    from sqlite3 import Connection
 
 
 def _persona_memory_from_row(row: tuple) -> PersonaMemories:
@@ -15,7 +20,7 @@ def _persona_memory_from_row(row: tuple) -> PersonaMemories:
     )
 
 class PersonaMemoriesRepository(SQLiteRepository):
-    def create_tables(self, conn) -> None:
+    def create_tables(self, conn: Connection) -> None:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS persona_memories (

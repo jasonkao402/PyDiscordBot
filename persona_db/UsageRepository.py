@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from persona_db.helper_func import SQLiteRepository
+
+if TYPE_CHECKING:
+    from sqlite3 import Connection
 
 
 @dataclass
@@ -21,7 +25,7 @@ class UsageRow:
 class UsageRepository(SQLiteRepository):
     """Daily request / token counters per (day, model, kind). Survives restarts."""
 
-    def create_tables(self, conn) -> None:
+    def create_tables(self, conn: Connection) -> None:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS llm_usage (

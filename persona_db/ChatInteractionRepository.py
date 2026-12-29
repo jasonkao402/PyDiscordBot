@@ -7,6 +7,7 @@ from persona_db.helper_func import SQLiteRepository, iso_timestamp, join_uid_lis
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+    from sqlite3 import Connection
 
 _COLUMNS = (
     "msg_uid, user_uid, persona_uid, created_at, is_memorized, main_content, summary, user_prompt, "
@@ -56,7 +57,7 @@ class ChatInteractionRepository(SQLiteRepository):
         *MIGRATION_COLUMNS,
     })
 
-    def create_tables(self, conn) -> None:
+    def create_tables(self, conn: Connection) -> None:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS chat_interactions (

@@ -1,12 +1,15 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from persona_db.helper_func import SQLiteRepository, iso_timestamp
 
+if TYPE_CHECKING:
+    from sqlite3 import Connection
+
 
 class InteractionRepository(SQLiteRepository):
-    def create_tables(self, conn) -> None:
+    def create_tables(self, conn: Connection) -> None:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS user_persona_interactions (

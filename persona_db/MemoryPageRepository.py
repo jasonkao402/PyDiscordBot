@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from persona_db.DatabaseModels import MemoryPage
 from persona_db.helper_func import SQLiteRepository, iso_timestamp, join_uid_list, split_uid_list
+
+if TYPE_CHECKING:
+    from sqlite3 import Connection
 
 _COLUMNS = "page_uid, persona_uid, subject_key, content, version, source_msg_uids, created_at, updated_at"
 
@@ -22,7 +27,7 @@ def _page_from_row(row: tuple) -> MemoryPage:
 class MemoryPageRepository(SQLiteRepository):
     """Wiki layer: one page per (persona, subject). The persona's dreaming job is the only writer."""
 
-    def create_tables(self, conn) -> None:
+    def create_tables(self, conn: Connection) -> None:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS memory_pages (

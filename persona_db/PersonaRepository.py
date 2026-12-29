@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 from enum import Enum
+from typing import TYPE_CHECKING
 
 from persona_db.DatabaseModels import Persona
 from persona_db.helper_func import SQLiteRepository, iso_timestamp, join_uid_list, split_uid_list
+
+if TYPE_CHECKING:
+    from sqlite3 import Connection
 
 _allowed_fields = {"persona_name", "content", "is_public", "allowed_role_ids"}
 
@@ -23,7 +27,7 @@ def _persona_from_row(row: tuple) -> Persona:
 
 class PersonaRepository(SQLiteRepository):
 
-    def create_tables(self, conn) -> None:
+    def create_tables(self, conn: Connection) -> None:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS personas (
@@ -42,14 +46,14 @@ class PersonaRepository(SQLiteRepository):
             """
         )
 
-    def rename_legacy_persona_column(self, conn) -> None:
+    def rename_legacy_persona_column(self, conn: Connection) -> None:
         cursor = conn.execute("PRAGMA table_info(personas)")
         columns = {row[1] for row in cursor.fetchall()}
 
         if "persona" in columns and "persona_name" not in columns:
             conn.execute("ALTER TABLE personas RENAME COLUMN persona TO persona_name")
 
-    def add_is_public_column(self, conn) -> None:
+    def add_is_public_column(self, conn: Connection) -> None:
         cursor = conn.execute("PRAGMA table_info(personas)")
         columns = {row[1] for row in cursor.fetchall()}
         print(f"Existing columns in personas table before migration: {columns}")

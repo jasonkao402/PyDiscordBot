@@ -1,9 +1,12 @@
 from __future__ import annotations
 
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 from persona_db.DatabaseModels import DiscordUser
 from persona_db.helper_func import SQLiteRepository
+
+if TYPE_CHECKING:
+    from sqlite3 import Connection
 
 
 def _discord_user_from_row(row: tuple) -> DiscordUser:
@@ -29,7 +32,7 @@ class DiscordUserRepository(SQLiteRepository):
         "descr",
     }
 
-    def create_tables(self, conn) -> None:
+    def create_tables(self, conn: Connection) -> None:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS discord_users (
@@ -45,7 +48,7 @@ class DiscordUserRepository(SQLiteRepository):
             """
         )
 
-    def migrate(self, conn) -> None:
+    def migrate(self, conn: Connection) -> None:
         # migration for adding descr column
         conn.execute(
             """

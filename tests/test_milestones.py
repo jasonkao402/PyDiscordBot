@@ -1,5 +1,3 @@
-# This stdlib unittest suite uses its native assertion diagnostics and exception contexts.
-# ruff: file-ignore[pytest-unittest-assertion, pytest-unittest-raises-assertion]
 """Milestones: v1 and v2 checks, public snapshots, storage, the backfill, the board and the announcements.
 
 Offline: FakeChannel keeps its messages in memory, databases are :memory: or temp files.
