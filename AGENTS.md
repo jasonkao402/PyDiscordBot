@@ -39,8 +39,9 @@ Project-specific hard rules and codebase invariants for PyDiscordBot. For deeper
 
 ## Verification & Environment
 
-- **Offline tests**: `.venv/bin/python -m unittest discover -s tests -t .`
-- **Lint**: `.venv/bin/ruff check <modified files>` (keep all added/edited lines warning-free).
+- **Offline tests** — Run `.venv/bin/python -m unittest discover -s tests -t .` in a Git checkout containing the changes under test and no real config or databases. Use the existing virtual environment by absolute path if needed. Importing `tests.fake_config` loads `config_loader` before `install()` runs.
+- **Lint changed files** — Run `.venv/bin/ruff check --output-format concise <modified files>`. Keep added and edited lines warning-free.
+- **Repository-wide lint** — Use `.venv/bin/ruff check --statistics` for the overview. Narrow follow-up checks to relevant rules or files. Report new diagnostics and summarize existing ones without pasting the full log.
 - **Playwright / Dev Container boundary**: on the host machine, offline verification runs `unittest` and `ruff` only — **do not look for a Playwright headless browser on the host**; `scripts/page_shots.py` is for use inside the dev container only.
 - **Dev container notes**:
   - Free local Jev is at `http://host.docker.internal:8017` (`model = "jev-latest"`, `compression=False` for `AsyncTypeSafeClient`, non-empty `api_key` such as `"local"`).
