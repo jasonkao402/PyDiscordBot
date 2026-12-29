@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import discord
 from discord import ButtonStyle, Color, Embed, Interaction, Message, app_commands
@@ -18,9 +19,6 @@ from persona_db.DatabaseModels import user_subject
 from persona_db.helper_func import TWTZ
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-    from typing import Any
-
     from discord.abc import Messageable
 
     from helper_func.chat_context_manager import ChatContextManager, DreamResult

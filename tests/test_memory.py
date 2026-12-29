@@ -67,7 +67,7 @@ def _install_moderation(reject: bool = False) -> None:
     moderation.pending_manager = manager
 
 
-def _persona(db: PersonaDatabase, name: str = "哈基亞") -> Persona:
+def _persona(db: PersonaDatabase, name: str = "哈基亞") -> Persona | None:
     uid = db.create_persona(name, "你是{{user}}的貓娘女僕。", 1, True)
     return db.get_persona_no_check(uid)
 

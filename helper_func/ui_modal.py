@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
 from discord import Interaction, Member, SelectOption, TextStyle, User
@@ -8,12 +9,10 @@ from discord.ui import Label, Modal, Select, TextInput
 from persona_db.helper_func import join_uid_list
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
-
     from persona_db.DatabaseModels import Persona
 
-    PersonaModalCallback = Callable[[Interaction, int, str, str, bool, str], Awaitable[None]]
-    SetNameModalCallback = Callable[[Interaction, str, str], Awaitable[None]]
+PersonaModalCallback = Callable[[Interaction, int, str, str, bool, str], Awaitable[None]]
+SetNameModalCallback = Callable[[Interaction, str, str], Awaitable[None]]
 
 
 class BasePersonaModal(Modal):

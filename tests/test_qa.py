@@ -39,7 +39,7 @@ from scripts.qa.scenario import Scenario, load_scenarios  # ruff: ignore[module-
 from scripts.seed_test_persona import MING  # ruff: ignore[module-import-not-at-top-of-file]
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable
 
 DAY = 24 * 3600
 QA = Path(models.__file__).parent
@@ -162,7 +162,7 @@ class TestWorld(unittest.TestCase):
         steps: Callable[[world.WorldThread], Awaitable[None]],
         model: models.ModelSwitch | None = None,
         *,
-        scenarios: Sequence[Scenario] | None = None,
+        scenarios: list[Scenario] | tuple[Scenario, ...] | None = None,
         cog_factory: Callable[[Any], LLMChatCog] | None = None,
     ) -> dict[str, Any]:
         """Run `steps(thread)` against a console without a web server; returns the last snapshot."""
