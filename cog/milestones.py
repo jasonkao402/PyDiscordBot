@@ -25,6 +25,7 @@ from helper_func.milestone import (
     render_board,
 )
 from helper_func.milestone_db import DONE, MILESTONE_DB_PATH, PENDING, MilestoneDatabase, sent_at
+from helper_func.milestone_snapshot import publish_snapshot
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable
@@ -49,6 +50,8 @@ class MilestonesCog(commands.Cog):
         self._wake = asyncio.Event()
         self._backfill_due = False
         self._retry = False
+        self._refresh_seconds: float | None = None
+        self._settings_changed = False
         self._posting = asyncio.Lock()  # held while posting, until the result is stored
         self._worker: asyncio.Task | None = None
 
@@ -112,6 +115,10 @@ class MilestonesCog(commands.Cog):
         if channel_id == load_settings().board_channel_id and self.db.board_message(channel_id) in message_ids:
             self._wake.set()  # updating the board notices that it is gone
 
+    def settings_reloaded(self) -> None:
+        self._settings_changed = True
+        self._wake.set()
+
     def _request_backfill(self) -> None:
         self._backfill_due = True
         self._wake.set()
@@ -150,23 +157,45 @@ class MilestonesCog(commands.Cog):
 
     async def _run(self) -> None:
         while True:
+            timeout = self._refresh_seconds
+            if self._retry:
+                timeout = min(RETRY_SECONDS, timeout) if timeout is not None else RETRY_SECONDS
             with contextlib.suppress(TimeoutError):
-                async with asyncio.timeout(RETRY_SECONDS if self._retry else None):
+                async with asyncio.timeout(timeout):
                     await self._wake.wait()
+            refresh_only = not self._wake.is_set() and not self._retry
             self._wake.clear()
             self._retry = False
-            await self._sync()
+            await self._sync(refresh_only=refresh_only)
 
-    async def _sync(self) -> None:
+    async def _sync(self, *, refresh_only: bool = False) -> None:
         settings = load_settings()
-        if self._backfill_due:
-            self._backfill_due = False  # first, so that a reconnect from here on asks for another one
+        if self._settings_changed or self._backfill_due:
+            self._settings_changed = False
             for problem in settings.problems:
                 log(problem)
+        if self._backfill_due:
+            self._backfill_due = False  # first, so that a reconnect from here on asks for another one
             if settings.ingest_channel_id and not await self._attempt("補抓收件頻道", self._backfill(settings)):
                 self._backfill_due = True  # read the rest next time
-        if settings.board_channel_id:
-            await self._attempt("更新看板頻道", self._publish(settings.board_channel_id))
+        if self._settings_changed:
+            return  # the queued /toml wake-up will use the new grants
+        snapshot = settings.snapshot
+        self._refresh_seconds = snapshot.refresh_minutes * 60 if snapshot.output_path else None
+        async with asyncio.TaskGroup() as work:
+            if snapshot.output_path:
+                work.create_task(self._attempt("發布里程碑快照", self._snapshot(settings)))
+            if not refresh_only and settings.board_channel_id:
+                # Keep the board in the worker so unload cannot cancel it between sending and saving the id.
+                await self._attempt("更新看板頻道", self._publish(settings.board_channel_id))
+
+    async def _snapshot(self, settings: MilestoneSettings) -> None:
+        try:
+            await publish_snapshot(self.db, settings.snapshot, still_current=lambda: not self._settings_changed)
+        except Exception as exc:
+            # Filesystem and decode errors can contain private paths or text.
+            msg = f"快照寫入或驗證失敗（{type(exc).__name__}）"
+            raise RuntimeError(msg) from None
 
     async def _attempt(self, what: str, work: Awaitable[None]) -> bool:
         """Do one step without letting it stop the task. False if it is worth trying again soon."""
