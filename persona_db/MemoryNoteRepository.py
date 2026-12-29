@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from persona_db.DatabaseModels import NOTE_INTEGRATED, NOTE_PENDING, NOTE_REJECTED, MemoryNote
 from persona_db.helper_func import SQLiteRepository, iso_timestamp
+
+if TYPE_CHECKING:
+    from sqlite3 import Connection
 
 _COLUMNS = "note_uid, persona_uid, user_uid, content, source_msg_uid, status, verdict_reason, created_at"
 _STATUSES = (NOTE_PENDING, NOTE_INTEGRATED, NOTE_REJECTED)
@@ -23,7 +28,7 @@ def _note_from_row(row: tuple) -> MemoryNote:
 class MemoryNoteRepository(SQLiteRepository):
     """Memory-notes layer: salient observations written in the moment, consolidated later by dreaming."""
 
-    def create_tables(self, conn) -> None:
+    def create_tables(self, conn: Connection) -> None:
         conn.execute(
             f"""
             CREATE TABLE IF NOT EXISTS memory_notes (

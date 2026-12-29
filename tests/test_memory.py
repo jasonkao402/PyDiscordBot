@@ -14,6 +14,7 @@ import tempfile
 import time
 import unittest
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import config_loader
 from tests import fake_config
@@ -46,6 +47,12 @@ from tests.fake_llm import FakeClient  # ruff: ignore[module-import-not-at-top-o
 from tests.fake_llm import resp as _resp  # ruff: ignore[module-import-not-at-top-of-file]
 from tests.fake_llm import tool_call as _tool_call  # ruff: ignore[module-import-not-at-top-of-file]
 
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from helper_func.moderation import PendingMessage
+    from persona_db.DatabaseModels import Persona
+
 # ---------------------------------------------------------------------- fakes
 
 
@@ -53,14 +60,14 @@ def _install_moderation(reject: bool = False) -> None:
     manager = PendingMessageManager()
     manager.window = 0.01
     if reject:
-        async def moderate(msg):
+        async def moderate(msg: PendingMessage) -> PendingMessage:
             msg._action_state = ActionState.REJECTED
             return msg
         manager.moderate = moderate  # type: ignore[method-assign]
     moderation.pending_manager = manager
 
 
-def _persona(db: PersonaDatabase, name="哈基亞"):
+def _persona(db: PersonaDatabase, name: str = "哈基亞") -> Persona:
     uid = db.create_persona(name, "你是{{user}}的貓娘女僕。", 1, True)
     return db.get_persona_no_check(uid)
 
@@ -363,7 +370,7 @@ class TestToolLoop(unittest.IsolatedAsyncioTestCase):
         self.api.llm_apis = [fake]
         seen = []
 
-        async def executor(name, args):
+        async def executor(name: str, args: dict[str, Any]) -> str:
             seen.append((name, args))
             return "- [2026-11-20 · 筆記] 期中考是微積分"
 
@@ -385,7 +392,7 @@ class TestToolLoop(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(roles, ["user", "assistant"])
 
     async def test_tool_rounds_are_bounded(self):
-        def answer_when_forced(kwargs):
+        def answer_when_forced(kwargs: dict[str, Any]) -> Any:
             if kwargs.get("tool_choice") == "none":
                 return _resp(content="好啦我直接回答")
             return _resp(tool_calls=[_tool_call("c", "search_memory", {"query": "x"})])
@@ -393,7 +400,7 @@ class TestToolLoop(unittest.IsolatedAsyncioTestCase):
         fake = FakeClient([answer_when_forced] * 3)
         self.api.llm_apis = [fake]
 
-        async def executor(name, args):
+        async def executor(name: str, args: dict[str, Any]) -> str:
             return "nothing"
 
         response = await self.api.persona_chat_oneshot("hi", self.persona, self.user, tools=[{"type": "function"}],
@@ -436,7 +443,7 @@ class TestChatContextManager(unittest.IsolatedAsyncioTestCase):
         self.persona = _persona(self.db)
         self.user = UserDict(uid=5, name="shilian", preferred_name="石蓮")
 
-    async def _chat(self, script, text="我下週三期中考，記住喔"):
+    async def _chat(self, script: list[Any], text: str = "我下週三期中考，記住喔") -> TrimedResponse:
         self.state.llm_api.llm_apis = [FakeClient(script)]
         return await self.state.chat(self.persona, self.user, text)
 
@@ -624,7 +631,7 @@ class TestUsageCounter(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         config_loader.config_toml.pop("usage", None)
 
-    def _rows(self):
+    def _rows(self) -> dict[tuple[str, str], tuple[int, int]]:
         return {(r.model, r.kind): (r.requests, r.errors) for r in self.state.db.list_llm_usage(self.state.usage_day())}
 
     async def test_counts_each_request_by_kind(self):
@@ -643,7 +650,7 @@ class TestUsageCounter(unittest.IsolatedAsyncioTestCase):
         import httpx  # noqa: PLC0415
         import openai  # noqa: PLC0415
 
-        async def boom(**_kwargs):
+        async def boom(**_kwargs: Any) -> NoReturn:
             raise openai.APIConnectionError(request=httpx.Request("POST", "http://127.0.0.1:9"))
 
         failing = FakeClient([])
@@ -1305,7 +1312,7 @@ class TestBackfill(unittest.IsolatedAsyncioTestCase):
                                                           user_prompt=f"舊話{i}", main_content="嗯",
                                                           user_display_name="石蓮"))
 
-    def _legacy(self):
+    def _legacy(self) -> list[int]:
         return [ci.msg_uid for ci in self.db.list_legacy_interactions(self.persona.uid)]
 
     async def test_backfill_consumes_history_and_is_resumable(self):
@@ -1332,7 +1339,7 @@ class TestBackfill(unittest.IsolatedAsyncioTestCase):
     async def test_conflicting_page_write_is_rejected(self):
         self.db.commit_dream(self.persona.uid, [(user_subject(5), "# v1")], [], [])
 
-        def bot_writes_meanwhile(_kwargs):  # another process rewrites the page while this pass waits on the LLM
+        def bot_writes_meanwhile(_kwargs: dict[str, Any]) -> Any:  # another process rewrites the page while this pass waits on the LLM
             self.db.commit_dream(self.persona.uid, [(user_subject(5), "# written by the bot")], [], [])
             return _resp(content=json.dumps({"ops": [{"subject": "user:5", "op": "set_title", "text": "# backfill"}], "notes": []}))
 
@@ -1399,7 +1406,12 @@ class TestDreamAliases(unittest.TestCase):
         self.shared = "\n".join(["# 群組共用", "## 群組規則與默契", "- 規則一", "## 近期事件",
                                  _event("舊事件", 1, BIG)])
 
-    def _ops(self, ops, pages=None, default_who=()):
+    def _ops(
+        self,
+        ops: list[dict[str, Any]],
+        pages: dict[str, str | None] | None = None,
+        default_who: Sequence[int] = (),
+    ) -> dreaming.DreamPlan | None:
         return dreaming.parse_dream_ops_output(
             json.dumps({"ops": ops, "notes": []}, ensure_ascii=False),
             pages=pages or {"shared": self.shared, "user:P1": None},
@@ -1508,7 +1520,7 @@ class TestMigrateSharedPage(unittest.IsolatedAsyncioTestCase):
         legacy += ["", "## 興趣與娛樂", "沒有項目符號的一行"]
         self.db.commit_dream(self.persona.uid, [(SHARED_SUBJECT, "\n".join(legacy))], [], [])
 
-    def _client(self, entries):
+    def _client(self, entries: list[dict[str, Any]]) -> None:
         self.state.llm_api.llm_apis = [FakeClient([_resp(content=json.dumps({"entries": entries}))])]
 
     async def test_dry_run_writes_nothing_and_apply_rebuilds_with_archive(self):

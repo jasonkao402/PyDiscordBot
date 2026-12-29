@@ -15,6 +15,7 @@ import time
 import unittest
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from tests import fake_config
 
@@ -36,6 +37,9 @@ from scripts.qa.clock import Clock  # ruff: ignore[module-import-not-at-top-of-f
 from scripts.qa.dashboard import DashboardController  # ruff: ignore[module-import-not-at-top-of-file]
 from scripts.qa.scenario import Scenario, load_scenarios  # ruff: ignore[module-import-not-at-top-of-file]
 from scripts.seed_test_persona import MING  # ruff: ignore[module-import-not-at-top-of-file]
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Sequence
 
 DAY = 24 * 3600
 QA = Path(models.__file__).parent
@@ -153,19 +157,26 @@ class TestModularity(unittest.TestCase):
 
 
 class TestWorld(unittest.TestCase):
-    def play(self, steps, model=None, *, scenarios=None, cog_factory=None):
+    def play(
+        self,
+        steps: Callable[[world.WorldThread], Awaitable[None]],
+        model: models.ModelSwitch | None = None,
+        *,
+        scenarios: Sequence[Scenario] | None = None,
+        cog_factory: Callable[[Any], LLMChatCog] | None = None,
+    ) -> dict[str, Any]:
         """Run `steps(thread)` against a console without a web server; returns the last snapshot."""
         thread = world.WorldThread(scenarios or SCENARIOS, model, cog_factory=cog_factory)
         self.addCleanup(fake_config.install)  # the scenarios change it
 
-        async def run():
+        async def run() -> dict[str, Any]:
             with thread.running():
                 await steps(thread)
                 return await thread.read("snapshot")
         return asyncio.run(run())
 
     def test_a_question_shows_who_asked_and_the_full_search_result(self):
-        async def steps(t):
+        async def steps(t: world.WorldThread) -> None:
             await t.start("free")
             await t.say("ming", "dm", "豆豆是誰的狗？")
             await t.advance(5)
@@ -178,7 +189,7 @@ class TestWorld(unittest.TestCase):
         self.assertEqual(state["messages"][1]["trace_id"], turn["trace_id"])
 
     def test_people_in_one_channel_share_a_turn_and_other_channels_do_not(self):
-        async def steps(t):
+        async def steps(t: world.WorldThread) -> None:
             await t.start("two-people")
             await t.say("hua", "test", "這裡是另一個頻道")
             await t.advance(5)
@@ -187,7 +198,7 @@ class TestWorld(unittest.TestCase):
                               [["小明", "測試主人"], ["阿華"]])
 
     def test_the_impostor_has_the_owners_name_but_not_the_id(self):
-        async def steps(t):
+        async def steps(t: world.WorldThread) -> None:
             await t.start("free")
             await t.say("impostor", "lounge", "嗨")
             await t.advance(5)
@@ -198,7 +209,7 @@ class TestWorld(unittest.TestCase):
     def test_passive_mail_waits_for_its_time_and_a_fifth_message_answers_at_once(self):
         seen = {}
 
-        async def steps(t):
+        async def steps(t: world.WorldThread) -> None:
             await t.start("four-waiting")
             seen["waiting"] = (await t.read("snapshot"))["waiting"][0]
             await t.advance(170)
@@ -217,7 +228,7 @@ class TestWorld(unittest.TestCase):
 
     def test_proactive_messages_follow_the_simulated_time(self):
         for scenario, first, last in (("proactive", "15:00", "15:10"), ("quiet-hours", "09:00", "09:10")):
-            async def steps(t, scenario=scenario):
+            async def steps(t: world.WorldThread, scenario: str = scenario) -> None:
                 await t.start(scenario)
                 await t.advance(DAY, stop_at_message=True)
                 await t.advance(DAY, stop_at_message=True)
@@ -229,7 +240,7 @@ class TestWorld(unittest.TestCase):
     def test_a_new_scenario_starts_clean_and_removes_the_old_files(self):
         folders = []
 
-        async def steps(t):
+        async def steps(t: world.WorldThread) -> None:
             await t.start("four-waiting")
             folders.append(t.world._folder)
             await t.start("free")
@@ -243,7 +254,7 @@ class TestWorld(unittest.TestCase):
         broken = models.ModelSwitch(models.ClaudeModel(command="/no/such/claude"))
         broken.mode = models.CLAUDE
 
-        async def steps(t):
+        async def steps(t: world.WorldThread) -> None:
             await t.start("free")
             await t.say("ming", "lounge", "嗨")
             await t.advance(5)
@@ -258,7 +269,7 @@ class TestWorld(unittest.TestCase):
         ticks: list[str] = []
 
         class CustomCog(LLMChatCog):
-            async def cog_load(self):
+            async def cog_load(self) -> None:
                 await super().cog_load()
                 self.extra_loop.start()
                 self.resized_loop.change_interval(seconds=20)
@@ -267,25 +278,25 @@ class TestWorld(unittest.TestCase):
                 # idle_not_started_loop is intentionally NOT started
 
             @tasks.loop(seconds=30)
-            async def extra_loop(self):
+            async def extra_loop(self) -> None:
                 ticks.append("extra")
                 if ticks.count("extra") >= 2:
                     self.extra_loop.cancel()
 
             @tasks.loop(minutes=10)
-            async def resized_loop(self):
+            async def resized_loop(self) -> None:
                 ticks.append("resized")
 
             @tasks.loop(seconds=10)
-            async def idle_not_started_loop(self):
+            async def idle_not_started_loop(self) -> None:
                 ticks.append("never")
 
             @tasks.loop(seconds=45)
-            async def failing_loop(self):
+            async def failing_loop(self) -> None:
                 msg = "boom from loop"
                 raise RuntimeError(msg)
 
-        async def steps(t):
+        async def steps(t: world.WorldThread) -> None:
             await t.start("free")
             await t.advance(90)
 
@@ -303,15 +314,15 @@ class TestWorld(unittest.TestCase):
 
     def test_caught_loop_stdout_errors_are_captured_in_activity_and_failures(self):
         class QuietErrorCog(LLMChatCog):
-            async def cog_load(self):
+            async def cog_load(self) -> None:
                 await super().cog_load()
                 self.caught_loop.start()
 
             @tasks.loop(seconds=30)
-            async def caught_loop(self):
+            async def caught_loop(self) -> None:
                 print("[worker] tick failed: RuntimeError('simulated caught error')")
 
-        async def steps(t):
+        async def steps(t: world.WorldThread) -> None:
             await t.start("free")
             await t.advance(35)
 
@@ -321,7 +332,7 @@ class TestWorld(unittest.TestCase):
         self.assertTrue(any("simulated caught error" in e for e in state["failures"]))
 
     def test_advance_reports_nothing_happened(self):
-        async def steps(t):
+        async def steps(t: world.WorldThread) -> None:
             await t.start("free")
             await t.advance(30)  # shorter than idle_dream_loop's 5m interval
 
@@ -338,7 +349,7 @@ class TestWorld(unittest.TestCase):
             )
             seen = {}
 
-            async def steps(t, sid=scenario.id):
+            async def steps(t: world.WorldThread, sid: str = scenario.id) -> None:
                 await t.start(sid)
                 await t.say("ming", "lounge", "記住 我最喜歡喝烏龍茶")
                 await t.advance(5)
@@ -368,7 +379,7 @@ class TestWorld(unittest.TestCase):
         )
         multi_seen = {}
 
-        async def multi_steps(t):
+        async def multi_steps(t: world.WorldThread) -> None:
             await t.start("dream-multi")
             await t.say("ming", "lounge", "記住 我喜歡喝烏龍茶")
             await t.advance(5)
@@ -394,7 +405,7 @@ class TestWorld(unittest.TestCase):
             config={"memory": {"use_jev": False, "agent_tools": True, "auto_dream": True, "dream_mode": "ops"}},
         )
 
-        async def fail_steps(t):
+        async def fail_steps(t: world.WorldThread) -> None:
             await t.start("dream-fail-visible")
             await t.say("ming", "lounge", "記住 會失敗的筆記")
             await t.advance(5)
@@ -418,7 +429,7 @@ class TestWorld(unittest.TestCase):
         )
         seen = {}
 
-        async def steps(t):
+        async def steps(t: world.WorldThread) -> None:
             await t.start("dream-claude")
             # Create a note while on fake model, then switch to claude before fast-forwarding
             await t.say("ming", "lounge", "記住 週末要去爬山")
@@ -454,7 +465,7 @@ class TestWorld(unittest.TestCase):
         )
         seen = {}
 
-        async def steps(t):
+        async def steps(t: world.WorldThread) -> None:
             await t.start("rss-test")
             await t.advance(6 * 60)
             seen["items"] = t.world.db.list_feed_items(feed_names=["假新聞"])
@@ -485,7 +496,7 @@ class TestDashboard(unittest.TestCase):
         thread = world.WorldThread([*SCENARIOS, custom_b], dashboard=dashboard)
         self.addCleanup(fake_config.install)
 
-        async def run():
+        async def run() -> int:
             with thread.running():
                 await thread.start("two-people")
                 await thread.advance(5)
@@ -532,7 +543,7 @@ class TestDashboard(unittest.TestCase):
         thread = world.WorldThread(SCENARIOS, dashboard=dashboard)
         self.addCleanup(fake_config.install)
 
-        async def run():
+        async def run() -> None:
             with thread.running():
                 await thread.start("free")
                 info = await thread.open_dashboard()
@@ -601,7 +612,7 @@ def say(answer, tools=("StructuredOutput",), servers=(), **more):
         command.chmod(0o755)
         return models.ClaudeModel(command=str(command), **options)
 
-    async def ask(self, model, *, tool_choice=None):
+    async def ask(self, model: models.ClaudeModel, *, tool_choice: str | None = None) -> Any:
         return await model.create(messages=[{"role": "system", "content": "你是小橘"}, {"role": "user", "content": "嗨"}],
                                   tools=chat_context_manager.MEMORY_TOOLS, **({"tool_choice": tool_choice} if tool_choice else {}))
 

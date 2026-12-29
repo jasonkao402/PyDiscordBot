@@ -19,6 +19,7 @@ from persona_db.helper_func import TWTZ
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from typing import Any
 
     from discord.abc import Messageable
 
@@ -49,7 +50,7 @@ def turn_debug_lines(persona_name: str, jump_url: str, response: TrimedResponse,
     return lines
 
 
-def _admin_or_owner_check():  # -> commands.check decorator
+def _admin_or_owner_check[T: (commands.Command[Any, ..., Any], Callable[..., Any])]() -> Callable[[T], T]:
     async def predicate(ctx: commands.Context) -> bool:
         return dev_check(ctx.author.id) or await ctx.bot.is_owner(ctx.author)
     return commands.check(predicate)

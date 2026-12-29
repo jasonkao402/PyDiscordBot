@@ -9,6 +9,7 @@ import contextlib
 import unittest
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
+from typing import TYPE_CHECKING
 
 from tests import fake_config
 
@@ -26,6 +27,10 @@ from persona_db.FeedRepository import FeedItem  # ruff: ignore[module-import-not
 from persona_db.helper_func import TWTZ  # ruff: ignore[module-import-not-at-top-of-file]
 from tests.fake_llm import FakeClient  # ruff: ignore[module-import-not-at-top-of-file]
 from tests.fake_llm import resp as _resp  # ruff: ignore[module-import-not-at-top-of-file]
+
+if TYPE_CHECKING:
+    from helper_func.moderation import TrimedResponse
+    from persona_db.DatabaseModels import Persona
 
 TODAY = date(2026, 12, 10)
 CFG = pa.ProactiveConfig(quiet_start=time(0, 0), quiet_end=time(9, 0))
@@ -136,7 +141,7 @@ class TestRunner(unittest.IsolatedAsyncioTestCase):
         self.sent: list[tuple[int, str]] = []
         self.fail_send = False
 
-        async def send(_persona, user, channel_id, response):
+        async def send(_persona: Persona, user: UserDict, channel_id: int, response: TrimedResponse) -> None:
             if self.fail_send:
                 raise RuntimeError("missing permissions")
             self.sent.append((channel_id, f"<@{user.uid}> {response.response_text}"))

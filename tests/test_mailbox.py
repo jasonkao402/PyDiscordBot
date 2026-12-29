@@ -66,7 +66,7 @@ class TestMailboxScheduling(unittest.IsolatedAsyncioTestCase):
         self.delivered: list[list[str]] = []
         self.gate: asyncio.Event | None = None
 
-        async def deliver(_key, items):
+        async def deliver(_key: tuple[int, int], items: list[MailItem]) -> None:
             if self.gate is not None:
                 await self.gate.wait()
             self.delivered.append([i.content for i in items])
@@ -76,7 +76,7 @@ class TestMailboxScheduling(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.box.close()
 
-    def _post(self, text: str, uid: int = 5):
+    def _post(self, text: str, uid: int = 5) -> None:
         self.box.post(self.pid, CH, uid, "u", "U", None, text)
 
     async def test_reactive_burst_becomes_one_turn(self):
@@ -108,7 +108,7 @@ class TestMailboxScheduling(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.delivered, [["first"], ["second"]])
 
     async def test_failed_delivery_is_not_retried_and_resume_answers_leftovers(self):
-        async def boom(_key, _items):
+        async def boom(_key: tuple[int, int], _items: list[MailItem]) -> None:
             raise RuntimeError("LLM down")
         self.box.deliver = boom
         self._post("x")
@@ -122,7 +122,7 @@ class TestMailboxScheduling(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.delivered, [["left before restart"]])  # answered at once, even when passive
         await fresh.close()
 
-    async def _record(self, items):
+    async def _record(self, items: list[MailItem]) -> None:
         self.delivered.append([i.content for i in items])
 
     async def test_last_channel_is_remembered_per_user(self):

@@ -8,11 +8,16 @@ from discord.ui import Label, Modal, Select, TextInput
 from persona_db.helper_func import join_uid_list
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from persona_db.DatabaseModels import Persona
+
+    PersonaModalCallback = Callable[[Interaction, int, str, str, bool, str], Awaitable[None]]
+    SetNameModalCallback = Callable[[Interaction, str, str], Awaitable[None]]
 
 
 class BasePersonaModal(Modal):
-    def __init__(self, title: str, callback, is_owner: bool, _persona: Persona | None = None):
+    def __init__(self, title: str, callback: PersonaModalCallback, is_owner: bool, _persona: Persona | None = None):
         super().__init__(title=title)
         self.callback = callback
         self.is_owner = is_owner
@@ -89,14 +94,14 @@ class BasePersonaModal(Modal):
         )
 
 class CreatePersonaModal(BasePersonaModal):
-    def __init__(self, callback):
+    def __init__(self, callback: PersonaModalCallback):
         super().__init__(title="Create Persona", callback=callback, is_owner=True)
 
 class EditPersonaModalFull(BasePersonaModal):
     def __init__(
         self,
         _persona: Persona,
-        callback,
+        callback: PersonaModalCallback,
     ):
         super().__init__(
             title="Edit Persona",
@@ -110,7 +115,7 @@ class EditPersonaModalBasic(BasePersonaModal):
     def __init__(
         self,
         _persona: Persona,
-        callback
+        callback: PersonaModalCallback
     ):
         super().__init__(
             title="Edit Persona",
@@ -160,7 +165,7 @@ class TestSelect(Modal, title="Test Select Modal"):
         await interaction.response.send_message(f"An error occurred: {error}")
 
 class SetNameModal(Modal):
-    def __init__(self, callback, current_name: str = "", current_desc: str = ""):
+    def __init__(self, callback: SetNameModalCallback, current_name: str = "", current_desc: str = ""):
         super().__init__(title="Set Preferred Name")
         self.callback = callback
 

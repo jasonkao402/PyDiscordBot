@@ -9,7 +9,11 @@ import discord
 from cog.llm_chat import LLMChatCog
 
 
-def _cog(cached, fetched=None, error=None):
+def _cog(
+    cached: object,
+    fetched: object = None,
+    error: BaseException | None = None,
+) -> tuple[SimpleNamespace, AsyncMock]:
     fetch = AsyncMock(side_effect=error) if error else AsyncMock(return_value=fetched)
     bot = SimpleNamespace(get_channel=MagicMock(return_value=cached), fetch_channel=fetch)
     return SimpleNamespace(bot=bot), fetch
