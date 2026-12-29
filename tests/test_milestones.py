@@ -1,4 +1,6 @@
-"""Milestones: the milestone.v1 check, storage, the backfill, the board and the announcements.
+# This stdlib unittest suite uses its native assertion diagnostics and exception contexts.
+# ruff: file-ignore[pytest-unittest-assertion, pytest-unittest-raises-assertion]
+"""Milestones: v1 and v2 checks, public snapshots, storage, the backfill, the board and the announcements.
 
 Offline: FakeChannel keeps its messages in memory, databases are :memory: or temp files.
     python -m unittest tests.test_milestones
@@ -7,16 +9,19 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib
 import io
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
 import uuid
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import discord
 from discord.ext import commands
@@ -29,17 +34,24 @@ fake_config.install()
 from cog import milestones as cog_module  # ruff: ignore[module-import-not-at-top-of-file]
 from cog.milestones import MilestonesCog  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func import milestone as ms  # ruff: ignore[module-import-not-at-top-of-file]
-from helper_func.milestone_db import MilestoneDatabase, sent_at  # ruff: ignore[module-import-not-at-top-of-file]
+from helper_func.milestone_db import MilestoneDatabase, read_milestones, sent_at  # ruff: ignore[module-import-not-at-top-of-file]
+from helper_func.milestone_snapshot import publish_snapshot  # ruff: ignore[module-import-not-at-top-of-file]
 from persona_db.helper_func import TWTZ  # ruff: ignore[module-import-not-at-top-of-file]
+from scripts.milestone_snapshot_demo import KITE, SAMPLE_TIME, demo, golden_fixtures  # ruff: ignore[module-import-not-at-top-of-file]
 
+BIRD = ms.SnapshotProject("bird-dev", "bird", "Blue Bird")
 INGEST, BOARD, OTHER = 100, 200, 300
 DESKTOP, STRANGER = 9001, 9999
 BOT_USER = 1
 
 
-def payload(project: str = "PyDiscordBot", summary: str = "看板完成", **changes) -> dict:
+def payload(project: str = "pydiscordbot", summary: str = "看板完成", **changes) -> dict:
     return {"schema": "milestone.v1", "event_id": str(uuid.uuid4()), "project": project, "summary": summary,
             "announce": False, "created_at": "2026-12-23T20:37:00+08:00"} | changes
+
+
+def v2(**changes) -> dict:
+    return payload("kite-dev", "內部摘要", schema="milestone.v2", project_id="kite", state="完成") | changes
 
 
 def as_content(data: object) -> str:
@@ -153,17 +165,12 @@ class TestParse(unittest.TestCase):
         content = as_content(data)
         self.assertEqual(content.count("`"), 6)  # only the code block's own
         self.assertEqual(ms.parse_milestone(content), ms.Milestone(
-            data["event_id"], "PyDiscordBot", "修好 `ops` parser", True, data["created_at"]))
+            data["event_id"], "pydiscordbot", "修好 `ops` parser", True, data["created_at"]))
 
     def test_the_limits_are_inclusive(self):
-        ms.parse_milestone(as_content(payload(project="p" * 60, summary="摘" * 200)))
-        self.assertIn("61", self.reason(as_content(payload(project="p" * 61))))
+        ms.parse_milestone(as_content(payload(project="p" * 40, summary="摘" * 200)))
+        self.reason(as_content(payload(project="p" * 41)))
         self.assertIn("201", self.reason(as_content(payload(summary="摘" * 201))))
-
-    def test_one_event_written_in_two_ways_has_one_id(self):
-        data = payload()
-        upper = data | {"event_id": data["event_id"].upper()}
-        self.assertEqual(ms.parse_milestone(as_content(data)), ms.parse_milestone(as_content(upper)))
 
     def test_bad_messages(self):
         good = payload()
@@ -189,6 +196,45 @@ class TestParse(unittest.TestCase):
         for name, content in bad.items():
             with self.subTest(name):
                 self.assertTrue(self.reason(content))
+
+    def test_both_versions_are_closed_and_strict(self):
+        for event in (payload(), v2()):
+            self.assertEqual(ms.parse_milestone(" \n" + as_content(event) + "\n ").schema, event["schema"])
+            self.assertEqual(ms.parse_milestone(as_content(event | {"summary": "  內部  "})).summary, "內部")
+            self.assertEqual(ms.parse_milestone(as_content(event | {"created_at": "2024-02-29T10:12:00-05:30:10"})).project, event["project"])
+            for key in event:
+                with self.subTest(schema=event["schema"], key=key):
+                    self.reason(as_content({k: v for k, v in event.items() if k != key}))
+                    self.reason(as_content(event | {key: None}))
+                    self.reason(as_content(event).replace("{", "{" + json.dumps(key) + ":null,", 1))
+            bad = {
+                "schema": ["milestone.v3", [], 1],
+                "event_id": ["ABCDEF01-2345-4678-9123-456789ABCDEF", uuid.uuid4().hex,
+                             "abcdef01-2345-1678-9123-456789abcdef", "abcdef01-2345-4678-7123-456789abcdef"],
+                "project": ["", "_x", "-x", "X", " p", "p ", "p\n", "非", "x" * 41, 4],
+                "created_at": ["2026-12-29T12:00:00", "2026-12-29T12:00:00Z", "2026-02-29T12:00:00+08:00",
+                               "2026-12-29 12:00:00+08:00", "2026-12-29T12:00:00+24:00", "2026-12-29T12:00:00.1+08:00"],
+                "summary": [" ", "a\nb", "a\x00b", "x://y", "文" * 201, False],
+                "announce": [0, 1, "false"], "as_of": ["2026-01-01"], "revision": [1], "extra": [True],
+            }
+            if "project_id" in event:
+                bad["project_id"] = bad["project"]
+            for field, values in bad.items():
+                for value in values:
+                    with self.subTest(schema=event["schema"], field=field, value=value):
+                        self.reason(as_content(event | {field: value}))
+        block = as_content(payload())
+        for content in (block + "x", block + block, block.replace("json\n", "json "), block.replace("\n```", "```")):
+            self.reason(content)
+        self.reason(as_content(v2(schema="milestone.v1")))
+
+    def test_public_state(self):
+        for state in ("字", "😀" * 80, "０" * 14):
+            self.assertEqual(ms.parse_milestone(as_content(v2(state=state))).state, state)
+        for state in ("", " x", "y ", "x\t", "x\ny", "a\u200bb", "a://b", "1/2", "a\\b", "<@!", "<#",
+                      "@Everyone", "@HERE", "x" * 81, "０" * 15, "١" * 15, "1" * 22, 4):
+            with self.subTest(state=state):
+                self.reason(as_content(v2(state=state)))
 
 
 class TestSettings(unittest.TestCase):
@@ -217,6 +263,28 @@ class TestSettings(unittest.TestCase):
                 settings = self.load(section)
                 self.assertTrue(settings.problems)
                 self.assertIsNone(settings.ingest_channel_id)
+
+    def test_snapshot_grants_fail_closed_without_echoing_values(self):
+        section = {"ingest_channel_id": 1, "board_channel_id": 2, "webhooks": {"3": "desk"}}
+        self.assertEqual(self.load(section).snapshot, ms.SnapshotSettings())
+        self.assertFalse(self.load(section | {"snapshot": {"output_path": ""}}).snapshot.output_path)
+        for bad in (False, {"output_path": 3}, {"ttl_hours": 0}, {"ttl_hours": True},
+                    {"ttl_hours": float("inf")}, {"refresh_minutes": float("nan")}, {"refresh_minutes": -1},
+                    {"ttl_hours": 1, "refresh_minutes": 60}, {"refresh_minutes": 1441}, {"projects": "SECRET"}):
+            settings = self.load(section | {"snapshot": bad})
+            self.assertTrue(settings.problems)
+            self.assertFalse(settings.snapshot.output_path)
+            self.assertNotIn("SECRET", str(settings.problems))
+            self.assertEqual(settings.board_channel_id, 2)
+        entries = [asdict(KITE), asdict(KITE) | {"source_project": "other"}, asdict(KITE), asdict(BIRD),
+                   None, {"project_id": "Bad"}, asdict(KITE) | {"project_id": "a", "source_project": "Bad"},
+                   asdict(KITE) | {"project_id": "b", "display_name": "SECRET/@here"},
+                   asdict(KITE) | {"project_id": "1" * 15}]
+        settings = self.load(section | {"snapshot": {"output_path": "s.json", "projects": entries,
+                                                     "ttl_hours": 1.5, "refresh_minutes": 0.5}})
+        self.assertEqual(settings.snapshot, ms.SnapshotSettings("s.json", 1.5, 0.5, (BIRD,)))
+        self.assertEqual(len(settings.problems), 7)
+        self.assertNotIn("SECRET", str(settings.problems))
 
 
 class TestRender(unittest.TestCase):
@@ -280,6 +348,235 @@ class TestDatabase(unittest.TestCase):
                        (int(late.timestamp() * 1000) - 1420070400000) << 22, "desktop")
         self.assertEqual(self.db.latest_per_project()[0].date, "2026-12-25")
 
+    def test_legacy_rows_survive_migration_and_shared_event_ids(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder, "legacy.db"))
+            with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as conn:
+                conn.execute("""CREATE TABLE milestones (
+                    event_id TEXT PRIMARY KEY, message_id INTEGER NOT NULL, project TEXT NOT NULL, summary TEXT NOT NULL,
+                    machine TEXT NOT NULL, created_at TEXT NOT NULL, announce_state TEXT NOT NULL)""")
+                conn.execute("INSERT INTO milestones VALUES ('legacy', 1, '舊 專案', '舊摘要', 'desk', 'old', 'done')")
+            with contextlib.closing(MilestoneDatabase(path)) as db:
+                self.assertIn("舊 專案", ms.render_board(db.latest_per_project()))
+                self.assertEqual(db._conn.execute("SELECT schema, project_id, public_state FROM milestones").fetchone(),
+                                 ("milestone.v1", None, None))
+                old = ms.parse_milestone(as_content(payload(announce=True)))
+                db.record(old, 30, "desk")
+                db.set_announce_state(old.event_id, "done")
+                new = ms.parse_milestone(as_content(v2(event_id=old.event_id, announce=True)))
+                self.assertTrue(db.record(new, 10, "laptop"))
+                self.assertFalse(db.record(old, 20, "desk"))
+                self.assertEqual(db.latest_public(KITE).state, new.state)
+                self.assertEqual(db.pending_announcements(), [])
+            self.assertEqual([item.summary for item in read_milestones(path).items], ["內部摘要", "舊摘要"])
+
+
+def read_json(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=ms.unique_object)
+
+
+class TestSnapshots(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.target = Path(folder, "public", "snapshot.json")
+        self.settings = ms.SnapshotSettings(str(self.target), projects=(KITE,))
+        self.path = str(Path(folder, "synthetic.db"))
+        self.db = MilestoneDatabase(self.path)
+        self.addCleanup(self.db.close)
+
+    def record(self, message_id: int, machine: str = "private-machine", **changes) -> ms.Milestone:
+        event = ms.parse_milestone(as_content(v2(**changes)))
+        self.db.record(event, message_id, machine)
+        return event
+
+    def check_public(self, data: dict):
+        self.assertEqual(set(data), {"schema_version", "grant_generation", "generated_at", "expires_at", "projects"})
+        self.assertIs(type(data["schema_version"]), int)
+        self.assertEqual(data["schema_version"], 1)
+        self.assertIs(type(data["grant_generation"]), int)
+        self.assertGreater(data["grant_generation"], 0)
+        self.assertIsInstance(data["projects"], list)
+        for key in ("generated_at", "expires_at"):
+            self.assertRegex(data[key], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+08:00$")
+        self.assertLess(datetime.fromisoformat(data["generated_at"]), datetime.fromisoformat(data["expires_at"]))
+        for item in data["projects"]:
+            self.assertEqual(set(item), {"project_id", "display_name", "summary", "state", "as_of", "revision"})
+            self.assertEqual(item["summary"], item["state"])
+            self.assertIs(type(item["revision"]), int)
+            self.assertGreater(item["revision"], 0)
+            self.assertRegex(item["as_of"], r"^\d{4}-\d\d-\d\d$")
+            self.assertRegex(item["project_id"], r"^[a-z0-9][a-z0-9_-]{0,39}$")
+            for field in ("display_name", "state"):
+                self.assertTrue(ms.public_text(item[field]))
+        self.assertNotRegex(json.dumps(data, ensure_ascii=False),
+                            r"machine|private-build|message_id|source_project|event_id|內部摘要|kite-dev|bird-dev|"
+                            r"unlisted|hidden|冒用代號|未核准|webhook|channel_id|user_id|[/\\]|\d{15,}|[a-f0-9]{8}-[a-f0-9]{4}-")
+
+    async def publish(self, *entries: ms.SnapshotProject) -> dict:
+        await publish_snapshot(self.db, replace(self.settings, projects=entries), now=SAMPLE_TIME)
+        data = read_json(self.target)
+        self.check_public(data)
+        return data
+
+    async def test_winners_corrections_and_taiwan_midnight(self):
+        midnight = (int(datetime(2026, 12, 28, 16, tzinfo=UTC).timestamp() * 1000) - 1420070400000) << 22
+        self.record(midnight - 1, state="昨天")
+        self.record(midnight + 1, project="unlisted", state="冒用代號")
+        self.record(midnight + 2, project_id="hidden", state="未核准")
+        self.db.record(ms.parse_milestone(as_content(payload("kite-dev", announce=True))), midnight + 3, "desk")
+        first = await self.publish(KITE, BIRD)
+        self.assertEqual(first["projects"], [{"project_id": "kite", "display_name": "Paper Kite", "summary": "昨天",
+                                              "state": "昨天", "as_of": "2026-12-28", "revision": 1}])
+        event = self.record(midnight, "laptop", state="今天", created_at="2020-01-01T01:00:00+00:00")
+        today = await self.publish(KITE, BIRD)
+        self.assertEqual(today["projects"][0]["as_of"], "2026-12-29")
+        self.assertEqual(today["projects"][0]["revision"], 2)
+        self.db.record(event, midnight + 4, "desktop")
+        self.record(midnight - 10)
+        self.assertEqual(await self.publish(KITE, BIRD), today)
+        self.record(midnight + 5, state="今天")  # same text and day, distinct winning event
+        self.assertEqual((await self.publish(KITE, BIRD))["projects"][0]["revision"], 3)
+        winner = self.db.latest_public(KITE)
+        self.record(midnight - 2, event_id=winner.event_id)
+        reordered = await self.publish(KITE, BIRD)
+        self.assertEqual(reordered["projects"][0]["revision"], 4)
+        self.db._conn.execute("UPDATE milestones SET public_state='更正' WHERE event_id=?", (event.event_id,))
+        corrected = await self.publish(KITE, BIRD)
+        self.assertEqual(corrected["projects"][0]["revision"], 5)
+        self.assertEqual(corrected["projects"][0]["state"], "更正")
+        self.assertEqual(corrected["grant_generation"], 1)
+
+    async def test_order_and_grants_persist_across_restart(self):
+        self.record(20, event_id="ffffffff-ffff-4fff-8fff-ffffffffffff", state="勝出")
+        self.record(20, event_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        self.record(20, project="bird-dev", project_id="bird")
+        self.assertEqual((await self.publish(KITE))["projects"][0]["state"], "勝出")
+        added = await self.publish(KITE, BIRD)
+        self.assertEqual([p["project_id"] for p in added["projects"]], ["bird", "kite"])
+        self.assertEqual(added["grant_generation"], 1)
+        self.assertEqual(await self.publish(BIRD, KITE), added)
+        self.record(21)
+        renamed = replace(KITE, display_name="Kite")
+        changed = await self.publish(renamed, BIRD)
+        self.assertEqual([p["project_id"] for p in changed["projects"]], ["kite", "bird"])
+        self.assertEqual([p["revision"] for p in changed["projects"]], [2, 1])
+        self.assertEqual((await self.publish(KITE, BIRD))["projects"][0]["revision"], 3)
+        removed = await self.publish(BIRD)
+        self.assertEqual(removed["grant_generation"], 2)
+        self.assertEqual([p["project_id"] for p in removed["projects"]], ["bird"])
+        self.db.close()
+        self.db = MilestoneDatabase(self.path)
+        self.addCleanup(self.db.close)
+        restored = await self.publish(KITE, BIRD)
+        self.assertEqual(restored["grant_generation"], 2)
+        self.assertEqual(restored["projects"][0]["revision"], 3)
+        remapped = await self.publish(replace(KITE, source_project="other"), BIRD)
+        self.assertEqual(remapped["grant_generation"], 3)
+        self.assertEqual([p["project_id"] for p in remapped["projects"]], ["bird"])
+        empty = await self.publish()
+        self.assertEqual(empty["grant_generation"], 4)
+        self.assertEqual(empty["projects"], [])
+        self.assertEqual(await self.publish(), empty)
+        self.record(22)
+        self.assertEqual((await self.publish(KITE))["projects"][0]["revision"], 4)
+
+    async def test_corruption_is_skipped_with_safe_warning(self):
+        self.record(1)
+        self.record(2, project="bird-dev", project_id="bird")
+        self.db._conn.execute("UPDATE milestones SET public_state='SECRET/path' WHERE project_id='kite'")
+        with self.assertLogs("helper_func.milestone_snapshot", "WARNING") as logs:
+            data = await self.publish(KITE, BIRD)
+        self.assertEqual([p["project_id"] for p in data["projects"]], ["bird"])
+        self.assertNotIn("SECRET", str(logs.output))
+        self.db._conn.execute("UPDATE milestones SET project_id='123456789012345' WHERE project_id='kite'")
+        with self.assertLogs("helper_func.milestone_snapshot", "WARNING"):
+            data = await self.publish(replace(KITE, project_id="123456789012345"), replace(BIRD, display_name="@here"))
+        self.assertEqual(data["projects"], [])
+
+    def check_files(self):
+        self.assertEqual(list(self.target.parent.iterdir()), [self.target])
+        if os.name == "posix":
+            self.assertEqual(self.target.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.db._conn.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+
+    async def test_failed_commit_never_exposes_an_unrecorded_revision(self):
+        self.record(1)
+        with patch("os.replace", side_effect=OSError), self.assertRaises(OSError):
+            await self.publish(KITE)
+        for table in ("snapshot_grants", "snapshot_revisions"):
+            self.assertEqual(self.db._conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone(), (0,))
+        original = await self.publish(KITE)
+        self.record(2)
+
+        def deny_commit(action: int, arg: str, *_args) -> int:
+            if action == sqlite3.SQLITE_TRANSACTION and arg == "COMMIT":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        self.db._conn.set_authorizer(deny_commit)
+        try:
+            with self.assertRaises(sqlite3.DatabaseError):
+                await self.publish(KITE)
+        finally:
+            self.db._conn.set_authorizer(None)
+        self.check_files()
+        self.assertEqual(self.db._conn.execute("SELECT revision FROM snapshot_revisions").fetchone(), (1,))
+        self.assertEqual(read_json(self.target), original)
+        self.assertEqual((await self.publish(KITE))["projects"][0]["revision"], 2)
+
+    async def test_atomic_failures_and_recovery(self):
+        self.record(1)
+        original = await self.publish(KITE)
+        self.record(2, state="新")
+        self.check_files()
+
+        def interrupt(_data: dict, file: io.TextIOBase, **_kwargs) -> None:
+            file.write("{")
+            raise OSError
+
+        for failure in (patch("json.dump", side_effect=interrupt), patch("os.fsync", side_effect=OSError),
+                        patch("json.load", return_value=original | {"machine": "SECRET"}),
+                        patch("os.replace", side_effect=OSError)):
+            with failure, self.assertRaises((OSError, ValueError)):
+                await self.publish(KITE)
+            self.check_files()
+            self.assertEqual(read_json(self.target), original)
+        with patch("os.replace", side_effect=OSError), self.assertRaises(OSError):
+            await self.publish()
+        with self.assertRaises(ValueError):
+            await publish_snapshot(self.db, replace(self.settings, output_path=self.path))
+        self.assertEqual(self.db._conn.execute("SELECT COUNT(*) FROM milestones").fetchone(), (2,))
+        self.assertEqual(self.db._conn.execute("SELECT revision FROM snapshot_revisions").fetchone(), (1,))
+        self.check_files()
+        new = await self.publish(KITE)
+        self.assertEqual(new["projects"][0]["revision"], 2)
+        self.assertEqual(new["grant_generation"], 1)
+        self.assertEqual(new["projects"][0]["summary"], "新")
+
+    async def test_demo_and_golden_fixtures(self):
+        first, updated, repeated, empty = await demo()
+        self.assertEqual(first["projects"][0]["revision"], 1)
+        self.assertEqual(updated["projects"][0]["revision"], 2)
+        self.assertEqual(updated, repeated)
+        self.assertEqual(empty["projects"], [])
+        self.assertEqual(empty["grant_generation"], updated["grant_generation"] + 1)
+        fixtures = await golden_fixtures()
+        self.assertEqual(fixtures["sample-snapshot.json"], updated)
+        self.assertEqual(fixtures["sample-snapshot-empty.json"], empty)
+        self.assertLess(fixtures["sample-snapshot-expired.json"]["expires_at"], "2026")
+        self.check_fixtures(fixtures)
+
+    def check_fixtures(self, fixtures: dict):
+        root = Path(__file__).resolve().parents[1]
+        if root.parent.name == ".worktrees":
+            root = root.parents[1]
+        card = root / "ai/T011_發布核准專案的純淨里程碑快照"
+        for name, expected in fixtures.items():
+            self.check_public(expected)
+            # ai/ is intentionally untracked. Fresh clones still check the generated fixtures.
+            if card.is_dir():
+                self.assertEqual(read_json(card / name), expected)
+
 
 class CogCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -293,7 +590,7 @@ class CogCase(unittest.IsolatedAsyncioTestCase):
         self.db_path = str(Path(folder.name, "milestones.db"))
         self.ingest, self.board, self.other = FakeChannel(INGEST), FakeChannel(BOARD), FakeChannel(OTHER)
 
-        self.bot = commands.Bot(command_prefix="%", intents=discord.Intents.none())
+        self.bot = commands.Bot(command_prefix="%", intents=discord.Intents(guilds=True, message_content=True))
         await self.bot._async_setup_hook()
         self.bot._connection.user = SimpleNamespace(id=BOT_USER)
         channels = {c.id: c for c in (self.ingest, self.board, self.other)}
@@ -341,12 +638,118 @@ class CogCase(unittest.IsolatedAsyncioTestCase):
         return self.board.boards[0].embed.description
 
 
+class TestSnapshotSync(CogCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.target = Path(self.folder, "public", "snapshot.json")
+        self.settings["snapshot"] = {"output_path": str(self.target), "projects": [asdict(KITE)]}
+
+    def snapshot(self):
+        return read_json(self.target)
+
+    async def wait_for_publication(self):
+        complete = asyncio.Event()
+
+        async def notify(*args, **kwargs) -> None:
+            await publish_snapshot(*args, **kwargs)
+            complete.set()
+
+        with patch.object(cog_module, "publish_snapshot", notify):
+            await asyncio.wait_for(complete.wait(), timeout=3)
+
+    async def test_real_reload_callback_without_board(self):
+        self.settings.pop("board_channel_id")
+        await self.start()
+        self.assertEqual(self.snapshot()["projects"], [])
+        await self.live(v2())
+        self.assertEqual(self.snapshot()["projects"][0]["revision"], 1)
+        # setup_bot normally configures the process and changes its working directory.
+        with patch("logging.basicConfig"), patch("os.chdir"):
+            setup = importlib.import_module("setup_bot")
+        setup.register_admin_commands(self.bot)
+        self.bot.chat_state = SimpleNamespace(llm_api=SimpleNamespace(routing_status=lambda: "offline"))
+        ctx = SimpleNamespace(send=AsyncMock())
+        command = self.bot.get_command("toml")
+        with patch.object(setup, "load_toml", side_effect=lambda: self.settings["snapshot"].update(projects=[])):
+            await command.callback(ctx)
+            await self.settle()
+            self.assertEqual(self.snapshot()["projects"], [])
+            self.assertEqual(self.snapshot()["grant_generation"], 2)
+            await self.stop()
+            await command.callback(ctx)  # optional cog absent
+        self.assertEqual(ctx.send.await_count, 2)
+
+    async def test_reload_during_write_discards_stale_grants(self):
+        cog = await self.start()
+        staged = asyncio.Event()
+        release = asyncio.Event()
+        original = asyncio.to_thread
+
+        async def pause_after_write(*args, **kwargs) -> None:
+            await original(*args, **kwargs)
+            staged.set()
+            await release.wait()
+
+        with patch("asyncio.to_thread", pause_after_write):
+            await self.live(v2())
+            await asyncio.wait_for(staged.wait(), timeout=3)
+            self.assertIn("內部摘要", self.board_text)
+            self.settings["snapshot"]["projects"] = []
+            cog.settings_reloaded()
+            release.set()
+            await self.wait_for_publication()
+        self.assertEqual(self.snapshot()["projects"], [])
+        self.assertEqual(self.snapshot()["grant_generation"], 2)
+        self.assertEqual(cog.db._conn.execute("SELECT COUNT(*) FROM snapshot_revisions").fetchone(), (0,))
+
+    async def test_backfill_and_ttl_refresh_do_not_repost_board(self):
+        self.ingest.post(as_content(v2(announce=True)))
+        self.ingest.post(as_content(payload("kite-dev", "只上看板")))
+        self.settings["snapshot"].update(ttl_hours=0.5, refresh_minutes=0.001)
+        with patch("helper_func.milestone_snapshot.datetime", wraps=datetime) as clock:
+            clock.now.return_value = SAMPLE_TIME
+            await self.start()
+            original = self.snapshot()
+            self.assertEqual(original["generated_at"], SAMPLE_TIME.isoformat())
+            self.assertEqual(original["projects"][0]["summary"], "完成")
+            self.assertIn("只上看板", self.board_text)
+            self.assertIn("內部摘要", self.board.announcements[0])
+            clock.now.return_value = SAMPLE_TIME + timedelta(minutes=1)
+            await self.wait_for_publication()
+            self.assertEqual(self.snapshot(), original | {"generated_at": "2026-12-29T20:01:00+08:00",
+                                                         "expires_at": "2026-12-29T20:31:00+08:00"})
+        self.assertEqual(self.board.edits, 0)
+        self.assertEqual(len(self.board.announcements), 1)
+
+    async def test_snapshot_failure_never_stops_board_and_is_retried(self):
+        with patch.object(cog_module, "RETRY_SECONDS", 0.05):
+            cog = await self.start()
+            with patch("os.fsync", side_effect=OSError("SECRET")):
+                await self.live(v2(announce=True))
+                self.assertIn("內部摘要", self.board_text)
+                self.assertEqual(len(self.board.announcements), 1)
+                self.assertTrue(cog._retry)
+                self.assertEqual(self.snapshot()["projects"], [])
+                self.assertIn("發布里程碑快照失敗", self.console.getvalue())
+                self.assertNotIn("SECRET", self.console.getvalue())
+            await self.wait_for_publication()
+            self.assertEqual(self.snapshot()["projects"][0]["revision"], 1)
+            self.assertFalse(cog._retry)
+
+    async def test_disabled_never_creates_output(self):
+        self.settings["snapshot"]["output_path"] = ""
+        await self.start()
+        await self.live(v2())
+        self.assertIn("內部摘要", self.board_text)
+        self.assertFalse(await asyncio.to_thread(self.target.parent.exists))
+
+
 class TestReceiving(CogCase):
     async def test_a_milestone_reaches_the_pinned_board(self):
         await self.start()
         self.assertEqual(self.board.sent, [])  # nothing to show yet
         await self.live(payload())
-        self.assertIn("**PyDiscordBot**", self.board_text)
+        self.assertIn("**pydiscordbot**", self.board_text)
         self.assertIn("看板完成", self.board_text)
         self.assertIn(datetime.now(tz=TWTZ).date().isoformat(), self.board_text)
         self.assertTrue(self.board.boards[0].pinned)
@@ -388,7 +791,7 @@ class TestReceiving(CogCase):
 
     async def test_newest_project_first_with_only_its_newest_milestone(self):
         await self.start()
-        for project, summary in (("A", "a-old"), ("B", "b-only"), ("A", "a-new")):
+        for project, summary in (("a", "a-old"), ("b", "b-only"), ("a", "a-new")):
             await self.live(payload(project, summary))
         self.assertLess(self.board_text.index("a-new"), self.board_text.index("b-only"))
         self.assertNotIn("a-old", self.board_text)
@@ -406,12 +809,12 @@ class TestReceiving(CogCase):
 class TestBackfill(CogCase):
     async def test_missed_messages_and_one_arriving_meanwhile(self):
         for i in range(3):
-            self.ingest.post(as_content(payload(f"P{i}", f"missed-{i}")))
+            self.ingest.post(as_content(payload(f"p{i}", f"missed-{i}")))
         arrived = []
 
         def arrive(index: int) -> None:
             if index == 1 and not arrived:
-                arrived.append(self.ingest.post(as_content(payload("P9", "meanwhile"))))
+                arrived.append(self.ingest.post(as_content(payload("p9", "meanwhile"))))
                 self.bot.dispatch("message", arrived[0])
         self.ingest.on_history = arrive
         await self.start()
@@ -420,7 +823,7 @@ class TestBackfill(CogCase):
 
     async def test_an_interrupted_backfill_continues_where_it_stopped(self):
         """A live message that arrives during the backfill must not hide the ones the backfill did not reach."""
-        missed = [self.ingest.post(as_content(payload(f"P{i}", f"missed-{i}"))) for i in range(3)]
+        missed = [self.ingest.post(as_content(payload(f"p{i}", f"missed-{i}"))) for i in range(3)]
 
         calls = []
 
@@ -429,7 +832,7 @@ class TestBackfill(CogCase):
             if len(calls) == 1:
                 return  # the first message gets through
             if len(calls) == 2:
-                self.bot.dispatch("message", self.ingest.post(as_content(payload("P9", "live"))))
+                self.bot.dispatch("message", self.ingest.post(as_content(payload("p9", "live"))))
             msg = "connection lost"
             raise OSError(msg)
         self.ingest.on_history = break_off
@@ -478,9 +881,9 @@ class TestBackfill(CogCase):
         self.assertEqual(len(self.board.announcements), 1)
 
     async def test_only_recent_milestones_are_announced(self):
-        self.ingest.post(as_content(payload("Old", "too-old", announce=True)), age=timedelta(hours=24, minutes=1))
+        self.ingest.post(as_content(payload("old", "too-old", announce=True)), age=timedelta(hours=24, minutes=1))
         # the payload's own time says nothing: this one was sent just now
-        self.ingest.post(as_content(payload("New", "recent", announce=True, created_at="2020-01-01T00:00:00Z")),
+        self.ingest.post(as_content(payload("new", "recent", announce=True, created_at="2020-01-01T00:00:00+00:00")),
                          age=timedelta(hours=23, minutes=59))
         await self.start()
         self.assertIn("too-old", self.board_text)

@@ -187,6 +187,8 @@ def register_admin_commands(client: MyBot):
     @commands.is_owner()
     async def reload_toml(ctx: commands.Context) -> None:
         load_toml()
+        if milestones := client.get_cog("MilestonesCog"):
+            milestones.settings_reloaded()
         llm_cfg = json.dumps(config_toml.get("llm_model", {}), indent=2, ensure_ascii=False)
         routing = client.chat_state.llm_api.routing_status()
         await ctx.send(f"`config.toml` reloaded.\n```json\n{llm_cfg}```\n{routing}")

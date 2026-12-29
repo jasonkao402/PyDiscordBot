@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
@@ -11,7 +12,7 @@ from typing import TYPE_CHECKING
 from persona_db.helper_func import TWTZ
 
 if TYPE_CHECKING:
-    from helper_func.milestone import Milestone
+    from helper_func.milestone import Milestone, SnapshotProject
 
 MILESTONE_DB_PATH = "config/milestones.db"
 
@@ -45,6 +46,13 @@ class PendingAnnouncement:
     message_id: int
 
 
+@dataclass(frozen=True)
+class SnapshotCandidate:
+    event_id: str
+    message_id: int
+    state: str
+
+
 class MilestoneDatabase:
     """Received milestones, in their own file: nothing here belongs to a persona or a chat. No discord import, so
     that the WebUI can read it later.
@@ -53,6 +61,7 @@ class MilestoneDatabase:
     """
 
     def __init__(self, db_path: str = MILESTONE_DB_PATH):
+        self.path = Path(db_path).resolve() if db_path != ":memory:" else None
         self._conn = sqlite3.connect(db_path, isolation_level=None)
         self._conn.execute("PRAGMA busy_timeout = 5000")
         self._conn.execute("PRAGMA journal_mode = WAL")
@@ -69,6 +78,23 @@ class MilestoneDatabase:
             )
             """
         )
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in self._conn.execute("PRAGMA table_info(milestones)")}
+            for name, definition in (("schema", "TEXT NOT NULL DEFAULT 'milestone.v1'"),
+                                     ("project_id", "TEXT"), ("public_state", "TEXT")):
+                if name not in columns:
+                    self._conn.execute(f"ALTER TABLE milestones ADD COLUMN {name} {definition}")
+            self._conn.execute("""
+                CREATE TABLE IF NOT EXISTS snapshot_revisions (
+                    project_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, fingerprint TEXT NOT NULL
+                )
+            """)
+            self._conn.execute("""
+                CREATE TABLE IF NOT EXISTS snapshot_grants (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1), generation INTEGER NOT NULL, signature TEXT NOT NULL
+                )
+            """)
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_milestones_project ON milestones (project, message_id)")
         # backfill:<channel id> = last message read by the backfill, board:<channel id> = the board message
         self._conn.execute("CREATE TABLE IF NOT EXISTS milestone_state (key TEXT PRIMARY KEY, value INTEGER NOT NULL)")
@@ -84,21 +110,85 @@ class MilestoneDatabase:
         already made stays made."""
         cursor = self._conn.execute(
             """
-            INSERT INTO milestones (event_id, message_id, project, summary, machine, created_at, announce_state)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO milestones (event_id, message_id, project, summary, machine, created_at, announce_state,
+                                    schema, project_id, public_state)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(event_id) DO UPDATE SET
                 message_id = excluded.message_id,
                 project = excluded.project,
                 summary = excluded.summary,
                 machine = excluded.machine,
                 created_at = excluded.created_at,
+                schema = excluded.schema,
+                project_id = excluded.project_id,
+                public_state = excluded.public_state,
                 announce_state = CASE announce_state WHEN 'done' THEN 'done' ELSE excluded.announce_state END
             WHERE excluded.message_id < milestones.message_id
             """,
             (milestone.event_id, message_id, milestone.project, milestone.summary, machine, milestone.created_at,
-             PENDING if milestone.announce else SILENT),
+             PENDING if milestone.announce else SILENT, milestone.schema, milestone.project_id, milestone.state),
         )
         return cursor.rowcount > 0
+
+    def latest_public(self, entry: SnapshotProject) -> SnapshotCandidate | None:
+        row = self._conn.execute("""
+            SELECT event_id, message_id, public_state FROM milestones
+            WHERE schema = 'milestone.v2' AND project = ? AND project_id = ? AND public_state IS NOT NULL
+            ORDER BY message_id DESC, event_id DESC LIMIT 1
+        """, (entry.source_project, entry.project_id)).fetchone()
+        return SnapshotCandidate(*row) if row else None
+
+    def next_revision(self, project_id: str, fingerprint: str) -> int:
+        row = self._conn.execute(
+            "SELECT revision, fingerprint FROM snapshot_revisions WHERE project_id = ?", (project_id,)
+        ).fetchone()
+        return row[0] + int(row[1] != fingerprint) if row else 1
+
+    def next_grant(self, projects: tuple[SnapshotProject, ...]) -> tuple[int, str]:
+        grants = {p.project_id: [p.source_project, p.display_name] for p in projects}
+        row = self._conn.execute("SELECT generation, signature FROM snapshot_grants").fetchone()
+        generation = 1
+        if row:
+            generation, previous = row
+            if any(key not in grants or grants[key][0] != source
+                   for key, (source, _) in json.loads(previous).items()):
+                generation += 1
+        return generation, json.dumps(grants, sort_keys=True)
+
+    def commit_publication(self, grant: tuple[int, str], revisions: list[tuple[str, int, str]],
+                           temporary: Path, target: Path) -> None:
+        """Single publisher. Commit versions first so a failed SQLite commit cannot expose an unrecorded version.
+        On replacement failure restore only publication metadata, never the concurrently ingested milestones.
+        """
+        previous = self._conn.execute("SELECT generation, signature FROM snapshot_grants").fetchone()
+        prior = {row[0]: row for row in self._conn.execute(
+            "SELECT project_id, revision, fingerprint FROM snapshot_revisions"
+        )}
+        changed = [row for row in revisions if prior.get(row[0]) != row]
+        if previous == grant and not changed:
+            temporary.replace(target)
+            return
+
+        self._save_versions(grant, changed)
+        try:
+            temporary.replace(target)  # os.replace on the same filesystem
+        except OSError:
+            restore = [prior[key] for key, _, _ in changed if key in prior]
+            created = [(key,) for key, _, _ in changed if key not in prior]
+            self._save_versions(previous, restore, created)
+            raise
+
+    def _save_versions(self, grant: tuple[int, str] | None, revisions: list[tuple[str, int, str]],
+                       undo_new: list[tuple[str]] | None = None) -> None:
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if grant is None:
+                self._conn.execute("DELETE FROM snapshot_grants")
+            else:
+                self._conn.execute("INSERT OR REPLACE INTO snapshot_grants VALUES (1, ?, ?)", grant)
+            if undo_new:  # Only undo failed first publications. Revocation always retains the revision.
+                self._conn.executemany("DELETE FROM snapshot_revisions WHERE project_id = ?", undo_new)
+            self._conn.executemany("INSERT OR REPLACE INTO snapshot_revisions VALUES (?, ?, ?)", revisions)
 
     def latest_per_project(self) -> list[BoardRow]:
         """The newest milestone of every project, most recently updated project first."""

@@ -136,6 +136,17 @@ board_channel_id = -1             # the channel with the pinned board and the an
 [milestones.webhooks]
 # "123456789012345678" = "desktop"
 
+# Optional public snapshot. Use a dedicated directory, read-only for consumers.
+# [milestones.snapshot]
+# output_path = ""        # omitted or empty disables publication
+# ttl_hours = 24          # positive number, timestamps use UTC+8
+# refresh_minutes = 60    # positive and strictly less than ttl_hours * 60
+# No projects by default. Clear this list and reload with /toml to publish an empty snapshot.
+# [[milestones.snapshot.projects]]
+# source_project = "kite-dev"  # internal webhook project slug, must match together with project_id
+# project_id = "kite"          # unique public slug
+# display_name = "Paper Kite"  # approved public text, same safety checks as state (1-80 characters)
+
 [prompt_template]
 # Optional overrides; defaults live in helper_func/long_term_memory.py (memory_rules)
 # and helper_func/dreaming.py (dream / dream_ops; placeholders: {persona} {today} {page_chars} {sections} {rules_limit}).
