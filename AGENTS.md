@@ -1,43 +1,51 @@
-# 代理共用規則
+# AGENTS.md — PyDiscordBot Rules & Invariants
 
-適用於 Claude Code、Antigravity 以及任何在這個 repo 工作的代理。
+Project-specific hard rules and codebase invariants for PyDiscordBot. For deeper historical design decisions, see `KNOWLEDGE_TRANSFER.md`.
 
-## 開工前
-1. 讀 `GEMINI.md`（所有代理都適用：不碰真實資料庫、付費 API 要先同意、只 commit 到功能分支、合併由使用者做），再讀指派給你的任務卡 `ai/Txxx_名稱/task.md`。返工時也要讀同一個資料夾裡最新的 `review-N.md`。
-2. 只在使用者指定的 worktree 和分支裡改檔案；沒有指定就先問。
-3. 任務卡「範圍」以外的檔案不要動；需要動的話，先停手問使用者。
+## Safety, Privacy & Cost Boundaries
 
-## ai/ 只認主目錄那一份
-- worktree 放在 repo 內的 `.worktrees/Txxx`。程式碼在 worktree 裡改，`ai/` 底下的檔案一律用絕對路徑寫回主目錄。
-- 在 worktree 裡派工給 `agy -p` 時加上 `--add-dir <主目錄>/ai` 和 `--output-format json`。就算回 `SUCCESS`，也要檢查 `denied_actions` 是不是空的。
+- **Never read or modify real chat databases** (`llm_character_cards.db`). Always test against `:memory:` or synthetic temp DBs built with `scripts/seed_test_persona.py` (which refuses to touch DBs containing non-test personas).
+- **Never call paid LLM APIs** without explicit owner approval.
+- **`config/config.toml` holds real keys**: never print or copy its values (use `scripts/check_config.py` for key-name checks). Tests must not depend on real config; call `tests.fake_config.install()` before importing modules that read config at import time (`llm_agent_API`, `jev_API`, `setup_bot`).
+- **Never write passwords, API keys, or tokens** into any file under `ai/`.
 
-## 計畫評審（`roundtable`）
-- 送審與複查的步驟在全域的 `roundtable` skill（來自 ai-dotfiles，不放在專案裡）。
-- `roundtable review` 和 `roundtable judge` 會用掉 Antigravity 額度，只有使用者要求時才執行。
-- 計畫或設計文件放在所屬任務資料夾的 `design.md`，其他任務要用就引用它的路徑，不要另開資料夾。
-- 計畫要由使用者定稿，才能拆任務卡和派工。
+## Architecture & Codebase Invariants
 
-## 任務流程（實作者 A、審查者 B，使用者居中）
-- 開任務卡用 `roundtable new "<名稱>"`，不要手動建資料夾。「使用者驗收」要由使用者確認過才開始實作，之後要改任何驗收條件也先問。
-- 驗收條件分兩節。「使用者驗收」（最多 5 條：操作手感，以及猜錯代價大的行為）的勾只有使用者能打。「代理驗證」（對錯明確、測試或無頭瀏覽器能驗的）由 A 打勾，但要等審查過、問題修完，而且這一條真的跑過；證據寫在任務卡。
-- 事實以程式碼和測試為準。審查意見是待查的線索，先重現再動手。
+### Decoupled Bot & WebUI
+- `setup_bot.py` is a **pure Discord bot** (no Uvicorn). It connects to an optional standalone WebUI over localhost HTTP via `helper_func/webui_bridge.py` (`RemotePendingMessageManager` + `WebUIBridge`).
+- `run_webui.py` runs **standalone** against SQLite WAL (`webui/store.py::MemoryStore`) with zero import-time dependency on `discord.py`, `openai`, `LLMAPI`, `JevAPI`, or `config.toml` (the four modules are enforced by `TestRunsWithoutBotModules`). Helpers needing `discord.py` go in `helper_func/discord_util.py`, never in `utilFunc.py` (which the WebUI imports).
+- **Moderation behavior**:
+  - WebUI unreachable (`ConnectError` / `ConnectTimeout`) → **0 s bypass** (send immediately).
+  - WebUI running, **0 browser tabs on `/ws`** → WebUI immediately returns `send` (**0 s bypass**).
+  - Browser tab connected on `/ws` → enters moderation queue (Send / Hold / Edit / Reject).
+  - WebUI drops *mid-moderation* → **fail-closed (`REJECTED`)** by default so a HELD reply is never accidentally sent.
+- Keep `scripts/webui_dev.py` and `scripts/headless_runner.py` working in-process (`python -m scripts.<name>` from repo root).
 
-**你是 A，實作完成時**
-1. 跑測試，commit 到功能分支，再執行 `roundtable handoff Txxx --base <主分支>`（返工後不用 `--base`）。
-2. 照它列出的缺項填 `handoff.md`，再執行一次，直到它印出給 B 的提示詞。
-3. 把「使用者驗收」還沒打勾的條件和那段提示詞交給使用者，然後停下來。第一次審查前兩節都不要打勾（`roundtable handoff` 會擋），也不要自己叫 B。
+### Memory Hierarchy
+- Layers: `chat_interactions` (transcripts) → `memory_notes` → `memory_pages` → injected context (`memory_index` in cacheable system prompt, speaker page in depth 0).
+- `memory_pages` is the **live** table; `memory_page_history` is a **write-only archive** of prior versions (read only for dashboard version diffs/restore).
+- Manual page edits use optimistic locking (`expected_version` → `409 Conflict` on mismatch) and archive the previous version via `upsert()`.
+- `/goback` (and transcript deletion) atomically deletes the turn's `pending` notes via `revert_chat_interaction()` so orphaned notes cannot leak into dreaming.
+- **Avoid growing hardcoded keyword lists** (like `CHANGE_MARKERS`). Live duplicate-vs-update detection uses two-stage local Jev (`note_coverage(..., check_change_markers=False)` → `JevAPI.check_note_duplicate()`, fail-open on error); `CHANGE_MARKERS` is frozen as an offline-only fallback.
+- System prompt must remain byte-identical across turns/speakers for prefix caching; depth 0 is never stored in history.
 
-**你是 A，返工時**
-- 修程式碼，不要改 `review-N.md`，也不要為了通過而放寬測試或驗收條件。修完照上面再交接一次。
+### WebUI Security & Frontend Rules
+- Strict CSP (`script-src 'self'`, `style-src 'self'`, no inline scripts or styles).
+- **Zero HTML parsing sinks** (`innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, inline `on*=`). Always build DOM via `webui/static/js/dom.js::el()` with `textContent` (enforced by `TestNoHtmlParsingInFrontend`).
+- All mutating endpoints under `/action/*` and `/api/memory/*` require `Depends(require_same_origin)`; `/internal/*` requires loopback client or matching `[webui] internal_token` (`X-Internal-Token`).
+- Every `GET` endpoint in `webui/memory.py` must never write to SQLite (`test_nothing_writes_to_the_database`).
+- Serialize Discord IDs and `msg_uid` (`time_ns()`) as **strings** in JSON (they exceed JS's `2^53` safe integer limit).
+- Use `rem` (not nested `em`) for textareas inside tables/cards to avoid compounded font-size shrinkage.
 
-**你是 B，審查時**
-- 照 `review-N.md` 開頭的說明填完，再執行 `roundtable seal Txxx`。不要改專案的程式碼。
+## Verification & Environment
 
-## 里程碑
-- 只有使用者明確要求時，才用 `emit-milestone` skill 發；任務完成或審查通過都不會自動發。
-- 只能在宿主機發。dev container 刻意沒有設定 webhook，不要去找它或環境變數。
+- **Offline tests**: `.venv/bin/python -m unittest discover -s tests -t .`
+- **Lint**: `.venv/bin/ruff check <modified files>` (keep all added/edited lines warning-free).
+- **Playwright / Dev Container boundary**: on the host machine, offline verification runs `unittest` and `ruff` only — **do not look for a Playwright headless browser on the host**; `scripts/page_shots.py` is for use inside the dev container only.
+- **Dev container notes**:
+  - Free local Jev is at `http://host.docker.internal:8017` (`model = "jev-latest"`, `compression=False` for `AsyncTypeSafeClient`, non-empty `api_key` such as `"local"`).
+  - The container's `.venv` is an isolated Docker volume; never patch third-party files under `.venv/lib/` (handle library quirks in repo code, e.g. `warnings.catch_warnings()` around `import jieba` in `helper_func/long_term_memory.py`).
 
-## 不要做
-- 不要改別的任務資料夾。
-- 不要讀 `ai/archive/`：那是停用的舊計畫與評審，內容已經過時。使用者點名要看時才讀。
-- 不要把密碼、金鑰或 token 寫進任何 `ai/` 底下的檔案。
+## Worktree Note
+
+- Worktrees live under `.worktrees/Txxx`. Do not modify unrelated task folders.
