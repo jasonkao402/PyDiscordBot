@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from helper_func.milestone_db import MilestoneDatabase
 
 _LOG = logging.getLogger(__name__)
-_ENVELOPE = {"schema_version", "grant_generation", "generated_at", "expires_at", "projects"}
+_ENVELOPE = {"schema_mcp", "grant_generation", "generated_at", "expires_at", "projects"}
 _PROJECT = {"project_id", "display_name", "summary", "state", "as_of", "revision"}
 
 
@@ -40,8 +40,8 @@ def _validate(data: dict) -> None:
     error = "里程碑快照格式或公開欄位驗證失敗"
     if not isinstance(data, dict) or data.keys() != _ENVELOPE:
         raise ValueError(error)
-    if (not _positive(data["schema_version"])
-            or data["schema_version"] != 1 or not _positive(data["grant_generation"])
+    if (not _positive(data["schema_mcp"])
+            or data["schema_mcp"] != 1 or not _positive(data["grant_generation"])
             or not isinstance(data["projects"], list)):
         raise ValueError(error)
     generated, expires = (datetime.fromisoformat(data[key]) for key in ("generated_at", "expires_at"))
@@ -121,7 +121,7 @@ async def publish_snapshot(db: MilestoneDatabase, settings: SnapshotSettings, *,
     grant = db.next_grant(settings.projects)
     projects, revisions = _projects(db, settings)
     snapshot = {
-        "schema_version": 1,
+        "schema_mcp": 1,
         "grant_generation": grant[0],
         "generated_at": generated.isoformat(),
         "expires_at": (generated + timedelta(hours=settings.ttl_hours)).isoformat(timespec="seconds"),

@@ -34,8 +34,8 @@ fake_config.install()
 from cog import milestones as cog_module  # ruff: ignore[module-import-not-at-top-of-file]
 from cog.milestones import MilestonesCog  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func import milestone as ms  # ruff: ignore[module-import-not-at-top-of-file]
+from helper_func import milestone_snapshot  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.milestone_db import MilestoneDatabase, read_milestones, sent_at  # ruff: ignore[module-import-not-at-top-of-file]
-from helper_func.milestone_snapshot import publish_snapshot  # ruff: ignore[module-import-not-at-top-of-file]
 from persona_db.helper_func import TWTZ  # ruff: ignore[module-import-not-at-top-of-file]
 from scripts.milestone_snapshot_demo import KITE, SAMPLE_TIME, demo, golden_fixtures  # ruff: ignore[module-import-not-at-top-of-file]
 
@@ -390,9 +390,9 @@ class TestSnapshots(unittest.IsolatedAsyncioTestCase):
         return event
 
     def check_public(self, data: dict):
-        self.assertEqual(set(data), {"schema_version", "grant_generation", "generated_at", "expires_at", "projects"})
-        self.assertIs(type(data["schema_version"]), int)
-        self.assertEqual(data["schema_version"], 1)
+        self.assertEqual(set(data), {"schema_mcp", "grant_generation", "generated_at", "expires_at", "projects"})
+        self.assertIs(type(data["schema_mcp"]), int)
+        self.assertEqual(data["schema_mcp"], 1)
         self.assertIs(type(data["grant_generation"]), int)
         self.assertGreater(data["grant_generation"], 0)
         self.assertIsInstance(data["projects"], list)
@@ -413,10 +413,25 @@ class TestSnapshots(unittest.IsolatedAsyncioTestCase):
                             r"unlisted|hidden|冒用代號|未核准|webhook|channel_id|user_id|[/\\]|\d{15,}|[a-f0-9]{8}-[a-f0-9]{4}-")
 
     async def publish(self, *entries: ms.SnapshotProject) -> dict:
-        await publish_snapshot(self.db, replace(self.settings, projects=entries), now=SAMPLE_TIME)
+        await milestone_snapshot.publish_snapshot(self.db, replace(self.settings, projects=entries), now=SAMPLE_TIME)
         data = read_json(self.target)
         self.check_public(data)
         return data
+
+    async def test_rejects_legacy_schema_key_alone_or_with_schema_mcp(self):
+        data = await self.publish()
+        data["schema_version"] = 1
+        with self.assertRaises(ValueError):
+            milestone_snapshot._validate(data)
+        del data["schema_mcp"]
+        with self.assertRaises(ValueError):
+            milestone_snapshot._validate(data)
+
+    async def test_schema_mcp_requires_integer_one(self):
+        data = await self.publish()
+        for value in (True, 1.0, "1", 2):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                milestone_snapshot._validate(data | {"schema_mcp": value})
 
     async def test_winners_corrections_and_taiwan_midnight(self):
         midnight = (int(datetime(2026, 12, 28, 16, tzinfo=UTC).timestamp() * 1000) - 1420070400000) << 22
@@ -544,7 +559,7 @@ class TestSnapshots(unittest.IsolatedAsyncioTestCase):
         with patch("os.replace", side_effect=OSError), self.assertRaises(OSError):
             await self.publish()
         with self.assertRaises(ValueError):
-            await publish_snapshot(self.db, replace(self.settings, output_path=self.path))
+            await milestone_snapshot.publish_snapshot(self.db, replace(self.settings, output_path=self.path))
         self.assertEqual(self.db._conn.execute("SELECT COUNT(*) FROM milestones").fetchone(), (2,))
         self.assertEqual(self.db._conn.execute("SELECT revision FROM snapshot_revisions").fetchone(), (1,))
         self.check_files()
@@ -651,7 +666,7 @@ class TestSnapshotSync(CogCase):
         complete = asyncio.Event()
 
         async def notify(*args, **kwargs) -> None:
-            await publish_snapshot(*args, **kwargs)
+            await milestone_snapshot.publish_snapshot(*args, **kwargs)
             complete.set()
 
         with patch.object(cog_module, "publish_snapshot", notify):
