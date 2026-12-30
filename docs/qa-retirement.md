@@ -1,6 +1,6 @@
 # QA 測試台退役交接
 
-[回知識索引](../KNOWLEDGE_TRANSFER.md) · 2026-12-30 · 基準 `6e90b7c` · 已於 T013 完成退役（`1cbd3e6`、`e1cd1b9`）
+[回知識索引](../KNOWLEDGE_TRANSFER.md) · 2026-12-30 決策（基準 `6e90b7c`） · 2026-12-31 完成退役（T013：`1cbd3e6`、`e1cd1b9`）
 
 **已於 T013 完成退役。** 原先為 QA 測試台修補 13 筆 Ruff 警告的 P1 計畫已停止。這次移除前做過唯讀健檢及隔離排除實驗；未封存的本機任務目錄當時未見 `qa.json`，這不代表從未有人使用測試台。T013 採兩步提交：先以 `1cbd3e6` 移植 9 項 `LLMChatCog` 離線整合測試至 [tests/test_chat_cog_integration.py](../tests/test_chat_cog_integration.py)，再以 `e1cd1b9` 移除 `scripts/qa/`（17 檔、3,346 行）與 `tests/test_qa.py`（899 行），共 18 檔、4,245 行。完整 Git 歷史保留，如需回溯舊程式可查閱 `1cbd3e6` 或 `6e90b7c`（不建議回退分支，以免撤掉後來的里程碑、快照和驗證指引）。
 

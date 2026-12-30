@@ -1,6 +1,6 @@
 # 設計沿革、實驗與待辦
 
-[回知識索引](../KNOWLEDGE_TRANSFER.md) · 整理於 2026-12-30。日期、上線狀態與數字只描述當時的觀察。舊版完整紀錄可用 `git show 6e90b7c:KNOWLEDGE_TRANSFER.md` 查閱。
+[回知識索引](../KNOWLEDGE_TRANSFER.md) · 整理於 2026-12-30，更新於 2026-12-31。日期、上線狀態與數字只描述當時的觀察。舊版完整紀錄可用 `git show 6e90b7c:KNOWLEDGE_TRANSFER.md` 查閱。
 
 ## 為何採用目前的設計
 
@@ -14,7 +14,8 @@
 | 12-04 至 12-06 | Bot 和 WebUI 分離，加入版本還原、筆記與逐字稿編輯、角色卡預覽。測試移到 tests，手動工具移到 scripts，文件移到 docs，產物放 output。保留頂層套件，避免改動所有 import 與 Cog preload 名稱。移除舊 response_parsing，毫秒同時建立的可見角色測試改比集合。 |
 | 12-10 起 | 共用記憶改兩層、隱藏歸屬標記與批次代號。輸入外部資訊先採人工挑選的 RSS。信箱和主動對話由系統排程，已納入主分支。[對話](conversation.md) |
 | 12 月下旬 | 里程碑獨立收件與看板、WebUI RSS 和里程碑頁、QA 情境台、v2 公開快照相繼合入。T011 合併於 `64be734`，封套改鍵合併於 `7ea3a39`。[里程碑](milestones.md) |
-| 12-30 | T012 降低 Ruff 噪音、驗證指引已合入；T014 合入同批同名發言者 8 碼去識別短碼；T013 完成 QA 測試台退役並移植 9 項 `LLMChatCog` 整合測試（全庫 Ruff 診斷由 105／T014 後 100 降至 69 筆）。[驗證](verification.md) · [發言者短碼](speaker-id-experiment.md) · [QA 退役紀錄](qa-retirement.md) |
+| 12-30 | T012 降低 Ruff 噪音，驗證指引已合入。[驗證](verification.md) · [QA 退役紀錄](qa-retirement.md) |
+| 12-31 | T014 合入同批同名發言者 8 碼去識別短碼；T013 完成 QA 測試台退役並移植 9 項 `LLMChatCog` 整合測試（全庫 Ruff 診斷由 105／T014 後 100 降至 69 筆）。[發言者短碼](speaker-id-experiment.md) · [QA 退役紀錄](qa-retirement.md) |
 
 ## 歷史測量
 
@@ -25,8 +26,7 @@
 
 ## 尚未執行或尚待取捨
 
-1. **QA 測試台退役（已完成，T013）。** 先於 `1cbd3e6` 移植 9 項 `LLMChatCog` 離線整合測試至 [test_chat_cog_integration.py](../tests/test_chat_cog_integration.py)，再於 `e1cd1b9` 移除 `scripts/qa/` 與 `tests/test_qa.py`（共 18 檔、4,245 行），全庫 Ruff 降至 69 筆。正式 WebUI 保留。
-2. **核心複雜度候選。** T012 前另開 `C901,PLR0912,PLR0915` 量測，專案平時忽略這三項。當時 [llm_api_v6](../helper_func/llm_agent_API.py) 循環複雜度 28、分支 27、敘述 86，[做夢的 `_apply_ops`](../helper_func/dreaming.py) 為 23、26、63。另有 [fake_cog_chatbot](../scripts/headless_runner.py) 為 17、17、56。先保護工具終止、審核失敗及整批拒絕的語意，再討論拆分。尚未開始重構。
-3. **記憶品質。** 等待有標籤的資料再調整去重門檻。先測量檢索開關的差異，若詞彙搜尋仍漏失，再考慮本機向量排名加入 RRF。把超長頁做整頁壓縮的按鈕或 CLI 旗標尚未實作。工具型角色是否需獨立停用 session 回填、`/forgetme` 如何處理共用標記皆未定。
-4. **真人驗收。** 主人可在合適的測試環境確認多人連續提及是否合併、筆記歸屬、被動模式與明確同意後的日期提醒。新聞匹配門檻 3.0 是起始值。Web 搜尋仍暫緩，先避免誤解查詢後將不可信資料帶入記憶。過去比較過 Gemini grounding 與 OpenRouter 的 Exa 外掛（當時估每次約 0.007 美元），若重啟優先評估獨立 SearXNG 工具，再考慮 Jev 搜尋觸發。
-5. **環境與前端。** 若要離開 localhost，再設計登入驗證與 HOLD 逾時。測試設定的匯入副作用目前以隔離副本規避，沒有修改載入器。Repository 的模組命名尚未調整。
+1. **核心複雜度候選。** T012 前另開 `C901,PLR0912,PLR0915` 量測，專案平時忽略這三項。當時 [llm_api_v6](../helper_func/llm_agent_API.py) 循環複雜度 28、分支 27、敘述 86，[做夢的 `_apply_ops`](../helper_func/dreaming.py) 為 23、26、63。另有 [fake_cog_chatbot](../scripts/headless_runner.py) 為 17、17、56。先保護工具終止、審核失敗及整批拒絕的語意，再討論拆分。尚未開始重構。
+2. **記憶品質。** 等待有標籤的資料再調整去重門檻。先測量檢索開關的差異，若詞彙搜尋仍漏失，再考慮本機向量排名加入 RRF。把超長頁做整頁壓縮的按鈕或 CLI 旗標尚未實作。工具型角色是否需獨立停用 session 回填、`/forgetme` 如何處理共用標記皆未定。
+3. **真人驗收。** 主人可在合適的測試環境確認多人連續提及是否合併、筆記歸屬、被動模式與明確同意後的日期提醒。新聞匹配門檻 3.0 是起始值。Web 搜尋仍暫緩，先避免誤解查詢後將不可信資料帶入記憶。過去比較過 Gemini grounding 與 OpenRouter 的 Exa 外掛（當時估每次約 0.007 美元），若重啟優先評估獨立 SearXNG 工具，再考慮 Jev 搜尋觸發。
+4. **環境與前端。** 若要離開 localhost，再設計登入驗證與 HOLD 逾時。測試設定的匯入副作用目前以隔離副本規避，沒有修改載入器。Repository 的模組命名尚未調整。

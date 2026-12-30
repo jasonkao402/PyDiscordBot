@@ -307,7 +307,7 @@ Besides chatting, you can type these commands:
 | `[Jev] disabled` / `Jev analyze_turn skipped` | Harmless if you don't use Jev; set `use_jev = false`. A `415` error from a local Jev server means request compression: leave `compression` unset for local servers. |
 | A new feature does nothing after an update | Its config section is probably missing: run `uv run python -m scripts.check_config`. |
 | The milestone board doesn't change | Look for `[milestones]` lines in the console: they name the missing setting or permission, and say why a message was skipped. |
-| Replies feel slow | That's the 6-second moderation wait (see [Moderation](#moderation-web-page)). |
+| Replies feel slow | That's the 6-second moderation wait when a browser tab is connected to `/ws` (see [Dashboard & Memory Editor](#dashboard--memory-editor-run_webuipy-httplocalhost8070)). |
 | A persona "forgot" something | Check `/mymemory` or `/memorypage`, run `/memo`, and look at the dream report in the debug channel. |
 
 ---
