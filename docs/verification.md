@@ -28,13 +28,13 @@
 )
 ```
 
-副本保留在暫存區。部分 QA 測試需要 Git metadata 與本機迴路連線，單獨複製原始碼可能導致啟動測試失敗。工作區內設定與 DB 預設路徑相對於目前目錄，從副本根目錄以 `python -m scripts.<name>` 執行專案腳本。僅限合成資料的工具也須先查匯入順序。
+副本保留在暫存區，以確保沒有真實設定與資料庫干擾。工作區內設定與 DB 預設路徑相對於目前目錄，從副本根目錄以 `python -m scripts.<name>` 執行專案腳本。僅限合成資料的工具也須先查匯入順序。
 
 ## 控制診斷輸出
 
 日常指令見 [AGENTS.md 的驗證段落](../AGENTS.md#verification--environment)。先用 `--statistics` 看全庫摘要，再用 `--output-format concise` 縮到本次檔案或規則。比較基準與改動時可把 Ruff JSON 按相對路徑、規則、訊息及次數比對，避免行號位移或總數碰巧相同造成誤判。
 
-T012 在 Ruff 0.17.6 的對照是 `7ea3a39` 到 `42576dc`。PT009、PT027 是 pytest 對 unittest 斷言風格的建議，只在測試目錄排除。[ruff.toml](../ruff.toml) 用規則全名避免 preview 模式的 RUF201。ANN001、ANN202 和 F401 透過補型別及移除未用匯入處理。五項共減少 1,225 筆，另 105 筆逐項一致。這是歷史量測，今後以當前分支為準。
+T012 在 Ruff 0.17.6 的對照是 `7ea3a39` 到 `42576dc`。PT009、PT027 是 pytest 對 unittest 斷言風格的建議，只在測試目錄排除。[ruff.toml](../ruff.toml) 用規則全名避免 preview 模式的 RUF201。ANN001、ANN202 和 F401 透過補型別及移除未用匯入處理。五項共減少 1,225 筆，另 105 筆逐項一致。這是歷史量測，今後以當前分支為準。T013 完成 QA 測試台退役後，離線測試為 357 項（含 [test_chat_cog_integration.py](../tests/test_chat_cog_integration.py) 的 9 項整合測試，已併入 T014），全庫 Ruff 診斷由 105（T014 後 100）降至 69 筆。
 
 - T012 第二輪通過，主人已接受（2026-12-30 查 `roundtable report T012`）。實作端的代理身分紀錄不完整，工具無法確認審查獨立性。後續用 `roundtable start` 分別記錄實作者與審查者。三筆實作已由 `36ed4ec` 合入，驗證指引由 `6e90b7c` 合入。
 - 註記存在不保證能解析。對框架會讀的回呼和裝飾器，測 `typing.get_type_hints()` 及泛型限制。另比對查詢查無資料時的回傳型別與下游容器。只在 `TYPE_CHECKING` 匯入的測試型別可能需提供 `localns`。
