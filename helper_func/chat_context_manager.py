@@ -49,7 +49,7 @@ from helper_func.memory_page_format import (
 from helper_func.prompt_preset import PromptLayout, build_layout, volatile_placeholders
 from helper_func.rss_feed import feeds_for_persona
 from helper_func.turn_trace import TraceRecorder, outcome
-from helper_func.utilFunc import TWTZ
+from helper_func.utilFunc import TWTZ, speaker_labels
 from persona_db.DatabaseModels import NOTE_PENDING, SHARED_ARCHIVE_SUBJECT, SHARED_SUBJECT, user_subject
 from persona_db.DedupeLogRepository import STAGE_BELOW, STAGE_EXACT, STAGE_JEV, STAGE_JEV_ERROR, STAGE_LEXICAL
 from persona_db.PersonaDatabase import DB_DEFAULT_PATH, PageConflictError, PersonaDatabase
@@ -92,7 +92,7 @@ MEMORY_TOOLS: list[dict] = [
                 "type": "object",
                 "properties": {
                     "content": {"type": "string", "description": "要記住的事，寫清楚是誰、什麼事、什麼時候"},
-                    "about": {"type": "string", "description": "這件事是關於誰（名字）。不填就是第一個說話的人"},
+                    "about": {"type": "string", "description": "填對話中的名字，同名時請填完整標記（如小明#a3f9）。不填就是第一個說話的人"},
                 },
                 "required": ["content"],
             },
@@ -151,19 +151,29 @@ class _ToolSession:
     written if the turn succeeds (a failed/rejected reply must not leave notes behind).
 
     `people` are the turn's speakers in order (a mailbox batch may have several); a note belongs to the one its
-    `about` names, else to the first speaker."""
+    `about` names. Missing or unknown names default to the first speaker, ambiguous names are rejected."""
 
     def __init__(self, ctx: ChatContextManager, persona: Persona, people: Sequence[UserDict]):
         self.ctx, self.persona, self.people = ctx, persona, list(people)
+        self.labels = speaker_labels({p.uid: p.effective_name for p in self.people}, persona_uid=persona.uid)
         self.notes: list[tuple[str, UserDict]] = []
 
-    def _about(self, name: object) -> UserDict:
+    def _about(self, name: object) -> UserDict | str:
+        """Resolve a speaker or return a clarification for the model before buffering anything."""
         wanted = str(name or "").strip().casefold()
-        if wanted:
-            for person in self.people:
-                if wanted in {person.effective_name.casefold(), person.name.casefold()}:
-                    return person
-        return self.people[0]
+        if not wanted or len(self.labels) == 1:
+            return self.people[0]
+        for person in self.people:
+            label = self.labels[person.uid].strip().casefold()
+            tag = label.rsplit("#", 1)[1]
+            if wanted in {label, f"#{tag}", tag}:
+                return person
+        matches = {p.uid: p for p in self.people
+                   if wanted in {p.effective_name.strip().casefold(), p.name.strip().casefold()}}
+        if len(matches) > 1:
+            choices = "、".join(self.labels[uid] for uid in matches)
+            return f"這輪有多位符合此名稱的人，無法確定要記給誰。請在 about 明確填寫標記：{choices}。"
+        return next(iter(matches.values()), self.people[0])
 
     async def __call__(self, name: str, args: dict) -> str:
         if name == "search_memory":
@@ -176,6 +186,8 @@ class _ToolSession:
             if not content:
                 return "（沒有內容可以記）"
             person = self._about(args.get("about"))
+            if isinstance(person, str):
+                return person
             buffered = [note for note, _ in self.notes]
             if known_in := await self.ctx.already_known(self.persona, person, content, buffered):
                 return f"不用再記：這件事已經在{known_in}裡了。"
@@ -424,8 +436,9 @@ class ChatContextManager:
         """The current speakers' pages (depth 0: differs per speaker in a shared channel). Several speakers of a
         mailbox batch share the `inject_user_chars` budget."""
         people = list(participants) or [user_dict]
+        labels = speaker_labels({p.uid: p.effective_name for p in people}, persona_uid=persona.uid)
         budget = int(mem_cfg("inject_user_chars", 1500)) // len(people)
-        blocks = [render_speaker_memory(self.db.get_memory_page(persona.uid, user_subject(p.uid)), p.effective_name,
+        blocks = [render_speaker_memory(self.db.get_memory_page(persona.uid, user_subject(p.uid)), labels[p.uid],
                                         budget, self._search_hint()) for p in people]
         return "\n".join(block for block in blocks if block)
 

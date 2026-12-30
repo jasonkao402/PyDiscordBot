@@ -1,19 +1,37 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import TYPE_CHECKING
 
 import httpx
 from wcwidth import wcswidth
 
 from config_loader import cfg, config_toml
 
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
 logger = logging.getLogger(__name__)
 
 TWTZ = timezone(timedelta(hours=8))
+
+def speaker_labels(names: Mapping[int, str], *, persona_uid: int) -> dict[int, str]:
+    """Use the shortest common even width that makes every speaker tag unique in this batch."""
+    if len(names) < 2:
+        return dict(names)
+    digests = {uid: hashlib.blake2s(f"{persona_uid}:{uid}".encode(), digest_size=8).hexdigest()
+               for uid in names}
+    for width in range(4, 17, 2):
+        if len({digest[:width] for digest in digests.values()}) == len(names):
+            return {uid: f"{name}#{digests[uid][:width]}" for uid, name in names.items()}
+    message = "Cannot distinguish speakers with the full 64-bit digest"
+    raise ValueError(message)
+
 
 def clamp(n: float, minn: float = 0, maxn: float = 100) -> float:
     '''clamp n in set range'''
