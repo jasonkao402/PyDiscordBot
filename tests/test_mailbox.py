@@ -22,7 +22,7 @@ from helper_func.llm_agent_API import LLMAPI  # ruff: ignore[module-import-not-a
 from helper_func.mailbox import Mailbox, MailboxTiming, build_batch, flush_deadline  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.moderation import PendingMessageManager  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.prompt_preset import build_layout_segments  # ruff: ignore[module-import-not-at-top-of-file]
-from helper_func.utilFunc import UserDict  # ruff: ignore[module-import-not-at-top-of-file]
+from helper_func.utilFunc import UserDict, speaker_labels, speaker_tag  # ruff: ignore[module-import-not-at-top-of-file]
 from persona_db.ChatFlowRepository import REPLY_PASSIVE, REPLY_REACTIVE, MailItem  # ruff: ignore[module-import-not-at-top-of-file]
 from persona_db.DatabaseModels import user_subject  # ruff: ignore[module-import-not-at-top-of-file]
 from persona_db.PersonaDatabase import PersonaDatabase  # ruff: ignore[module-import-not-at-top-of-file]
@@ -201,7 +201,8 @@ class TestMultiSpeakerTurn(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<關於石蓮的記憶>", single.depth0)
         self.assertNotIn("石蓮#", single.depth0)
 
-    async def _remember_turn(self, about: str | None = None, *, rename: bool = False) -> str:
+    async def _remember_turn(self, about: str | None = None, *, rename: bool = False,
+                             followup: list | None = None) -> tuple[str, FakeClient]:
         items = [_item(101, "小明", "早安"), _item(202, "舊名" if rename else "小明", "請記住我週五要去看牙醫")]
         self.db.commit_dream(self.persona.uid, [(user_subject(101), "# 甲\n- 喜歡貓"),
                                                 (user_subject(202), "# 乙\n- 喜歡狗")], [], [])
@@ -218,7 +219,8 @@ class TestMultiSpeakerTurn(unittest.IsolatedAsyncioTestCase):
         args = {"content": "週五要去看牙醫"}
         if about is not None:
             args["about"] = about
-        client = FakeClient([_resp(content="收到", tool_calls=[_tool_call("c1", "remember", args)])])
+        script = [_resp(content="收到", tool_calls=[_tool_call("c1", "remember", args)]), *(followup or [])]
+        client = FakeClient(script)
         self.state.llm_api.llm_apis = [client]
         response = await self.state.chat(self.persona, first, content, participants=people)
         self.assertEqual(response._code, 200, response.response_text)
@@ -231,54 +233,256 @@ class TestMultiSpeakerTurn(unittest.IsolatedAsyncioTestCase):
         self.assertNotRegex(sent, r"舊名|private_login|@|P[12]|(?<![0-9])(?:101|202)(?![0-9])")
         _, segments = build_layout_segments(self.persona, first, participants=people)
         self.assertIn("（依序）：小明#475c4e36、小明#6a44b07c", segments[0]["content"])
-        return response.tool_log[0][2]
+        return response.tool_log[0][2], client
+
+    @staticmethod
+    def _tool_messages(call_kwargs: dict) -> list[str]:
+        return [m["content"] for m in call_kwargs["messages"] if m["role"] == "tool"]
 
     async def test_mid_queue_setname_and_full_label_target_second_speaker(self):
-        await self._remember_turn("小明#6a44b07c", rename=True)
+        _, client = await self._remember_turn("小明#6a44b07c", rename=True)
+        self.assertEqual(len(client.completions.calls), 1)
         self.assertEqual([(n.user_uid, n.content) for n in self.db.list_memory_notes(self.persona.uid)],
                          [(202, "週五要去看牙醫")])
 
     async def test_short_tag_targets_second_speaker(self):
-        await self._remember_turn("#6a44b07c")
+        _, client = await self._remember_turn("#6a44b07c")
+        self.assertEqual(len(client.completions.calls), 1)
         self.assertEqual([n.user_uid for n in self.db.list_memory_notes(self.persona.uid)], [202])
 
     async def test_bare_tag_and_username_match_case_insensitively(self):
         for about in (" 6A44B07C ", "PRIVATE_LOGIN"):
-            await self._remember_turn(about)
+            _, client = await self._remember_turn(about)
+            self.assertEqual(len(client.completions.calls), 1)
             self.assertEqual([n.user_uid for n in self.db.list_memory_notes(self.persona.uid)], [202])
             self.state.goback(self.persona.uid)
 
     async def test_ambiguous_name_returns_choices_without_writing(self):
-        result = await self._remember_turn(" 小明 ")
+        result, client = await self._remember_turn(" 小明 ", followup=[_resp(content="請問是哪位小明？")])
+        self.assertEqual(len(client.completions.calls), 2)
+        tool_msgs = self._tool_messages(client.completions.calls[1])
+        self.assertEqual(len(tool_msgs), 1)
         self.assertEqual(self.db.list_memory_notes(self.persona.uid), [])
         for choice in ("小明#475c4e36", "小明#6a44b07c", "about"):
             self.assertIn(choice, result)
+            self.assertIn(choice, tool_msgs[0])
 
     async def test_casefolded_display_and_account_name_overlap_is_ambiguous(self):
         people = [UserDict(101, "first", " Alex "), UserDict(202, "alex", "乙")]
-        client = FakeClient([_resp(content="請確認", tool_calls=[
-            _tool_call("c1", "remember", {"content": "訂票", "about": " ALEX "})])])
+        client = FakeClient([
+            _resp(content="請確認", tool_calls=[_tool_call("c1", "remember", {"content": "訂票", "about": " ALEX "})]),
+            _resp(content="請問是哪一位？"),
+        ])
         self.state.llm_api.llm_apis = [client]
         response = await self.state.chat(self.persona, people[0], "訂票", participants=people)
+        self.assertEqual(len(client.completions.calls), 2)
+        tool_msgs = self._tool_messages(client.completions.calls[1])
+        self.assertEqual(len(tool_msgs), 1)
         self.assertEqual(self.db.list_memory_notes(self.persona.uid), [])
-        self.assertIn(" Alex #475c4e36", response.tool_log[0][2])
-        self.assertIn("乙#6a44b07c", response.tool_log[0][2])
+        for choice in (" Alex #475c4e36", "乙#6a44b07c"):
+            self.assertIn(choice, response.tool_log[0][2])
+            self.assertIn(choice, tool_msgs[0])
 
     async def test_stale_and_mistyped_tags_never_default_to_first(self):
         for about in ("小明#6a44", "#6a44b0", "6a44", "6a44b07d", "6a44b07x", "小明#6a44b07x", "舊名#6a44b07c"):
             with self.subTest(about=about):
-                result = await self._remember_turn(about)
+                result, client = await self._remember_turn(about, followup=[_resp(content="請再確認對象")])
+                self.assertEqual(len(client.completions.calls), 2)
+                tool_msgs = self._tool_messages(client.completions.calls[1])
+                self.assertEqual(len(tool_msgs), 1)
                 self.assertIn("未記下", result)
                 self.assertIn("小明#6a44b07c", result)
+                self.assertIn("未記下", tool_msgs[0])
+                self.assertIn("小明#475c4e36", tool_msgs[0])
+                self.assertIn("小明#6a44b07c", tool_msgs[0])
                 self.assertEqual(self.db.list_memory_notes(self.persona.uid), [])
 
     async def test_single_speaker_cannot_inherit_a_stale_tag(self):
-        client = FakeClient([_resp(content="請確認", tool_calls=[
-            _tool_call("c1", "remember", {"content": "訂票", "about": "園崎信#0f1373b8"})])])
+        for about in ("園崎信#0f1373b8", "舊名#c850da22", "石蓮#c850", "c850da2x", "c850"):
+            with self.subTest(about=about):
+                client = FakeClient([
+                    _resp(content="請確認", tool_calls=[_tool_call("c1", "remember", {"content": "訂票", "about": about})]),
+                    _resp(content="請再確認對象"),
+                ])
+                self.state.llm_api.llm_apis = [client]
+                response = await self.state.chat(self.persona, self.shilian, "訂票")
+                self.assertEqual(len(client.completions.calls), 2)
+                tool_msgs = self._tool_messages(client.completions.calls[1])
+                self.assertEqual(len(tool_msgs), 1)
+                self.assertIn("未記下", response.tool_log[0][2])
+                self.assertIn("未記下", tool_msgs[0])
+                self.assertIn("石蓮", tool_msgs[0])
+                self.assertEqual(self.db.list_memory_notes(self.persona.uid), [])
+
+    async def test_single_speaker_accepts_own_valid_tag_variants(self):
+        expected_tag = speaker_tag(self.persona.uid, self.shilian.uid)
+        self.assertEqual(expected_tag, "c850da22")
+        multi_labels = speaker_labels({5: "石蓮", 6: "園崎信"}, persona_uid=self.persona.uid)
+        self.assertEqual(multi_labels[5], f"石蓮#{expected_tag}")
+        self.assertEqual(speaker_labels({5: "石蓮"}, persona_uid=self.persona.uid), {5: "石蓮"})
+        self.assertNotIn(expected_tag, self.state.speaker_memory(self.persona, self.shilian))
+        self.assertNotIn(expected_tag, build_batch([_item(5, "石蓮", "訂票")]).content)
+        self.assertNotIn(expected_tag, self.state.build_prompt_layout(self.persona, self.shilian).depth0)
+
+        for about in (f"石蓮#{expected_tag}", f"#{expected_tag}", expected_tag.upper()):
+            with self.subTest(about=about):
+                client = FakeClient([
+                    _resp(content="記住了", tool_calls=[_tool_call("c1", "remember", {"content": "訂票", "about": about})]),
+                ])
+                self.state.llm_api.llm_apis = [client]
+                response = await self.state.chat(self.persona, self.shilian, "訂票")
+                self.assertEqual(response._code, 200, response.response_text)
+                self.assertEqual(len(client.completions.calls), 1)
+                self.assertEqual([(n.user_uid, n.content) for n in self.db.list_memory_notes(self.persona.uid)],
+                                 [(5, "訂票")])
+                self.state.goback(self.persona.uid)
+
+    async def test_inline_remember_clarification_retries_and_writes_on_second_round(self):
+        people = [UserDict(101, "u1", "小明"), UserDict(202, "u2", "小明")]
+        content = build_batch([_item(101, "小明", "早安"), _item(202, "小明", "週五要去看牙醫")]).content
+        for bad_about in ("小明", "小明#6a44"):
+            with self.subTest(bad_about=bad_about):
+                second_round_msgs: list[dict] = []
+
+                def second_step(kwargs: dict, captured: list[dict] = second_round_msgs) -> object:
+                    captured.extend(kwargs["messages"])
+                    return _resp(
+                        content="好的，幫這位小明記下了！",
+                        tool_calls=[_tool_call("c2", "remember", {"content": "週五要去看牙醫", "about": "小明#6a44b07c"})],
+                    )
+
+                client = FakeClient([
+                    _resp(content="好的，我記住了！",
+                          tool_calls=[_tool_call("c1", "remember", {"content": "週五要去看牙醫", "about": bad_about})]),
+                    second_step,
+                ])
+                self.state.llm_api.llm_apis = [client]
+                response = await self.state.chat(self.persona, people[0], content, participants=people)
+                self.assertEqual(response._code, 200, response.response_text)
+                self.assertEqual(response.response_text, "好的，幫這位小明記下了！")
+                self.assertEqual(len(client.completions.calls), 2)
+                tool_msgs = [m["content"] for m in second_round_msgs if m["role"] == "tool"]
+                self.assertEqual(len(tool_msgs), 1)
+                self.assertIn("小明#475c4e36", tool_msgs[0])
+                self.assertIn("小明#6a44b07c", tool_msgs[0])
+                self.assertEqual([(n.user_uid, n.content) for n in self.db.list_memory_notes(self.persona.uid)],
+                                 [(202, "週五要去看牙醫")])
+                self.state.goback(self.persona.uid)
+
+    async def test_inline_mixed_rejected_and_accepted_remember_does_not_short_circuit(self):
+        people = [UserDict(101, "u1", "小明"), UserDict(202, "u2", "小明")]
+        content = build_batch([_item(101, "小明", "喜歡貓"), _item(202, "小明", "喜歡狗")]).content
+        bad_call = _tool_call("c_bad", "remember", {"content": "喜歡狗", "about": "小明"})
+        ok_call = _tool_call("c_ok", "remember", {"content": "喜歡貓", "about": "小明#475c4e36"})
+        for calls in ([bad_call, ok_call], [ok_call, bad_call]):
+            with self.subTest(order=[tc.id for tc in calls]):
+                client = FakeClient([
+                    _resp(content="都記下了！", tool_calls=calls),
+                    _resp(content="我已記下小明#475c4e36喜歡貓，另一則請確認是哪位小明？"),
+                ])
+                self.state.llm_api.llm_apis = [client]
+                response = await self.state.chat(self.persona, people[0], content, participants=people)
+                self.assertEqual(response._code, 200, response.response_text)
+                self.assertEqual(len(client.completions.calls), 2)
+                tool_msgs = self._tool_messages(client.completions.calls[1])
+                self.assertEqual(len(tool_msgs), 2)
+                self.assertTrue(any("未記下" in msg and "小明#6a44b07c" in msg for msg in tool_msgs))
+                self.assertTrue(any("已記下" in msg for msg in tool_msgs))
+                self.assertEqual([(n.user_uid, n.content) for n in self.db.list_memory_notes(self.persona.uid)],
+                                 [(101, "喜歡貓")])
+                self.state.goback(self.persona.uid)
+
+    async def test_inline_normal_remember_and_dedupe_stay_one_request(self):
+        # First call: normal write -> 1 request.
+        first_client = FakeClient([
+            _resp(content="好，記住了", tool_calls=[_tool_call("c1", "remember", {"content": "明天下午要開會"})]),
+        ])
+        self.state.llm_api.llm_apis = [first_client]
+        r1 = await self.state.chat(self.persona, self.shilian, "明天下午要開會")
+        self.assertEqual(r1._code, 200)
+        self.assertEqual(len(first_client.completions.calls), 1)
+        self.assertIn("已記下", r1.tool_log[0][2])
+
+        # Second call: dedupe hit against the pending note -> still 1 request.
+        dedupe_client = FakeClient([
+            _resp(content="已經記得啦", tool_calls=[_tool_call("c2", "remember", {"content": "明天下午要開會"})]),
+        ])
+        self.state.llm_api.llm_apis = [dedupe_client]
+        r2 = await self.state.chat(self.persona, self.shilian, "再提醒一次明天下午要開會")
+        self.assertEqual(r2._code, 200)
+        self.assertEqual(len(dedupe_client.completions.calls), 1)
+        self.assertIn("不用再記", r2.tool_log[0][2])
+
+    async def test_inline_repeated_clarifications_stop_at_max_tool_rounds(self):
+        people = [UserDict(101, "u1", "小明"), UserDict(202, "u2", "小明")]
+        content = build_batch([_item(101, "小明", "早安"), _item(202, "小明", "訂票")]).content
+        client = FakeClient([
+            _resp(content="記住了", tool_calls=[_tool_call("c1", "remember", {"content": "訂票", "about": "小明"})]),
+            _resp(content="還是記住了", tool_calls=[_tool_call("c2", "remember", {"content": "訂票", "about": "小明"})]),
+            _resp(content="抱歉，請告訴我是哪位小明"),
+        ])
         self.state.llm_api.llm_apis = [client]
-        response = await self.state.chat(self.persona, self.shilian, "訂票")
-        self.assertIn("未記下", response.tool_log[0][2])
+        response = await self.state.chat(self.persona, people[0], content, participants=people)
+        self.assertEqual(response._code, 200)
+        self.assertEqual(len(client.completions.calls), self.state.llm_api.max_tool_rounds + 1)
+        self.assertEqual(client.completions.calls[-1].get("tool_choice"), "none")
+        self.assertEqual(response.response_text, "抱歉，請告訴我是哪位小明")
         self.assertEqual(self.db.list_memory_notes(self.persona.uid), [])
+
+    async def test_non_inline_round_clears_followup_flag(self):
+        people = [UserDict(101, "u1", "小明"), UserDict(202, "u2", "小明")]
+        content = build_batch([_item(101, "小明", "早安"), _item(202, "小明", "週五要看牙醫")]).content
+        client = FakeClient([
+            _resp(content="", tool_calls=[
+                _tool_call("c1", "search_memory", {"query": "牙醫"}),
+                _tool_call("c2", "remember", {"content": "週五要看牙醫", "about": "小明"}),
+            ]),
+            _resp(content="幫這位小明記下了！",
+                  tool_calls=[_tool_call("c3", "remember", {"content": "週五要看牙醫", "about": "小明#6a44b07c"})]),
+        ])
+        self.state.llm_api.llm_apis = [client]
+        response = await self.state.chat(self.persona, people[0], content, participants=people)
+        self.assertEqual(response._code, 200)
+        self.assertEqual(len(client.completions.calls), 2)
+        self.assertEqual([(n.user_uid, n.content) for n in self.db.list_memory_notes(self.persona.uid)],
+                         [(202, "週五要看牙醫")])
+
+    async def test_inline_plain_tool_executor_compatible_and_exception_skips_short_circuit(self):
+        tools = [{"type": "function", "function": {"name": "remember", "parameters": {"type": "object"}}}]
+
+        async def plain_ok(_name: str, _args: dict) -> str:
+            await asyncio.sleep(0)
+            return "已記下"
+
+        ok_client = FakeClient([
+            _resp(content="完成", tool_calls=[_tool_call("c1", "remember", {"content": "x"})]),
+        ])
+        self.state.llm_api.llm_apis = [ok_client]
+        r_ok = await self.state.llm_api.llm_api_v6(
+            [{"role": "user", "content": "hi"}], "sys", self.shilian,
+            tools=tools, tool_executor=plain_ok, moderate=False, inline_tools=frozenset({"remember"}),
+        )
+        self.assertEqual(r_ok._code, 200)
+        self.assertEqual(len(ok_client.completions.calls), 1)
+
+        async def plain_fail(_name: str, _args: dict) -> str:
+            await asyncio.sleep(0)
+            err = "boom"
+            raise RuntimeError(err)
+
+        fail_client = FakeClient([
+            _resp(content="假裝完成", tool_calls=[_tool_call("c1", "remember", {"content": "x"})]),
+            _resp(content="剛剛工具出錯了，沒記到"),
+        ])
+        self.state.llm_api.llm_apis = [fail_client]
+        r_fail = await self.state.llm_api.llm_api_v6(
+            [{"role": "user", "content": "hi"}], "sys", self.shilian,
+            tools=tools, tool_executor=plain_fail, moderate=False, inline_tools=frozenset({"remember"}),
+        )
+        self.assertEqual(r_fail._code, 200)
+        self.assertEqual(r_fail.response_text, "剛剛工具出錯了，沒記到")
+        self.assertEqual(len(fail_client.completions.calls), 2)
+        self.assertEqual(self._tool_messages(fail_client.completions.calls[1]), ["工具執行失敗：boom"])
 
     async def test_colliding_tags_require_unique_full_label(self):
         people = [UserDict(101, "first", "甲"), UserDict(202, "second", "乙")]
@@ -288,22 +492,30 @@ class TestMultiSpeakerTurn(unittest.IsolatedAsyncioTestCase):
                 if about == "甲#abcdef01":
                     people[1].preferred_name = "甲"
                 content = build_batch([_item(p.uid, p.effective_name, "早") for p in people]).content
-                client = FakeClient([_resp(content="收到", tool_calls=[
-                    _tool_call("c1", "remember", {"content": "訂票", "about": about})])])
+                script = [_resp(content="收到", tool_calls=[_tool_call("c1", "remember", {"content": "訂票", "about": about})])]
+                if about != "乙#abcdef01":
+                    script.append(_resp(content="請確認是哪一位"))
+                client = FakeClient(script)
                 self.state.llm_api.llm_apis = [client]
                 response = await self.state.chat(self.persona, people[0], content, participants=people)
                 self.assertEqual(response._code, 200)
                 notes = self.db.list_memory_notes(self.persona.uid)
                 if about == "乙#abcdef01":
+                    self.assertEqual(len(client.completions.calls), 1)
                     self.assertEqual([n.user_uid for n in notes], [202])
                     self.state.goback(self.persona.uid)
                 else:
+                    self.assertEqual(len(client.completions.calls), 2)
+                    tool_msgs = self._tool_messages(client.completions.calls[1])
+                    self.assertEqual(len(tool_msgs), 1)
                     self.assertIn("未記下", response.tool_log[0][2])
+                    self.assertIn("未記下", tool_msgs[0])
                     self.assertEqual(notes, [])
 
     async def test_omitted_blank_and_unknown_about_default_to_first_speaker(self):
         for about in (None, "  ", "路人"):
-            await self._remember_turn(about)
+            _, client = await self._remember_turn(about)
+            self.assertEqual(len(client.completions.calls), 1)
             self.assertEqual([n.user_uid for n in self.db.list_memory_notes(self.persona.uid)], [101])
             self.state.goback(self.persona.uid)
 
