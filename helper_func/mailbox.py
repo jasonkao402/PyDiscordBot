@@ -26,10 +26,11 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from config_loader import cfg
+from helper_func.utilFunc import speaker_labels
 from persona_db.ChatFlowRepository import REPLY_PASSIVE
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
 
     from persona_db.ChatFlowRepository import MailItem
     from persona_db.PersonaDatabase import PersonaDatabase
@@ -88,13 +89,16 @@ class Batch:
         return len(self.speakers) > 1
 
 
-def build_batch(items: Sequence[MailItem]) -> Batch:
+def build_batch(items: Sequence[MailItem], *, display_names: Mapping[int, str] | None = None) -> Batch:
     speakers: dict[int, Speaker] = {}
+    overrides = display_names or {}
     for item in items:
-        speakers.setdefault(item.user_uid, Speaker(item.user_uid, item.user_name, item.display_name))
-    texts = [(item.display_name, item.content.strip() or "（傳了一張圖片）") for item in items]
+        name = overrides.get(item.user_uid, item.display_name)
+        speakers.setdefault(item.user_uid, Speaker(item.user_uid, item.user_name, name))
+    texts = [(item.user_uid, item.content.strip() or "（傳了一張圖片）") for item in items]
     if len(speakers) > 1:
-        content = "\n".join(f"{name} said {text}" for name, text in texts)
+        labels = speaker_labels({uid: s.display_name for uid, s in speakers.items()}, persona_uid=items[0].persona_uid)
+        content = "\n".join(f"{labels[uid]} said {text}" for uid, text in texts)
     else:
         content = "\n".join(text for _, text in texts)
     image = next((item.image_url for item in reversed(items) if item.image_url), None)

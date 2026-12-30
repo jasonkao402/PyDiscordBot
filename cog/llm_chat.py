@@ -42,8 +42,8 @@ def turn_debug_lines(persona_name: str, jump_url: str, response: TrimedResponse,
         lines.append(f"-# {persona_name} {jump_url}")
         lines.extend(f"-# 🔎 {name}({', '.join(f'{k}={v!r}' for k, v in args.items())}) → {result[:120]!r}"
                      for name, args, result in response.tool_log)
-        lines.append("-# Token usage: " + ", ".join(f"{k}={v}" for k, v in response.token_usage.items()))
-        lines.append(f"-# 📊 {usage_brief()}")
+        lines.extend(("-# Token usage: " + ", ".join(f"{k}={v}" for k, v in response.token_usage.items()),
+                      f"-# 📊 {usage_brief()}"))
     lines.extend(alerts)
     return lines
 
@@ -240,10 +240,16 @@ class LLMChatCog(commands.Cog):
         if persona is None or channel is None:
             print(f"[mailbox] dropping {len(items)} item(s): persona #{persona_uid} or channel {channel_id} is gone")
             return
-        batch = build_batch(items)
-        people = [self.discord_user_cache.get(s.uid) or UserDict(uid=s.uid, name=s.user_name, preferred_name=s.display_name)
-                  for s in batch.speakers]
-        image_b64, image_mime = await download_image(batch.image_url) if batch.image_url else (None, "image/jpeg")
+        # Finish I/O before taking the name snapshot: /setname may run while we wait.
+        image_url = next((item.image_url for item in reversed(items) if item.image_url), None)
+        image_b64, image_mime = await download_image(image_url) if image_url else (None, "image/jpeg")
+        by_uid: dict[int, UserDict] = {}
+        for item in items:
+            uid = item.user_uid
+            if uid not in by_uid:
+                by_uid[uid] = self.discord_user_cache.get(uid) or UserDict(uid, item.user_name, item.display_name)
+        people = list(by_uid.values())
+        batch = build_batch(items, display_names={p.uid: p.effective_name for p in people})
         mentions = " ".join(f"<@{p.uid}>" for p in people) if batch.multi_speaker else ""
         await self._run_persona_chat(channel, people[0], batch.content, image_b64=image_b64, image_mime=image_mime,
                                      persona=persona, participants=people, mention_line=mentions)

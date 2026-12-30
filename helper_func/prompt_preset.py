@@ -19,7 +19,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 from config_loader import cfg
-from helper_func.utilFunc import TWTZ, VOLATILE_PLACEHOLDERS, PlaceholderReplacer
+from helper_func.utilFunc import TWTZ, VOLATILE_PLACEHOLDERS, PlaceholderReplacer, speaker_labels
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -37,18 +37,30 @@ class PromptLayout:
     depth0: str  # volatile block for the latest user message
 
 
-def default_depth0(user_dict: UserDict, participants: Sequence[UserDict] = ()) -> str:
+def default_depth0(user_dict: UserDict, participants: Sequence[UserDict] = (), *,
+                   labels: dict[int, str] | None = None) -> str:
     """Time and speaker(s). A mailbox batch with several speakers lists them all, in order."""
     people = list(participants) or [user_dict]
+    if labels is None:
+        labels = {p.uid: p.effective_name for p in people}
     now = f"現在時間：{datetime.now(TWTZ).strftime('%Y/%m/%d %H:%M %a')}"
     if len(people) > 1:
-        lines = [now, f"這次有好幾個人說話（依序）：{'、'.join(p.effective_name for p in people)}；回覆時照顧到每個人"]
+        lines = [now, f"這次有好幾個人說話（依序）：{'、'.join(labels[p.uid] for p in people)}；回覆時照顧到每個人"]
     else:
         lines = [now, f"正在說話的人：{user_dict.effective_name}"]
     for person in people:
         if person.descr:  # labelled, or the model notes it again every turn as if it were news
-            lines.append(f"{person.effective_name} 的自我介紹（本人設定，每輪都會附上，不用記成筆記）：{person.descr}")
+            lines.append(f"{labels[person.uid]} 的自我介紹（本人設定，每輪都會附上，不用記成筆記）：{person.descr}")
     return "\n".join(lines)
+
+
+def _now_block(persona: Persona, user_dict: UserDict, participants: Sequence[UserDict],
+               replacer: PlaceholderReplacer) -> str:
+    template = cfg("prompt_preset", "depth0", "") or ""
+    if template.strip():
+        return replacer.replace_placeholders(template).strip()
+    labels = speaker_labels({p.uid: p.effective_name for p in participants or [user_dict]}, persona_uid=persona.uid)
+    return default_depth0(user_dict, participants, labels=labels)
 
 
 def volatile_placeholders(text: str) -> list[str]:
@@ -83,8 +95,7 @@ def build_layout_segments(
     if memory_index and memory_index.strip():
         system_segments.append({"tag": "memory_index", "label": "記憶索引 + 記憶使用規則", "content": memory_index.strip()})
 
-    template = cfg("prompt_preset", "depth0", "") or ""
-    now_block = replacer.replace_placeholders(template).strip() if template.strip() else default_depth0(user_dict, participants)
+    now_block = _now_block(persona, user_dict, participants, replacer)
     depth0_segments: list[dict[str, str]] = [
         {"tag": "prompt_preset.depth0", "label": "prompt_preset · depth0（<當下>）", "content": f"<當下>\n{now_block}\n</當下>"},
     ]
@@ -115,7 +126,6 @@ def build_layout(
     if memory_index:
         system = f"{system}\n\n{memory_index}" if system else memory_index
 
-    template = cfg("prompt_preset", "depth0", "") or ""
-    now_block = replacer.replace_placeholders(template).strip() if template.strip() else default_depth0(user_dict, participants)
+    now_block = _now_block(persona, user_dict, participants, replacer)
     depth0_parts = [f"<當下>\n{now_block}\n</當下>", speaker_memory, retrieved]
     return PromptLayout(system=system, depth0="\n".join(part for part in depth0_parts if part))
