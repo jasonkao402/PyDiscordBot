@@ -307,7 +307,7 @@ Besides chatting, you can type these commands:
 | `[Jev] disabled` / `Jev analyze_turn skipped` | Harmless if you don't use Jev; set `use_jev = false`. A `415` error from a local Jev server means request compression: leave `compression` unset for local servers. |
 | A new feature does nothing after an update | Its config section is probably missing: run `uv run python -m scripts.check_config`. |
 | The milestone board doesn't change | Look for `[milestones]` lines in the console: they name the missing setting or permission, and say why a message was skipped. |
-| Replies feel slow | That's the 6-second moderation wait (see [Moderation](#moderation-web-page)). |
+| Replies feel slow | That's the 6-second moderation wait when a browser tab is connected to `/ws` (see [Dashboard & Memory Editor](#dashboard--memory-editor-run_webuipy-httplocalhost8070)). |
 | A persona "forgot" something | Check `/mymemory` or `/memorypage`, run `/memo`, and look at the dream report in the debug channel. |
 
 ---
@@ -340,8 +340,7 @@ Run everything from the repository root: `config/config.toml` and the default da
 | `helper_func/moderation.py` | Moderation queue (`PendingMessageManager`; the process-wide `pending_manager` is installed by each entry point) |
 | `persona_db/` | SQLite repositories and schema migrations (`DDL.txt` documents the schema) |
 | `webui/` | Dashboard: FastAPI app (`app.py`), standalone `store.py`, `/internal/*` bridge (`internal.py`), live websocket + moderation, `/api/traces`, `/api/health`, `/api/memory` (pages/notes/transcripts/persona editor + prompt preview), `/api/feeds` (RSS items), `/api/milestones` (read-only), static page (`static/`, no build step) |
-| `tests/` | Offline unit tests (`test_memory.py`, `test_db.py`, `test_webui.py`, `test_webui_pages.py`, `test_rss.py`, `test_mailbox.py`, `test_proactive.py`, `test_eval_dedupe.py`, `test_milestones.py`) plus `fake_config.py` (fake LLM provider) and `fake_llm.py` (scripted fake OpenAI client) |
-| `scripts/qa/` | QA console: `python -m scripts.qa`, http://localhost:8090 (persistent real dashboard on `--dashboard-port`, default `port + 1`). Modular scenario auto-discovery (`scripts/qa/scenarios/*.py`), explicit `FakeLoop` stand-ins, `httpx` + fake DNS outbound guard, simulated clock, and task-card verdict recording (`<!-- qa: id -->`) |
+| `tests/` | Offline unit tests (`test_memory.py`, `test_db.py`, `test_webui.py`, `test_webui_pages.py`, `test_rss.py`, `test_mailbox.py`, `test_proactive.py`, `test_eval_dedupe.py`, `test_milestones.py`, `test_chat_cog_integration.py`) plus `fake_config.py` (fake LLM provider) and `fake_llm.py` (scripted fake OpenAI client) |
 | `scripts/` | Hand-run CLIs: `seed_test_persona.py` (test data), `headless_runner.py` (terminal chat), `webui_dev.py` (dashboard on synthetic data, port 8071), `page_shots.py` (dashboard screenshots and layout check, dev container only), `backfill_memory_pages.py` (history backfill), `provider_probe.py` (provider/model feature survey), `eval_dedupe.py` · `build_dedupe_set.py` (measure the note dedupe thresholds; labeled pairs in `data/`), `jev_scoring.py` · `jev_postprocess.py` (Jev analysis), `peek_screen/` (OBS frame-grid service), `migrate_shared_page.py` (one-time split of old shared pages into the two parts), `stress_shared_dream.py` (shared-page dreaming on synthetic data), `check_config.py` (key-tree diff of `config.toml` against the example, no values shown) |
 | `docs/` | Developer notes |
 | `output/` | Script outputs (gitignored) |

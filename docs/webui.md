@@ -2,13 +2,13 @@
 
 [回知識索引](../KNOWLEDGE_TRANSFER.md) · 前端與端點安全規則以 [AGENTS.md](../AGENTS.md) 為準。
 
-## 先分清三個入口
+## 兩個現行入口（另附已退役紀錄）
 
 | 入口 | 用途 |
 |---|---|
 | [run_webui.py](../run_webui.py) 預設 8070 | 獨立儀表板。可單獨查看和編輯資料。 |
 | [webui_dev.py](../scripts/webui_dev.py) 預設 8071 | 用合成資料、假模型和真實聊天路徑預覽儀表板。從[隔離環境](verification.md)啟動。 |
-| [QA 測試台](qa-retirement.md) 預設 8090 | 情境快轉及驗收控制台，已決定退役。移除範圍不含上面兩項。 |
+| [QA 測試台](qa-retirement.md)（預設 8090，已退役） | 舊情境快轉及驗收控制台，已於 T013 移除；保留連結供查閱歷史紀錄。上面兩項保留。 |
 
 [setup_bot.py](../setup_bot.py) 只跑 Discord。Bot 與儀表板透過 SQLite WAL 共用資料，Bot 主動用 localhost HTTP 傳送待審訊息、trace 和狀態，不嵌入 Uvicorn。獨立程序透過 [MemoryStore](../webui/store.py) 操作資料，啟動匯入不能依賴 Bot 模組或設定檔。需要 Discord 的 helper 放在 [discord_util.py](../helper_func/discord_util.py)，避免讓共用的 utilFunc 引入 Discord。
 
