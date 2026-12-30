@@ -21,16 +21,14 @@ logger = logging.getLogger(__name__)
 TWTZ = timezone(timedelta(hours=8))
 
 def speaker_labels(names: Mapping[int, str], *, persona_uid: int) -> dict[int, str]:
-    """Use the shortest common even width that makes every speaker tag unique in this batch."""
+    """Keep the same tag across batches, including when another speaker shares its prefix."""
     if len(names) < 2:
         return dict(names)
-    digests = {uid: hashlib.blake2s(f"{persona_uid}:{uid}".encode(), digest_size=8).hexdigest()
-               for uid in names}
-    for width in range(4, 17, 2):
-        if len({digest[:width] for digest in digests.values()}) == len(names):
-            return {uid: f"{name}#{digests[uid][:width]}" for uid, name in names.items()}
-    message = "Cannot distinguish speakers with the full 64-bit digest"
-    raise ValueError(message)
+    labels = {}
+    for uid, name in names.items():
+        digest = hashlib.blake2s(f"{persona_uid}:{uid}".encode(), digest_size=8).hexdigest()
+        labels[uid] = f"{name}#{digest[:8]}"
+    return labels
 
 
 def clamp(n: float, minn: float = 0, maxn: float = 100) -> float:

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from time import time_ns
@@ -92,7 +93,7 @@ MEMORY_TOOLS: list[dict] = [
                 "type": "object",
                 "properties": {
                     "content": {"type": "string", "description": "要記住的事，寫清楚是誰、什麼事、什麼時候"},
-                    "about": {"type": "string", "description": "填對話中的名字，同名時請填完整標記（如小明#a3f9）。不填就是第一個說話的人"},
+                    "about": {"type": "string", "description": "填對話中的名字，同名時請填完整標記（如小明#475c4e36）。不填就是第一個說話的人"},
                 },
                 "required": ["content"],
             },
@@ -161,19 +162,33 @@ class _ToolSession:
     def _about(self, name: object) -> UserDict | str:
         """Resolve a speaker or return a clarification for the model before buffering anything."""
         wanted = str(name or "").strip().casefold()
-        if not wanted or len(self.labels) == 1:
+        if not wanted:
             return self.people[0]
-        for person in self.people:
-            label = self.labels[person.uid].strip().casefold()
-            tag = label.rsplit("#", 1)[1]
-            if wanted in {label, f"#{tag}", tag}:
-                return person
-        matches = {p.uid: p for p in self.people
-                   if wanted in {p.effective_name.strip().casefold(), p.name.strip().casefold()}}
+
+        # A tag alone can collide even when the full labels differ. Never pick the first hit.
+        matches = {}
+        if len(self.labels) > 1:
+            for person in self.people:
+                label = self.labels[person.uid].strip().casefold()
+                tag = label.rsplit("#", 1)[1]
+                if wanted in {label, f"#{tag}", tag}:
+                    matches[person.uid] = person
+        if not matches:
+            matches = {p.uid: p for p in self.people
+                       if wanted in {p.effective_name.strip().casefold(), p.name.strip().casefold()}}
+        if len(matches) == 1:
+            return next(iter(matches.values()))
         if len(matches) > 1:
-            choices = "、".join(self.labels[uid] for uid in matches)
-            return f"這輪有多位符合此名稱的人，無法確定要記給誰。請在 about 明確填寫標記：{choices}。"
-        return next(iter(matches.values()), self.people[0])
+            choices = [self.labels[uid] for uid in matches]
+            if len({label.strip().casefold() for label in choices}) < len(choices):
+                return "這輪有重複的完整標記，未記下。請在 about 填寫能唯一辨識的名字，或請本人單獨發言。"
+            return f"這輪有多位符合的人，未記下。請在 about 填寫完整標記：{'、'.join(choices)}。"
+
+        # Replayed history may contain obsolete short tags, even on a single-speaker turn.
+        mistyped_tag = len(wanted) == 8 and len(re.findall(r"[0-9a-f]", wanted)) == 7
+        if "#" in wanted or "＃" in wanted or mistyped_tag or re.fullmatch(r"[0-9a-f]{4,}", wanted):
+            return f"這輪找不到這個標記，未記下。請在 about 填寫本輪的名字或完整標記：{'、'.join(self.labels.values())}。"
+        return self.people[0]
 
     async def __call__(self, name: str, args: dict) -> str:
         if name == "search_memory":

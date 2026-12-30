@@ -9,7 +9,7 @@ import asyncio
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from tests import fake_config
 
@@ -49,18 +49,20 @@ class TestBatchShape(unittest.TestCase):
     def test_several_speakers_keep_first_come_first_served_order(self):
         batch = build_batch([_item(6, "園崎信", "早"), _item(5, "石蓮", "早安"), _item(6, "園崎信", "今天打副本？")])
         self.assertEqual([s.uid for s in batch.speakers], [6, 5])  # the first sender owns the turn
-        self.assertEqual(batch.content, "園崎信#0f13 said 早\n石蓮#c850 said 早安\n園崎信#0f13 said 今天打副本？")
+        self.assertEqual(batch.content, "園崎信#0f1373b8 said 早\n石蓮#c850da22 said 早安\n園崎信#0f1373b8 said 今天打副本？")
 
     def test_same_names_keep_tags_across_turns_and_order(self):
         items = [_item(101, "小明", "早安"), _item(202, "小明", "請記住我週五要去看牙醫")]
-        lines = ["小明#475c said 早安", "小明#6a44 said 請記住我週五要去看牙醫"]
+        lines = ["小明#475c4e36 said 早安", "小明#6a44b07c said 請記住我週五要去看牙醫"]
         self.assertEqual(build_batch(items).content, "\n".join(lines))
         self.assertEqual(build_batch(items[::-1]).content, "\n".join(lines[::-1]))
         self.assertEqual(build_batch(items).content, "\n".join(lines))
 
-    def test_shared_four_hex_prefix_extends_all_tags(self):
-        items = [_item(198, "甲", "a"), _item(224, "乙", "b"), _item(5, "丙", "c")]
-        self.assertEqual(build_batch(items).content, "甲#c3445a said a\n乙#c3442f said b\n丙#c850da said c")
+    def test_shared_prefix_never_changes_tags_as_speakers_join_and_leave(self):
+        items = [_item(198, "甲", "a"), _item(5, "丙", "c"), _item(224, "乙", "b")]
+        lines = ["甲#c3445a85 said a", "丙#c850da22 said c", "乙#c3442f74 said b"]
+        for size in (2, 3, 2):
+            self.assertEqual(build_batch(items[:size]).content, "\n".join(lines[:size]))
 
     def test_deadlines(self):
         self.assertEqual(flush_deadline(REPLY_REACTIVE, now=10, first_seen=10, count=1, timing=FAST,
@@ -168,10 +170,10 @@ class TestMultiSpeakerTurn(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response._code, 200, response.response_text)
 
         sent = next(m["content"] for m in reversed(client.completions.calls[0]["messages"]) if m["role"] == "user")
-        self.assertIn("這次有好幾個人說話（依序）：石蓮#c850、園崎信#0f13", sent)
-        self.assertIn("<關於石蓮#c850的記憶>", sent)
-        self.assertIn("<關於園崎信#0f13的記憶>", sent)
-        self.assertTrue(sent.endswith("石蓮#c850 said 早\n園崎信#0f13 said 我下週要交稿"))  # no extra "石蓮 said" prefix
+        self.assertIn("這次有好幾個人說話（依序）：石蓮#c850da22、園崎信#0f1373b8", sent)
+        self.assertIn("<關於石蓮#c850da22的記憶>", sent)
+        self.assertIn("<關於園崎信#0f1373b8的記憶>", sent)
+        self.assertTrue(sent.endswith("石蓮#c850da22 said 早\n園崎信#0f1373b8 said 我下週要交稿"))  # no extra "石蓮 said" prefix
 
         ci = self.db.get_chat_interaction(response.interaction.msg_uid)
         self.assertEqual((ci.user_uid, ci.participant_uids), (5, [5, 6]))
@@ -184,7 +186,7 @@ class TestMultiSpeakerTurn(unittest.IsolatedAsyncioTestCase):
         prompt = dreaming.build_dream_ops_prompt(
             persona_name="哈基亞", pages={}, notes=[], turns=[ci], user_names={5: "石蓮", 6: "園崎信"},
             aliases=dreaming.Aliases.build([5, 6]))
-        self.assertIn("石蓮、園崎信（P1、P2）：石蓮#c850 said 早", prompt)
+        self.assertIn("石蓮、園崎信（P1、P2）：石蓮#c850da22 said 早", prompt)
 
         # /goback reverts the whole batch
         result = self.state.goback(self.persona.uid)
@@ -212,7 +214,7 @@ class TestMultiSpeakerTurn(unittest.IsolatedAsyncioTestCase):
         call = cog._run_persona_chat.call_args
         _, first, content = call.args
         people = call.kwargs["participants"]
-        self.assertEqual(content, "小明#475c said 早安\n小明#6a44 said 請記住我週五要去看牙醫")
+        self.assertEqual(content, "小明#475c4e36 said 早安\n小明#6a44b07c said 請記住我週五要去看牙醫")
         args = {"content": "週五要去看牙醫"}
         if about is not None:
             args["about"] = about
@@ -222,26 +224,26 @@ class TestMultiSpeakerTurn(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response._code, 200, response.response_text)
         sent = next(m["content"] for m in reversed(client.completions.calls[0]["messages"]) if m["role"] == "user")
         self.assertTrue(sent.endswith(content))
-        self.assertIn("（依序）：小明#475c、小明#6a44", sent)
-        self.assertIn("小明#6a44 的自我介紹", sent)
-        self.assertIn("<關於小明#475c的記憶>", sent)
-        self.assertIn("<關於小明#6a44的記憶>", sent)
+        self.assertIn("（依序）：小明#475c4e36、小明#6a44b07c", sent)
+        self.assertIn("小明#6a44b07c 的自我介紹", sent)
+        self.assertIn("<關於小明#475c4e36的記憶>", sent)
+        self.assertIn("<關於小明#6a44b07c的記憶>", sent)
         self.assertNotRegex(sent, r"舊名|private_login|@|P[12]|(?<![0-9])(?:101|202)(?![0-9])")
         _, segments = build_layout_segments(self.persona, first, participants=people)
-        self.assertIn("（依序）：小明#475c、小明#6a44", segments[0]["content"])
+        self.assertIn("（依序）：小明#475c4e36、小明#6a44b07c", segments[0]["content"])
         return response.tool_log[0][2]
 
     async def test_mid_queue_setname_and_full_label_target_second_speaker(self):
-        await self._remember_turn("小明#6a44", rename=True)
+        await self._remember_turn("小明#6a44b07c", rename=True)
         self.assertEqual([(n.user_uid, n.content) for n in self.db.list_memory_notes(self.persona.uid)],
                          [(202, "週五要去看牙醫")])
 
     async def test_short_tag_targets_second_speaker(self):
-        await self._remember_turn("#6a44")
+        await self._remember_turn("#6a44b07c")
         self.assertEqual([n.user_uid for n in self.db.list_memory_notes(self.persona.uid)], [202])
 
     async def test_bare_tag_and_username_match_case_insensitively(self):
-        for about in (" 6A44 ", "PRIVATE_LOGIN"):
+        for about in (" 6A44B07C ", "PRIVATE_LOGIN"):
             await self._remember_turn(about)
             self.assertEqual([n.user_uid for n in self.db.list_memory_notes(self.persona.uid)], [202])
             self.state.goback(self.persona.uid)
@@ -249,7 +251,7 @@ class TestMultiSpeakerTurn(unittest.IsolatedAsyncioTestCase):
     async def test_ambiguous_name_returns_choices_without_writing(self):
         result = await self._remember_turn(" 小明 ")
         self.assertEqual(self.db.list_memory_notes(self.persona.uid), [])
-        for choice in ("小明#475c", "小明#6a44", "about"):
+        for choice in ("小明#475c4e36", "小明#6a44b07c", "about"):
             self.assertIn(choice, result)
 
     async def test_casefolded_display_and_account_name_overlap_is_ambiguous(self):
@@ -259,8 +261,45 @@ class TestMultiSpeakerTurn(unittest.IsolatedAsyncioTestCase):
         self.state.llm_api.llm_apis = [client]
         response = await self.state.chat(self.persona, people[0], "訂票", participants=people)
         self.assertEqual(self.db.list_memory_notes(self.persona.uid), [])
-        self.assertIn(" Alex #475c", response.tool_log[0][2])
-        self.assertIn("乙#6a44", response.tool_log[0][2])
+        self.assertIn(" Alex #475c4e36", response.tool_log[0][2])
+        self.assertIn("乙#6a44b07c", response.tool_log[0][2])
+
+    async def test_stale_and_mistyped_tags_never_default_to_first(self):
+        for about in ("小明#6a44", "#6a44b0", "6a44", "6a44b07d", "6a44b07x", "小明#6a44b07x", "舊名#6a44b07c"):
+            with self.subTest(about=about):
+                result = await self._remember_turn(about)
+                self.assertIn("未記下", result)
+                self.assertIn("小明#6a44b07c", result)
+                self.assertEqual(self.db.list_memory_notes(self.persona.uid), [])
+
+    async def test_single_speaker_cannot_inherit_a_stale_tag(self):
+        client = FakeClient([_resp(content="請確認", tool_calls=[
+            _tool_call("c1", "remember", {"content": "訂票", "about": "園崎信#0f1373b8"})])])
+        self.state.llm_api.llm_apis = [client]
+        response = await self.state.chat(self.persona, self.shilian, "訂票")
+        self.assertIn("未記下", response.tool_log[0][2])
+        self.assertEqual(self.db.list_memory_notes(self.persona.uid), [])
+
+    async def test_colliding_tags_require_unique_full_label(self):
+        people = [UserDict(101, "first", "甲"), UserDict(202, "second", "乙")]
+        for about in ("#abcdef01", "abcdef01", "乙#abcdef01", "甲#abcdef01"):
+            with self.subTest(about=about), patch("helper_func.utilFunc.hashlib.blake2s") as digest:
+                digest.return_value.hexdigest.return_value = "abcdef0123456789"
+                if about == "甲#abcdef01":
+                    people[1].preferred_name = "甲"
+                content = build_batch([_item(p.uid, p.effective_name, "早") for p in people]).content
+                client = FakeClient([_resp(content="收到", tool_calls=[
+                    _tool_call("c1", "remember", {"content": "訂票", "about": about})])])
+                self.state.llm_api.llm_apis = [client]
+                response = await self.state.chat(self.persona, people[0], content, participants=people)
+                self.assertEqual(response._code, 200)
+                notes = self.db.list_memory_notes(self.persona.uid)
+                if about == "乙#abcdef01":
+                    self.assertEqual([n.user_uid for n in notes], [202])
+                    self.state.goback(self.persona.uid)
+                else:
+                    self.assertIn("未記下", response.tool_log[0][2])
+                    self.assertEqual(notes, [])
 
     async def test_omitted_blank_and_unknown_about_default_to_first_speaker(self):
         for about in (None, "  ", "路人"):
