@@ -50,7 +50,7 @@ from helper_func.memory_page_format import (
 from helper_func.prompt_preset import PromptLayout, build_layout, volatile_placeholders
 from helper_func.rss_feed import feeds_for_persona
 from helper_func.turn_trace import TraceRecorder, outcome
-from helper_func.utilFunc import TWTZ, speaker_labels
+from helper_func.utilFunc import TWTZ, speaker_labels, speaker_tag
 from persona_db.DatabaseModels import NOTE_PENDING, SHARED_ARCHIVE_SUBJECT, SHARED_SUBJECT, user_subject
 from persona_db.DedupeLogRepository import STAGE_BELOW, STAGE_EXACT, STAGE_JEV, STAGE_JEV_ERROR, STAGE_LEXICAL
 from persona_db.PersonaDatabase import DB_DEFAULT_PATH, PageConflictError, PersonaDatabase
@@ -158,6 +158,12 @@ class _ToolSession:
         self.ctx, self.persona, self.people = ctx, persona, list(people)
         self.labels = speaker_labels({p.uid: p.effective_name for p in self.people}, persona_uid=persona.uid)
         self.notes: list[tuple[str, UserDict]] = []
+        self._needs_followup = False
+
+    def consume_followup(self) -> bool:
+        """Return whether a tool rejected input and needs the model to retry, then clear the flag."""
+        needs_followup, self._needs_followup = self._needs_followup, False
+        return needs_followup
 
     def _about(self, name: object) -> UserDict | str:
         """Resolve a speaker or return a clarification for the model before buffering anything."""
@@ -167,12 +173,11 @@ class _ToolSession:
 
         # A tag alone can collide even when the full labels differ. Never pick the first hit.
         matches = {}
-        if len(self.labels) > 1:
-            for person in self.people:
-                label = self.labels[person.uid].strip().casefold()
-                tag = label.rsplit("#", 1)[1]
-                if wanted in {label, f"#{tag}", tag}:
-                    matches[person.uid] = person
+        for person in self.people:
+            tag = speaker_tag(self.persona.uid, person.uid)
+            label = f"{person.effective_name}#{tag}".strip().casefold()
+            if wanted in {label, f"#{tag}", tag}:
+                matches[person.uid] = person
         if not matches:
             matches = {p.uid: p for p in self.people
                        if wanted in {p.effective_name.strip().casefold(), p.name.strip().casefold()}}
@@ -202,6 +207,7 @@ class _ToolSession:
                 return "（沒有內容可以記）"
             person = self._about(args.get("about"))
             if isinstance(person, str):
+                self._needs_followup = True
                 return person
             buffered = [note for note, _ in self.notes]
             if known_in := await self.ctx.already_known(self.persona, person, content, buffered):

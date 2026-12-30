@@ -20,15 +20,16 @@ logger = logging.getLogger(__name__)
 
 TWTZ = timezone(timedelta(hours=8))
 
+def speaker_tag(persona_uid: int, user_uid: int) -> str:
+    """Stable 8-hex-char tag for one (persona, speaker) pair across batches."""
+    return hashlib.blake2s(f"{persona_uid}:{user_uid}".encode(), digest_size=8).hexdigest()[:8]
+
+
 def speaker_labels(names: Mapping[int, str], *, persona_uid: int) -> dict[int, str]:
     """Keep the same tag across batches, including when another speaker shares its prefix."""
     if len(names) < 2:
         return dict(names)
-    labels = {}
-    for uid, name in names.items():
-        digest = hashlib.blake2s(f"{persona_uid}:{uid}".encode(), digest_size=8).hexdigest()
-        labels[uid] = f"{name}#{digest[:8]}"
-    return labels
+    return {uid: f"{name}#{speaker_tag(persona_uid, uid)}" for uid, name in names.items()}
 
 
 def clamp(n: float, minn: float = 0, maxn: float = 100) -> float:

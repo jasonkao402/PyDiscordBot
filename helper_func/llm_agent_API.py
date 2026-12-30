@@ -434,6 +434,7 @@ class LLMAPI:
             if getattr(message, "reasoning_content", None):
                 assistant_msg["reasoning_content"] = message.reasoning_content
             message_list.append(assistant_msg)
+            tool_failed = False
             for tc in tool_calls:
                 try:
                     args = json.loads(tc.function.arguments or "{}")
@@ -446,11 +447,16 @@ class LLMAPI:
                 try:
                     result = await tool_executor(tc.function.name, args)
                 except Exception as e:
+                    tool_failed = True
                     result = f"工具執行失敗：{e}"
                 if trace:
                     trace.add_tool_call(tc.function.name, args, result)  # in full; tool_log is the Discord preview
                 tool_log.append((tc.function.name, args, result[:300]))
                 message_list.append({"role": "tool", "tool_call_id": tc.id, "content": result})
+            consume_followup = getattr(tool_executor, "consume_followup", None)
+            needs_followup = bool(consume_followup()) if callable(consume_followup) else False
+            if tool_failed or needs_followup:
+                answered_inline = False
             if answered_inline:
                 content = message.content or ""
                 break
