@@ -11,6 +11,8 @@
 
 一批是一輪。第一位發言者是 `user_uid`，多人時 `participant_uids` 保存成員，`user_prompt` 已標記每人的發言。用 [ChatInteraction.raw_prompt](../persona_db/DatabaseModels.py) 判斷是否需再加名字，歷史、搜尋、做夢和提示詞預覽要一致。所有發言者平分 depth 0 的頁面預算，`remember(about=...)` 指定筆記歸屬，`/goback` 回溯整批。角色共用 session，所以批次和鎖的粒度不同。
 
+**筆記歸屬（2026-12-31，`90a5f07`）**　只有一人時也接受本人的「名稱#短碼」、`#短碼` 或裸短碼。過期或打錯的短碼不能自動改記給第一人。同名時若無法唯一辨識，工具會列出候選人，讓模型[再確認一次](memory_eli5.md)。見 [歸屬判斷](../helper_func/chat_context_manager.py) 和 [回歸測試](../tests/test_mailbox.py)。
+
 私訊頻道可能不在快取。`LLMChatCog._channel` 先查快取再 `fetch_channel`。混合指令用 `commands.check`，純斜線指令用 `app_commands.check`，見 [discord_util.py](../helper_func/discord_util.py)。
 
 ## 主動訊息

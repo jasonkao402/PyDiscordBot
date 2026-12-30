@@ -1,4 +1,8 @@
-## ELI5：為什麼一輪對話會是 1、2 或 3 次 request？
+# 為什麼一輪對話會是 1、2 或 3 次 request？
+
+[回知識索引](../KNOWLEDGE_TRANSFER.md) · [工具輪次](prompt-and-models.md) · [測試案例](../tests/test_mailbox.py)
+
+以下假設開啟 `remember_inline`，最多執行兩輪工具。數的是模型請求，和使用者看到幾則回覆無關。
 
 > 把角色想成咖啡廳店長小橘，每個 **request** 就是她「開口跟大腦（LLM）講一次話」。大腦每次只能做一件事：直接回答，或是「叫小橘去倉庫拿東西」。拿回來之後，得再講一次話，大腦才看得到拿回來的東西。
 >
@@ -6,7 +10,8 @@
 > - 「今天一樣來杯美式」→ 大腦直接回答。
 > - 「記住喔，我下週六要去看演唱會」→ 大腦一邊說「好～記下來了！」，一邊叫小橘寫便條（`remember`）。便條寫完只會回一句「已記下」，大腦根本不用看，所以話說完就結束了。這就是新的 **remember 不等結果**。
 >
-> **2 次：要先去倉庫拿東西才答得出來**
+> **2 次：要再看一次工具結果，或補上回話**
+> - 兩個人都叫小明。①大腦說「記住了」卻只寫「小明」，工具退回兩個候選人。②大腦補上正確短碼，這次才寫入。小橘不用再問使用者一次。
 > - 「小明對什麼過敏？」→ ①大腦：去倉庫找「芒果 過敏」 ②大腦看到找回來的資料，回答。
 > - 「我明天考試記住喔！我之前說過要考什麼？」→ ①大腦**同時**說「去找考試的紀錄」**和**「寫張便條」，這是 **parallel**，兩件事一趟跑完 ②看完資料後回答。
 > - 只叫小橘寫便條、自己卻什麼都沒說 → 還得再問一次大腦「那你要說什麼？」，所以是 2 次。
@@ -20,7 +25,8 @@
 | 情境 | 以前 | 現在 | 對應測試 |
 |---|---|---|---|
 | 閒聊，不用工具 | 1 | 1 | `test_no_tool_call_is_one_request` |
-| 記筆記，同時有回話 | 2 | **1** | `test_reply_text_with_only_remember_is_one_request` |
+| 歸屬明確，記筆記時有回話 | 2 | **1** | `test_reply_text_with_only_remember_is_one_request` |
+| 同名，第二次才指定對的人 | — | 2 | `test_inline_remember_clarification_retries_and_writes_on_second_round` |
 | 記筆記，但沒有回話 | 2 | 2 | `test_remember_without_reply_text_is_two_requests` |
 | 查記憶 | 2 | 2 | `test_tool_round_is_traced_in_full` |
 | 查記憶＋記筆記（互不相干） | 2 或 3（看模型有沒有分兩趟） | **2** | `test_search_and_remember_in_one_response_are_two_requests` |
