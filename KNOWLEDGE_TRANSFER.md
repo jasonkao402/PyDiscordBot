@@ -7,7 +7,7 @@
 | 要處理的問題 | 先讀 |
 |---|---|
 | 接手任務、隔離測試、Ruff 輸出、Dev Container | [協作與驗證](docs/verification.md) |
-| Discord 收件、多人合併、主動訊息、RSS、私訊 | [對話與排程](docs/conversation.md) |
+| Discord 收件、多人合併、主動訊息、RSS、私訊 | [對話與排程](docs/conversation.md) · [發言者短碼實驗](docs/speaker-id-experiment.md) |
 | 模型路由、提示詞快取、工具輪次、用量 | [提示詞與模型](docs/prompt-and-models.md) · [請求次數範例](docs/memory_eli5.md) |
 | 記憶儲存、做夢、共用頁、回溯與清除 | [記憶與整理](docs/memory.md) |
 | 搜尋品質、重複筆記、Jev 門檻和實驗數據 | [檢索與去重](docs/retrieval.md) |
