@@ -10,6 +10,7 @@ import unittest
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 from tests import fake_config
 
@@ -182,13 +183,17 @@ class TestRunner(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.db.get_proactive_state(5, self.pid).ignored, 0)  # a SKIP is not a try
         self.assertEqual(await self.runner.tick(), [f"5@{self.pid}: no reason"])  # no LLM call without a reason
 
-    async def test_a_failed_send_reverts_the_turn(self):
+    async def test_a_failed_send_never_commits_or_reverts_the_turn(self):
         self._client("明天加油！")
         self.fail_send = True
-        outcome = await self.runner.tick()
-        self.assertTrue(outcome[0].endswith("failed to send: RuntimeError('missing permissions')"), outcome)
+        with patch.object(self.state, "goback") as goback:
+            outcome = await self.runner.tick()
+            goback.assert_not_called()
+        self.assertEqual(outcome, [f"5@{self.pid}: failed to send: RuntimeError('missing permissions')"])
         self.assertEqual(self.state.llm_api.inspect_memory(self.pid), [])
-        self.assertIsNone(self.db.get_proactive_state(5, self.pid).pending_since)
+        self.assertEqual(self.db.list_chat_interactions_for_persona(self.pid), [])
+        st = self.db.get_proactive_state(5, self.pid)
+        self.assertEqual((st.pending_since, st.pending_msg_uid, st.last_sent_at), (None, None, None))
 
     async def test_both_switches_are_needed(self):
         self.db.set_proactive_opt_in(5, False)

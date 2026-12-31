@@ -117,6 +117,7 @@ class Mailbox:
         self._first_seen: dict[Key, float] = {}
         self._passive_deadline: dict[Key, float] = {}
         self._locks: dict[int, asyncio.Lock] = {}
+        self._closed = False
 
     def lock(self, persona_uid: int) -> asyncio.Lock:
         """Serializes every turn of a persona (mailbox flushes, /peek)."""
@@ -140,6 +141,8 @@ class Mailbox:
         return len(self.db.pending_mail(*key))
 
     def _schedule(self, key: Key, *, immediately: bool = False) -> None:
+        if self._closed:
+            return
         loop = asyncio.get_running_loop()
         now = loop.time()
         first = self._first_seen.setdefault(key, now)
@@ -155,16 +158,28 @@ class Mailbox:
 
     async def _wait(self, key: Key, delay: float) -> None:
         await asyncio.sleep(delay)
+        if self._closed:
+            return
         if self._timers.get(key) is asyncio.current_task():
             del self._timers[key]
-        task = asyncio.get_running_loop().create_task(self.flush(key))  # detached: new mail cannot cancel it
-        self._running.add(task)
-        task.add_done_callback(self._running.discard)
+        await self.flush(key)  # no longer a timer, so new mail cannot cancel this batch
 
     async def flush(self, key: Key) -> None:
         """Answer the oldest `max_batch` waiting items of one (persona, channel)."""
+        task = asyncio.current_task()
+        if self._closed or task is None:
+            return
+        self._running.add(task)
+        try:
+            await self._flush_batch(key)
+        finally:
+            self._running.discard(task)
+
+    async def _flush_batch(self, key: Key) -> None:
         persona_uid, channel_id = key
         async with self.lock(persona_uid):
+            if self._closed:
+                return
             self._first_seen.pop(key, None)
             self._passive_deadline.pop(key, None)
             items = self.db.pending_mail(persona_uid, channel_id, limit=self.timing.max_batch)
@@ -174,13 +189,16 @@ class Mailbox:
                 await self.deliver(key, items)
             except Exception:
                 logger.exception("mailbox delivery failed for persona %s in channel %s", persona_uid, channel_id)
-            finally:
-                # answered, failed or rejected: never retried in a loop (a failure is reported where it happened)
-                self.db.mark_mail_processed(item.item_uid for item in items)
-        if self.db.pending_mail(persona_uid, channel_id, limit=1) and key not in self._timers:
+            # CancelledError bypasses this fallback. Only a confirmed first chunk can have marked
+            # a cancelled batch processed. Ordinary failures and rejections must not retry.
+            self.db.mark_mail_processed(item.item_uid for item in items)
+        if not self._closed and key not in self._timers and self.db.pending_mail(persona_uid, channel_id, limit=1):
             self._schedule(key, immediately=len(items) >= self.timing.max_batch)
 
     async def close(self) -> None:
-        for task in [*self._timers.values(), *self._running]:
+        self._closed = True
+        tasks = [*self._timers.values(), *self._running]
+        for task in tasks:
             task.cancel()
         self._timers.clear()
+        await asyncio.gather(*tasks, return_exceptions=True)

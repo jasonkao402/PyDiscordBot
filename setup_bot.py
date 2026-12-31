@@ -119,11 +119,15 @@ class MyBot(commands.Bot):
         traceback.print_exception(type(error), error, error.__traceback__)
 
     async def close(self):
-        if self._chat_state is not None:  # close() can run before setup_hook did (e.g. a failed login)
-            await self._chat_state.cleanup()
-        if self.bridge is not None:
-            await self.bridge.close()
-        await super().close()
+        try:
+            await super().close()  # unload cogs while their clients are still usable
+        finally:
+            try:
+                if self._chat_state is not None:  # setup_hook may never have run
+                    await self._chat_state.cleanup()
+            finally:
+                if self.bridge is not None:
+                    await self.bridge.close()
 
 
 def register_admin_commands(client: MyBot):

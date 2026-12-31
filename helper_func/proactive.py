@@ -19,6 +19,7 @@ or answers SKIP. No reason, no LLM call.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import re
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
@@ -296,13 +297,15 @@ class ProactiveRunner:
         persona_of: Callable[[int], Persona | None],
         user_of: Callable[[int], UserDict | None],
         can_send: Callable[[int], bool],
-        send: Callable[[Persona, UserDict, int, TrimedResponse], Awaitable[None]],
+        send: Callable[..., Awaitable[None]],
         lock: Callable[[int], AbstractAsyncContextManager],
         config: ProactiveConfig | None = None,
         now: Callable[[], datetime] | None = None,
     ):
         self.state, self.db = state, state.db
         self.persona_of, self.user_of, self.can_send, self.send, self.lock = persona_of, user_of, can_send, send, lock
+        # Legacy senders confirm delivery by returning. Never retry a send on TypeError.
+        self._reports_first_chunk = "on_first_chunk" in inspect.signature(send).parameters
         self.config = config or ProactiveConfig.from_config()
         self.now = now or (lambda: datetime.now(tz=TWTZ))
 
@@ -342,19 +345,39 @@ class ProactiveRunner:
         reason = reasons[0]
         self.db.mark_offered(user_uid, persona_uid, [reason.key])  # once, whatever the model answers
         instruction, stored = proactive_prompt(persona.persona_name, user.effective_name, reason)
+        awaiting_first_chunk = False
+
+        async def deliver(response: TrimedResponse, commit: Callable[[], None]) -> None:
+            nonlocal awaiting_first_chunk
+
+            def delivered() -> None:
+                nonlocal awaiting_first_chunk
+                if not awaiting_first_chunk:
+                    return
+                awaiting_first_chunk = False
+                commit()
+                sent_at = self.now()
+                self.db.save_proactive_state(replace(
+                    st, pending_since=_iso(sent_at), pending_msg_uid=response.interaction.msg_uid,
+                    last_sent_at=_iso(sent_at), next_at=_iso(sent_at + timedelta(hours=st.interval_hours))))
+
+            awaiting_first_chunk = True
+            if self._reports_first_chunk:
+                await self.send(persona, user, channel_id, response, on_first_chunk=delivered)
+            else:
+                await self.send(persona, user, channel_id, response)
+            delivered()
+
         async with self.lock(persona_uid):
-            response = await self.state.chat(persona, user, instruction, stored_prompt=stored, proactive=True)
+            try:
+                response = await self.state.chat(persona, user, instruction, stored_prompt=stored,
+                                                 proactive=True, deliver=deliver)
+            except Exception as e:
+                if not awaiting_first_chunk:
+                    raise
+                return f"failed to send: {e!r}"
             if response.skipped:
                 return f"skip ({reason.kind})"
             if response.rejected or response._code != 200 or response.interaction is None:
                 return f"failed: {response.response_text[:80]}"
-            try:
-                await self.send(persona, user, channel_id, response)
-            except Exception as e:  # nothing was posted: the turn must not stay in history
-                self.state.goback(persona_uid)
-                return f"failed to send: {e!r}"
-        sent_at = self.now()
-        self.db.save_proactive_state(replace(
-            st, pending_since=_iso(sent_at), pending_msg_uid=response.interaction.msg_uid,
-            last_sent_at=_iso(sent_at), next_at=_iso(sent_at + timedelta(hours=st.interval_hours))))
         return f"sent ({reason.kind})"

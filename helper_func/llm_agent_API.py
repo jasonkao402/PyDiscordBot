@@ -241,7 +241,7 @@ class LLMAPI:
     # ------------------------------------------------------------------ session memory
 
     def inspect_memory(self, persona_id: int) -> list[ChatInteraction]:
-        return list(self.persona_session_memory[persona_id])
+        return list(self.persona_session_memory.get(persona_id, ()))
 
     def reset_memory(self, persona_id: int):
         self.persona_session_memory.pop(persona_id, None)
@@ -272,6 +272,10 @@ class LLMAPI:
             return removed_interaction
         print(f"No interactions to revert for persona {persona_id}.")
         return None
+
+    def commit_interaction(self, persona_id: int, interaction: ChatInteraction) -> None:
+        """Publish a generated turn to the same session window used by immediate callers."""
+        self._append_session(persona_id, interaction)
 
     def _append_session(self, persona_id: int, interaction: ChatInteraction) -> None:
         mem = self.persona_session_memory[persona_id]
@@ -569,11 +573,12 @@ class LLMAPI:
         inline_tools: frozenset[str] = frozenset(),
         participant_uids: list[int] | None = None,
         proactive: bool = False,
+        commit_session: bool = True,
     ) -> TrimedResponse:
         """Get a response from the LLM for a given persona and user prompt (and message context from recent memory).
 
-        On success the turn is appended to session memory and returned as `response.interaction`;
-        the caller persists that same object, so memory and DB share one msg_uid.
+        On success return `response.interaction` and append it to session memory unless the caller
+        defers that step with `commit_session=False` until delivery.
         `stored_prompt` overrides what is remembered as the user's prompt (e.g. "[畫面截圖] ...").
         `proactive`: the persona starts the conversation. `prompt_str` is an instruction, sent as is (not
         "<name> said …"); the model may answer SKIP (returned as `skipped`, nothing stored); the turn is
@@ -603,7 +608,7 @@ class LLMAPI:
             "name": _user_dict.role_name,
         }
 
-        chat_mem = self.persona_session_memory[_persona.uid]
+        chat_mem = self.persona_session_memory.get(_persona.uid, ())
         _timestamp = msg_uid or time_ns()
         try:
             response = await self.llm_api_v6(
@@ -651,11 +656,12 @@ class LLMAPI:
             participant_uids=list(participant_uids or []),
             origin=ORIGIN_PROACTIVE if proactive else None,
         )
-        self._append_session(_persona.uid, interaction)
         response.interaction = interaction
+        if commit_session:
+            self.commit_interaction(_persona.uid, interaction)
         if self.debug_mode:
             print(f"Current session memory for persona {persona_name}:")
-            for idx, mem in enumerate(chat_mem):
+            for idx, mem in enumerate(self.inspect_memory(_persona.uid)):
                 print(f"{idx + 1:2d}. {mem.user_prompt} | {mem.main_content} | Memorized: {mem.is_memorized}")
         return response
 

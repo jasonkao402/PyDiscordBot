@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -137,10 +138,14 @@ class LLMChatCog(commands.Cog):
             self.rss_loop.start()
 
     async def cog_unload(self):
-        await self.mailbox.close()
-        self.idle_dream_loop.cancel()
-        self.rss_loop.cancel()
-        self.proactive_loop.cancel()
+        loops = (self.idle_dream_loop, self.rss_loop, self.proactive_loop)
+        tasks = [task for loop in loops if (task := loop.get_task()) is not None]
+        for loop in loops:
+            loop.cancel()
+        try:
+            await self.mailbox.close()
+        finally:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     # ------------------------------------------------------------------ helpers
 
@@ -251,8 +256,12 @@ class LLMChatCog(commands.Cog):
         people = list(by_uid.values())
         batch = build_batch(items, display_names={p.uid: p.effective_name for p in people})
         mentions = " ".join(f"<@{p.uid}>" for p in people) if batch.multi_speaker else ""
+
+        def mark_processed() -> None:
+            self.db.mark_mail_processed(item.item_uid for item in items)
+
         await self._run_persona_chat(channel, people[0], batch.content, image_b64=image_b64, image_mime=image_mime,
-                                     persona=persona, participants=people, mention_line=mentions)
+                                     persona=persona, participants=people, mention_line=mentions, on_commit=mark_processed)
 
     async def _run_persona_chat(
         self,
@@ -266,6 +275,7 @@ class LLMChatCog(commands.Cog):
         persona: Persona | None = None,
         participants: list[UserDict] | None = None,
         mention_line: str = "",
+        on_commit: Callable[[], None] | None = None,
     ) -> None:
         """Shared by the mailbox and /peek: memory-aware reply, then Jev + dreaming in the background.
         The caller holds the persona's turn lock (Mailbox.lock), so turns of one persona never race."""
@@ -282,10 +292,20 @@ class LLMChatCog(commands.Cog):
             layout = self.state.build_prompt_layout(persona, user_dict)
             print(f"System prompt (cached prefix):\n{layout.system}\n--- depth 0 (latest message):\n{layout.depth0}")
 
+        async def deliver(response: TrimedResponse, commit: Callable[[], None]) -> None:
+            def delivered() -> None:
+                commit()
+                if on_commit is not None:
+                    on_commit()
+                self.state.spawn(self._analyze_and_report(persona, user_dict, response.interaction))
+
+            prefix = f"-# {mention_line}\n" if mention_line else ""
+            await self._send_turn(target, persona, response, prefix, delivered)
+
         async with target.typing():
             response = await self.state.chat(
                 persona, user_dict, content, image_b64=image_b64, image_mime=image_mime, stored_prompt=stored_prompt,
-                participants=participants or (),
+                participants=participants or (), deliver=deliver,
             )
 
         if response.rejected:
@@ -293,27 +313,28 @@ class LLMChatCog(commands.Cog):
             return
         if response._code != 200 or response.interaction is None:
             await target.send(f"Error from LLM API: {response.response_text[:1800]}")
-            return
-
-        text = f"-# {mention_line}\n{response.response_text}" if mention_line else response.response_text
-        msg_response_text = await long_message_splitter(target, text, title=persona.persona_name)
-        await self._post_turn_debug(persona, response, msg_response_text)
-        self.state.spawn(self._analyze_and_report(persona, user_dict, response.interaction))
-        if self.state.should_dream(persona.uid):
-            self.state.spawn(self._dream_and_report(persona, reason="auto"))
 
     async def _send_proactive(self, persona: Persona, user_dict: UserDict, channel_id: int,
-                              response: TrimedResponse) -> None:
-        """Post a proactive message (the runner reverts the turn if this raises)."""
+                              response: TrimedResponse, *, on_first_chunk: Callable[[], None]) -> None:
         channel = await self._channel(channel_id)
         if channel is None:
             msg = f"channel {channel_id} is gone"
             raise TypeError(msg)
-        main_msg = await long_message_splitter(channel, f"-# <@{user_dict.uid}>\n{response.response_text}",
-                                               title=persona.persona_name)
-        await self._post_turn_debug(persona, response, main_msg)
+        await self._send_turn(channel, persona, response, f"-# <@{user_dict.uid}>\n", on_first_chunk)
+
+    async def _send_turn(self, target: Messageable, persona: Persona, response: TrimedResponse,
+                         prefix: str, commit: Callable[[], None]) -> None:
+        def delivered() -> None:
+            commit()
+            self.state.spawn(self._maybe_dream(persona))
+
+        main_msg = await long_message_splitter(target, prefix + response.response_text,
+                                               title=persona.persona_name, on_first_chunk=delivered)
+        self.state.spawn(self._post_turn_debug(persona, response, main_msg))
+
+    async def _maybe_dream(self, persona: Persona) -> None:
         if self.state.should_dream(persona.uid):
-            self.state.spawn(self._dream_and_report(persona, reason="auto"))
+            await self._dream_and_report(persona, reason="auto")
 
     async def _post_turn_debug(self, persona: Persona, response: TrimedResponse, main_msg: Message) -> None:
         lines = turn_debug_lines(
