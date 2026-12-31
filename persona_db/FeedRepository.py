@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from itertools import starmap
 from typing import TYPE_CHECKING
 
@@ -12,7 +13,8 @@ if TYPE_CHECKING:
     from sqlite3 import Connection
 
 _COLUMNS = "item_uid, feed_name, guid, title, summary, link, published_at, fetched_at, state, edited"
-_DATE = "COALESCE(published_at, fetched_at)"
+# Older undated items have +08:00 timestamps. Compare instants across offsets.
+_DATE = "julianday(COALESCE(published_at, fetched_at))"
 
 # Added to existing databases by PersonaDatabase.init_db.
 FEED_ITEM_COLUMNS = {"state": "TEXT NOT NULL DEFAULT 'active'", "edited": "INTEGER NOT NULL DEFAULT 0"}
@@ -23,6 +25,10 @@ EXPIRED = "expired"  # kept, but personas no longer see it
 # period can't remove it either, because an item without a date would then come back as new.
 DELETED = "deleted"
 MANUAL_GUID = "webui-manual:"  # typed in by the owner: no feed can bring it back, so it is really deleted
+
+
+def _utc_timestamp() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 @dataclass
@@ -91,7 +97,7 @@ class FeedRepository(SQLiteRepository):
                   fetched_at: str | None = None) -> int:
         """Insert (guid, title, summary, link, published_at) rows; already known guids are skipped.
         `fetched_at` None means now. Returns how many were new."""
-        now = fetched_at or iso_timestamp()
+        now = fetched_at or _utc_timestamp()
         added = 0
         with self.connection() as conn:
             for guid, title, summary, link, published_at in items:
@@ -115,7 +121,7 @@ class FeedRepository(SQLiteRepository):
                 return []
             sql += f" AND feed_name IN ({','.join('?' * len(names))})"
             params += names
-        sql += " ORDER BY COALESCE(published_at, fetched_at) DESC, item_uid DESC"
+        sql += f" ORDER BY {_DATE} DESC, item_uid DESC"
         if limit:
             sql += " LIMIT ?"
             params.append(limit)
@@ -127,7 +133,7 @@ class FeedRepository(SQLiteRepository):
         refresh_feeds refuses one whose own date is too old, so nothing has to stay of it. The others leave a DELETED
         row: without a date an item would come back as new, and the owner may have edited or expired it."""
         with self.connection() as conn:
-            old = f"{_DATE} < ? AND state != '{DELETED}'"
+            old = f"{_DATE} < julianday(?) AND state != '{DELETED}'"
             untouched = f"state = '{ACTIVE}' AND edited = 0 AND published_at IS NOT NULL"
             purged = conn.execute(
                 f"DELETE FROM feed_items WHERE {old} AND (({untouched}) OR guid LIKE '{MANUAL_GUID}%')", (cutoff_iso,)
@@ -176,7 +182,7 @@ class FeedRepository(SQLiteRepository):
                 INSERT INTO feed_items (feed_name, guid, title, summary, link, published_at, fetched_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (feed_name, f"{MANUAL_GUID}{uuid.uuid4()}", title, summary, link, published_at, iso_timestamp()),
+                (feed_name, f"{MANUAL_GUID}{uuid.uuid4()}", title, summary, link, published_at, _utc_timestamp()),
             )
             return cursor.lastrowid
 

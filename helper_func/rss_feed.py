@@ -28,6 +28,7 @@ import re
 import socket
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from typing import TYPE_CHECKING
 from urllib.parse import urljoin, urlsplit
 
@@ -35,7 +36,6 @@ import feedparser
 import httpx
 
 from config_loader import cfg
-from persona_db.helper_func import TWTZ
 
 if TYPE_CHECKING:
     from persona_db.PersonaDatabase import PersonaDatabase
@@ -124,8 +124,14 @@ def _published(entry: feedparser.FeedParserDict) -> str | None:
 
 
 def parse_feed(content: bytes, max_items: int = 30) -> list[ParsedItem]:
-    """Items of an RSS / Atom document, newest as the feed orders them; items without a title are skipped."""
-    parsed = feedparser.parse(content)
+    """Parse RSS or Atom in feed order. Reject non-feeds but keep entries recovered from imperfect XML."""
+    parsed = feedparser.parse(BytesIO(content))  # treat the response as data, never a local path
+    if not parsed.get("version"):
+        msg = "unrecognized feed format"
+        raise ValueError(msg)
+    if parsed.get("bozo") and not parsed.entries:
+        msg = "malformed feed with no readable entries"
+        raise ValueError(msg)
     items = []
     for entry in parsed.entries[:max_items]:
         title = plain_text(entry.get("title"), TITLE_CHARS)
@@ -197,9 +203,9 @@ async def refresh_feeds(
     """Fetch every configured feed once, store new items, purge old ones. Returns feed name -> short status.
     One feed failing never stops the others; its error is kept in feed_state. Feeds go on listing items that are
     past retention_days: those are not stored at all, or personas could find them until the purge."""
-    now = now or datetime.now(UTC)
-    cutoff = (now - timedelta(days=float(cfg("rss", "retention_days", 14)))).astimezone(UTC).isoformat(timespec="seconds")
-    fetched_at = now.astimezone(TWTZ).isoformat(timespec="milliseconds")  # like iso_timestamp()
+    now = (now or datetime.now(UTC)).astimezone(UTC)
+    cutoff = (now - timedelta(days=float(cfg("rss", "retention_days", 14)))).isoformat(timespec="seconds")
+    fetched_at = now.isoformat(timespec="seconds")
     feeds = feed_configs() if feeds is None else feeds
     timeout = float(cfg("rss", "timeout", 15))
     max_bytes = int(cfg("rss", "max_bytes", 2_000_000))
