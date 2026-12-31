@@ -56,12 +56,14 @@ from persona_db.DedupeLogRepository import STAGE_BELOW, STAGE_EXACT, STAGE_JEV, 
 from persona_db.PersonaDatabase import DB_DEFAULT_PATH, PageConflictError, PersonaDatabase
 
 if TYPE_CHECKING:
-    from collections.abc import Coroutine, Sequence
+    from collections.abc import Awaitable, Callable, Coroutine, Sequence
 
     from helper_func.moderation import TrimedResponse
     from helper_func.turn_trace import TurnTrace
     from helper_func.utilFunc import UserDict
     from persona_db.DatabaseModels import ChatInteraction, MemoryPage, Persona
+
+    type Deliver = Callable[[TrimedResponse, Callable[[], None]], Awaitable[None]]
 
 logger = logging.getLogger(__name__)
 
@@ -268,11 +270,15 @@ class ChatContextManager:
         await self.llm_api.get_available_models(force_refresh=True)  # Refresh the model list in the LLM API
 
     async def cleanup(self):
-        for task in list(self._background):
+        tasks = list(self._background)
+        for task in tasks:
             task.cancel()
-        await self.llm_api.cleanup()
-        if self.jev_api:
-            await self.jev_api.cleanup()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            await self.llm_api.cleanup()
+        finally:
+            if self.jev_api:
+                await self.jev_api.cleanup()
 
     async def autocomplete_persona_id(self, user_id: int, user_role_ids: set[int], current: str) -> list[Persona]:
         """Personas the user may see, filtered by id / name. Always from the DB, which applies permissions."""
@@ -369,7 +375,7 @@ class ChatContextManager:
         self._hydrated.add(persona_uid)
         limit = int(cfg("llm_model", "detail_memory_range", 14))
         rows = self.db.list_recent_chat_interactions(persona_uid, limit, self.db.get_session_reset(persona_uid))
-        loaded = self.llm_api.hydrate(persona_uid, rows)
+        loaded = self.llm_api.hydrate(persona_uid, rows) if rows else 0
         if loaded:
             print(f"Rehydrated {loaded} turns of session memory for persona #{persona_uid}")
         return loaded
@@ -611,8 +617,10 @@ class ChatContextManager:
         stored_prompt: str | None = None,
         participants: Sequence[UserDict] = (),
         proactive: bool = False,
+        deliver: Deliver | None = None,
     ) -> TrimedResponse:
-        """One persona reply with the memory hierarchy wired in. Persists the turn (and notes) on success.
+        """Persist immediately by default. A delivery hook may commit synchronously on the first
+        posted chunk. A normal return also confirms delivery, even if the hook never called commit.
 
         `participants`: every speaker of a mailbox batch in order (the first is `user_dict`); with several,
         `content` is already "A said …\nB said …". `proactive`: the persona starts the conversation with
@@ -628,11 +636,11 @@ class ChatContextManager:
         try:
             response = await self._chat(persona, user_dict, content, image_b64=image_b64, image_mime=image_mime,
                                         stored_prompt=stored_prompt, msg_uid=msg_uid, trace=trace,
-                                        participants=participants, proactive=proactive)
+                                        participants=participants, proactive=proactive, deliver=deliver)
+            status, reply, error = outcome(response, trace)
         except BaseException as e:  # incl. cancellation: the trace must not stay "running" forever
             self.traces.finish(trace, "error", error=f"{type(e).__name__}: {e}")
             raise
-        status, reply, error = outcome(response, trace)
         self.traces.finish(trace, status, reply=reply, error=error)
         return response
 
@@ -647,6 +655,7 @@ class ChatContextManager:
         stored_prompt: str | None,
         msg_uid: int,
         trace: TurnTrace,
+        deliver: Deliver | None,
         participants: Sequence[UserDict] = (),
         proactive: bool = False,
     ) -> TrimedResponse:
@@ -679,18 +688,31 @@ class ChatContextManager:
             inline_tools=INLINE_TOOLS if mem_cfg("remember_inline", True) else frozenset(),
             participant_uids=[p.uid for p in people] if len(people) > 1 else None,
             proactive=proactive,
+            commit_session=False,
         )
         ci = response.interaction
         if response._code != 200 or ci is None:
             return response
 
-        if not self.db.save_chat_interaction(ci):
-            print(f"Failed to save chat interaction {ci.msg_uid}")
-        for note, person in tool_session.notes if tool_session else []:
-            self.db.create_memory_note(persona.uid, person.uid, note, source_msg_uid=ci.msg_uid)
-        if not proactive:  # counts turns the user started
-            for person in people:
-                self.db.increment_interaction_count(persona.uid, person.uid)
+        committed = False
+
+        def commit() -> None:
+            nonlocal committed
+            if committed:
+                return
+            committed = True
+            self.llm_api.commit_interaction(persona.uid, ci)
+            if not self.db.save_chat_interaction(ci):
+                print(f"Failed to save chat interaction {ci.msg_uid}")
+            for note, person in tool_session.notes if tool_session else []:
+                self.db.create_memory_note(persona.uid, person.uid, note, source_msg_uid=ci.msg_uid)
+            if not proactive:  # counts turns the user started
+                for person in people:
+                    self.db.increment_interaction_count(persona.uid, person.uid)
+
+        if deliver is not None:
+            await deliver(response, commit)
+        commit()
         return response
 
     async def analyze_turn(self, persona: Persona, user_dict: UserDict, ci: ChatInteraction) -> dict | None:

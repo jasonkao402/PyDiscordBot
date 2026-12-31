@@ -12,6 +12,8 @@ from discord import Interaction, Message, Webhook, WebhookMessage, app_commands
 from config_loader import config_toml
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from discord.abc import Messageable
 
 DISCORD_LIMIT = 2000
@@ -46,6 +48,7 @@ async def long_message_splitter(
     chunk_size: int = 1900,
     *,
     ephemeral: bool = False,
+    on_first_chunk: Callable[[], None] | None = None,
 ) -> Message | WebhookMessage:
     """Send `text` in several messages, each within Discord's 2000-character limit.
 
@@ -55,6 +58,7 @@ async def long_message_splitter(
       * a Messageable   -> channel.send
       * a Webhook       -> webhook.send(wait=True)
     `ephemeral` only applies to Interactions.
+    `on_first_chunk` runs synchronously after the first successful send, before any further I/O.
     """
     title = title[:TITLE_LIMIT]
     header_room = len(f"# {title} part 99/99\n")  # keep header + chunk under 2000
@@ -62,21 +66,24 @@ async def long_message_splitter(
     parts = _chunks(text, limit)
     total = len(parts)
 
-    async def _send(content: str) -> Message | WebhookMessage:
-        if isinstance(target, Interaction):
-            if not target.response.is_done():
-                await target.response.send_message(content, ephemeral=ephemeral)
-                return await target.original_response()
-            return await target.followup.send(content, ephemeral=ephemeral, wait=True)
-        if isinstance(target, Webhook):
-            return await target.send(content, wait=True)
-        return await target.send(content)
-
     last: Message | WebhookMessage | None = None
     for i, part in enumerate(parts, start=1):
         header = f"# {title} part {i}/{total}\n" if total > 1 else f"# {title}\n"
-        last = await _send(header + part)
+        content = header + part
+        if isinstance(target, Interaction):
+            if i == 1 and not target.response.is_done():
+                await target.response.send_message(content, ephemeral=ephemeral)
+            else:
+                last = await target.followup.send(content, ephemeral=ephemeral, wait=True)
+        elif isinstance(target, Webhook):
+            last = await target.send(content, wait=True)
+        else:
+            last = await target.send(content)
+        if i == 1 and on_first_chunk is not None:
+            on_first_chunk()
 
+    if last is None and isinstance(target, Interaction):
+        return await target.original_response()
     if last is None:  # unreachable: _chunks always returns at least one element
         msg = "Failed to send message chunk"
         raise RuntimeError(msg)

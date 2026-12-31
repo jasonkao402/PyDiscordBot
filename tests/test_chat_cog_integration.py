@@ -10,7 +10,9 @@ from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from discord import Interaction
 from discord.abc import Messageable
+from discord.ext import commands
 
 from tests import fake_config
 
@@ -20,9 +22,11 @@ from cog.llm_chat import LLMChatCog  # ruff: ignore[module-import-not-at-top-of-
 from config_loader import config_toml  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func import moderation, rss_feed  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.chat_context_manager import ChatContextManager  # ruff: ignore[module-import-not-at-top-of-file]
+from helper_func.discord_util import long_message_splitter  # ruff: ignore[module-import-not-at-top-of-file]
 from helper_func.utilFunc import TWTZ  # ruff: ignore[module-import-not-at-top-of-file]
 from persona_db.ChatFlowRepository import REPLY_PASSIVE  # ruff: ignore[module-import-not-at-top-of-file]
 from persona_db.DatabaseModels import ORIGIN_PROACTIVE, user_subject  # ruff: ignore[module-import-not-at-top-of-file]
+from setup_bot import MyBot  # ruff: ignore[module-import-not-at-top-of-file]
 from tests.fake_llm import FakeClient, resp, tool_call  # ruff: ignore[module-import-not-at-top-of-file]
 
 
@@ -94,6 +98,142 @@ class TestChatCog(unittest.IsolatedAsyncioTestCase):
 
     async def _reply(self, channel: int = 71) -> str:
         return await asyncio.wait_for(self.replies[channel].get(), timeout=3)
+
+    def _reply_with_note(self, text: str = "好") -> None:
+        self.client.completions.script.append(resp(text, [
+            tool_call("c1", "remember", {"content": "週末要去看牙醫"})]))
+
+    def _assert_no_turn(self) -> None:
+        self.assertEqual(self.db.list_chat_interactions_for_persona(self.pid), [])
+        self.assertEqual(self.db.list_memory_notes(self.pid), [])
+        self.assertEqual(self.state.llm_api.inspect_memory(self.pid), [])
+        self.assertEqual(self.db.get_persona_no_check(self.pid).interaction_count, 0)
+        self.assertEqual(self.db.get_discord_user(101).interaction_count, 0)
+        self.assertEqual(self.state.traces.in_flight(), [])
+        [trace] = self.state.traces.headers()
+        self.assertEqual((trace["status"], trace["tool_calls"]), ("error", 1))
+
+    def _assert_committed(self, *, proactive: bool) -> None:
+        [turn] = self.db.list_chat_interactions_for_persona(self.pid)
+        [note] = self.db.list_memory_notes(self.pid)
+        [session] = self.state.llm_api.inspect_memory(self.pid)
+        self.assertEqual((session.msg_uid, note.source_msg_uid), (turn.msg_uid, turn.msg_uid))
+        self.assertEqual(self.db.get_persona_no_check(self.pid).interaction_count, int(not proactive))
+        self.assertEqual(self.db.get_discord_user(101).interaction_count, int(not proactive))
+        self.assertEqual(self.db.pending_mail_keys(), [])
+        if proactive:
+            st = self.db.get_proactive_state(101, self.pid)
+            self.assertEqual(st.pending_msg_uid, turn.msg_uid)
+            self.assertIsNotNone(st.pending_since)
+            self.assertEqual(st.pending_since, st.last_sent_at)
+
+    async def test_mailbox_failed_first_chunk_is_processed_without_a_turn(self):
+        self._reply_with_note()
+        self.channels[71].send.side_effect = PermissionError
+        await self._mention(101, "記住喔")
+        with self.assertLogs("helper_func.mailbox", level="ERROR"):
+            await self.cog.mailbox.flush((self.pid, 71))
+        self.channels[71].send.assert_awaited_once()
+        self.assertEqual(self.cog.mailbox.resume(), 0)
+        self._assert_no_turn()
+
+    async def test_peek_failed_first_chunk_has_no_turn(self):
+        config_toml["obs_peek"] = {"enabled": True}
+        self._reply_with_note()
+        ctx = SimpleNamespace(author=self.users[101], channel=self.channels[71], defer=AsyncMock(),
+                              typing=nullcontext, send=AsyncMock(side_effect=PermissionError))
+        with patch("cog.llm_chat.fetch_obs_grid", return_value="AAAA"), self.assertRaises(PermissionError):
+            await self.cog.peek.callback(self.cog, ctx, prompt="看畫面")
+        ctx.send.assert_awaited_once()
+        self._assert_no_turn()
+
+    async def test_unload_cancels_first_send_and_keeps_mail_pending(self):
+        entered = asyncio.Event()
+
+        async def stall(_text: str) -> None:
+            entered.set()
+            await asyncio.Event().wait()
+
+        self._reply_with_note()
+        self.channels[71].send.side_effect = stall
+        await self._mention(101, "記住喔")
+        await asyncio.wait_for(entered.wait(), timeout=3)
+        await self.cog.cog_unload()
+        self.assertEqual(self.cog.mailbox.pending_count((self.pid, 71)), 1)
+        self._assert_no_turn()
+
+    async def test_unload_during_second_chunk_prevents_replay_after_reload(self):
+        second = asyncio.Event()
+
+        async def send(content: str) -> SimpleNamespace:
+            if self.channels[71].send.await_count == 2:
+                second.set()
+                await asyncio.Event().wait()
+            return SimpleNamespace(content=content)
+
+        self._reply_with_note("好" * 2100)
+        self.channels[71].send.side_effect = send
+        with patch.object(self.db, "mark_mail_processed", wraps=self.db.mark_mail_processed) as mark:
+            await self._mention(101, "記住喔")
+            await asyncio.wait_for(second.wait(), timeout=3)
+            self._assert_committed(proactive=False)
+            await self.cog.cog_unload()
+            mark.assert_called_once()
+        self.assertEqual(self.state.traces.in_flight(), [])
+        self._assert_committed(proactive=False)
+        await self.cog.cog_load()
+        self.assertEqual(self.cog.mailbox.resume(), 0)
+
+    async def _partial_send(self, error: BaseException, *, proactive: bool) -> None:
+        if proactive:
+            self._prepare_proactive("好" * 2100)
+        else:
+            self.db.add_mail(self.pid, 71, 101, "user101", "小明", None, "早安")
+            self._reply_with_note("好" * 2100)
+        channel = self.channels[72 if proactive else 71]
+
+        def send(content: str) -> SimpleNamespace:
+            if channel.send.await_count == 2:
+                self._assert_committed(proactive=proactive)
+                raise error
+            return SimpleNamespace(content=content)
+
+        channel.send.side_effect = send
+        with patch.object(self.state, "should_dream", return_value=False) as dream:
+            with self.assertRaises(type(error)) as raised:
+                if proactive:
+                    await self.cog.proactive.tick()
+                else:
+                    await self.cog._deliver_mail((self.pid, 71), self.db.pending_mail(self.pid, 71))
+            self.assertIs(raised.exception, error)
+            await asyncio.sleep(0)
+            dream.assert_called_once_with(self.pid)
+        self.assertEqual(channel.send.await_count, 2)
+        self.assertEqual(self.state.traces.in_flight(), [])
+        self._assert_committed(proactive=proactive)
+
+    async def test_mailbox_partial_failure(self):
+        await self._partial_send(PermissionError(), proactive=False)
+
+    async def test_mailbox_partial_cancellation(self):
+        await self._partial_send(asyncio.CancelledError(), proactive=False)
+
+    async def test_proactive_partial_failure(self):
+        await self._partial_send(PermissionError(), proactive=True)
+
+    async def test_proactive_partial_cancellation(self):
+        await self._partial_send(asyncio.CancelledError(), proactive=True)
+
+    async def test_interaction_commit_precedes_original_response_lookup(self):
+        target = MagicMock(spec=Interaction)
+        target.response.is_done.return_value = False
+        target.response.send_message = AsyncMock()
+        target.original_response.side_effect = asyncio.CancelledError
+        commit = MagicMock()
+        with self.assertRaises(asyncio.CancelledError):
+            await long_message_splitter(target, "hi", on_first_chunk=commit)
+        target.response.send_message.assert_awaited_once()
+        commit.assert_called_once_with()
 
     async def test_same_name_notes_and_pages_follow_uid(self):
         self.db.commit_dream(self.pid, [(user_subject(101), "# 小明\n- 愛貓"),
@@ -198,7 +338,7 @@ class TestChatCog(unittest.IsolatedAsyncioTestCase):
                          [(uid, "pending") for uid in facts])
         self.assertEqual(self.db.list_memory_pages(self.pid), before)
 
-    def _prepare_proactive(self) -> None:
+    def _prepare_proactive(self, text: str = "考試加油") -> None:
         self.db.set_persona_flow(self.pid, proactive=True)
         self.db.set_proactive_opt_in(101, True)
         mail = self.db.add_mail(self.pid, 72, 101, "user101", "小明", None, "晚安")
@@ -206,7 +346,7 @@ class TestChatCog(unittest.IsolatedAsyncioTestCase):
         today = datetime.now(TWTZ).date()
         page = f"# 小明\n## 基本與近況\n- {today.month}/{today.day} 期末考"
         self.db.commit_dream(self.pid, [(user_subject(101), page)], [], [])
-        self.client.completions.script.append(resp("考試加油"))
+        self._reply_with_note(text)
 
     async def test_proactive_posts_to_last_channel_and_tracks_turn(self):
         self._prepare_proactive()
@@ -219,17 +359,70 @@ class TestChatCog(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state.pending_msg_uid, turn.msg_uid)
         self.assertIsNotNone(state.pending_since)
 
-    async def test_proactive_send_failure_rolls_back_turn_and_pending_state(self):
+    async def _failed_proactive(self, error: BaseException) -> None:
         self._prepare_proactive()
-        self.channels[72].send.side_effect = PermissionError
-        await self.cog.proactive_loop()
+        self.channels[72].send.side_effect = error
+        with patch.object(self.state, "goback") as goback, patch.object(self.state, "should_dream") as dream:
+            if isinstance(error, asyncio.CancelledError):
+                with self.assertRaises(asyncio.CancelledError) as raised:
+                    await self.cog.proactive_loop()
+                self.assertIs(raised.exception, error)
+            else:
+                await self.cog.proactive_loop()
+            await asyncio.sleep(0)
+            goback.assert_not_called()
+            dream.assert_not_called()
         self.channels[72].send.assert_awaited_once()
-        self.assertEqual(self.db.list_chat_interactions_for_persona(self.pid), [])
-        self.assertFalse(self.state.llm_api.persona_session_memory[self.pid])
+        self._assert_no_turn()
         state = self.db.get_proactive_state(101, self.pid)
         self.assertIsNone(state.pending_msg_uid)
         self.assertIsNone(state.pending_since)
         self.assertIsNone(state.last_sent_at)
+
+    async def test_proactive_send_failure(self):
+        await self._failed_proactive(PermissionError())
+
+    async def test_proactive_send_cancellation(self):
+        await self._failed_proactive(asyncio.CancelledError())
+
+    async def _debug_failure(self, error: BaseException, *, proactive: bool) -> None:
+        def debug(*_args: object) -> None:
+            self._assert_committed(proactive=proactive)
+            raise error
+
+        def check_dream(_pid: int) -> bool:
+            self._assert_committed(proactive=proactive)
+            return False
+
+        self.cog._post_turn_debug = AsyncMock(side_effect=debug)
+        self.state.should_dream = MagicMock(side_effect=check_dream)
+        previous = self.state._background.copy()
+        if proactive:
+            self._prepare_proactive()
+            self.assertEqual(await self.cog.proactive.tick(), [f"101@{self.pid}: sent (date)"])
+        else:
+            self.db.add_mail(self.pid, 71, 101, "user101", "小明", None, "早安")
+            self._reply_with_note()
+            await self.cog.mailbox.flush((self.pid, 71))
+        tasks = self.state._background - previous
+        with self.assertLogs("helper_func.chat_context_manager") if isinstance(error, Exception) else nullcontext():
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+        self.assertEqual([type(r) for r in results if isinstance(r, BaseException)], [type(error)])
+        self.cog._post_turn_debug.assert_awaited_once()
+        self.state.should_dream.assert_called_once_with(self.pid)
+        self._assert_committed(proactive=proactive)
+
+    async def test_mailbox_debug_failure(self):
+        await self._debug_failure(PermissionError(), proactive=False)
+
+    async def test_mailbox_debug_cancellation(self):
+        await self._debug_failure(asyncio.CancelledError(), proactive=False)
+
+    async def test_proactive_debug_failure(self):
+        await self._debug_failure(PermissionError(), proactive=True)
+
+    async def test_proactive_debug_cancellation(self):
+        await self._debug_failure(asyncio.CancelledError(), proactive=True)
 
     async def test_rss_records_failure_and_still_stores_next_feed(self):
         config_toml["rss"] = {"enabled": True, "feed": [
@@ -243,3 +436,67 @@ class TestChatCog(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.db.get_feed_state("good").last_error)
         [stored] = self.db.list_feed_items()
         self.assertEqual((stored.feed_name, stored.title), ("good", "新文章"))
+
+
+class TestShutdown(unittest.IsolatedAsyncioTestCase):
+    async def test_close_drains_cog_and_background_before_clients_even_on_error(self):
+        self.enterContext(patch.dict(config_toml, deepcopy(fake_config.FAKE_CONFIG), clear=True))
+        bot = MyBot()
+        state = ChatContextManager(db_path=":memory:")
+        self.addCleanup(state.db._conn.close)
+        bot._chat_state = state
+        bot.wait_until_ready = asyncio.Event().wait
+        cog = LLMChatCog(bot)
+        events: list[str] = []
+
+        async def work(name: str) -> None:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0)
+                events.append(name)
+
+        async def wait_loop(loop_cog: LLMChatCog) -> None:
+            self.assertIs(loop_cog, cog)
+            await work("loop")
+
+        for loop in (cog.idle_dream_loop, cog.rss_loop, cog.proactive_loop):
+            loop.before_loop(wait_loop)
+        await bot.add_cog(cog)
+        cog.rss_loop.start()
+        cog.proactive_loop.start()
+        state.spawn(work("background"))
+        pid = state.db.create_persona("小綠", "貓", 101, True)
+        state.db.add_mail(pid, 71, 101, "user", "小明", None, "hi")
+        started = asyncio.Event()
+
+        async def deliver(*_args: object) -> None:
+            started.set()
+            await work("mail")
+
+        cog.mailbox.deliver = deliver
+        cog.mailbox.resume()
+        await asyncio.wait_for(started.wait(), timeout=3)
+
+        def fail_llm() -> None:
+            events.append("llm")
+            raise OSError
+
+        state.llm_api.cleanup = AsyncMock(side_effect=fail_llm)
+        state.jev_api = SimpleNamespace(cleanup=AsyncMock(side_effect=lambda: events.append("jev")))
+        bot.bridge = SimpleNamespace(close=AsyncMock(side_effect=lambda: events.append("bridge")))
+        with self.assertRaises(OSError):
+            await bot.close()
+        self.assertCountEqual(events[:4], ["loop", "loop", "loop", "mail"])
+        self.assertEqual(events[4:], ["background", "llm", "jev", "bridge"])
+        self.assertFalse(state._background)
+        self.assertEqual(cog.mailbox.pending_count((pid, 71)), 1)
+
+    async def test_super_close_failure_still_cleans_up_state_and_bridge(self):
+        bot = MyBot()
+        bot._chat_state = SimpleNamespace(cleanup=AsyncMock())
+        bot.bridge = SimpleNamespace(close=AsyncMock())
+        with patch.object(commands.Bot, "close", side_effect=OSError), self.assertRaises(OSError):
+            await bot.close()
+        bot._chat_state.cleanup.assert_awaited_once()
+        bot.bridge.close.assert_awaited_once()

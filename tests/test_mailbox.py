@@ -139,6 +139,53 @@ class TestMailboxScheduling(unittest.IsolatedAsyncioTestCase):
     async def _record(self, items: list[MailItem]) -> None:
         self.delivered.append([i.content for i in items])
 
+    async def test_close_waits_for_cancelled_delivery_and_resume_replays_once(self):
+        entered, finished = asyncio.Event(), asyncio.Event()
+
+        async def blocked(_key: tuple[int, int], items: list[MailItem]) -> None:
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+                await self._record(items)
+            finally:
+                await asyncio.sleep(0)
+                finished.set()
+
+        self.box.deliver = blocked
+        self._post("waiting")
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        with patch.object(self.db, "mark_mail_processed", wraps=self.db.mark_mail_processed) as mark:
+            await self.box.close()
+            mark.assert_not_called()
+        self.assertTrue(finished.is_set())
+        self.assertFalse(self.box._timers or self.box._running)
+        self.assertEqual(self.box.pending_count((self.pid, CH)), 1)
+        self.assertEqual(self.delivered, [])
+
+        fresh = Mailbox(self.db, lambda _key, items: self._record(items), lambda _pid: REPLY_REACTIVE, timing=FAST)
+        self.addAsyncCleanup(fresh.close)
+        self.assertEqual(fresh.resume(), 1)
+        await asyncio.gather(*fresh._timers.values())
+        self.assertEqual(self.delivered, [["waiting"]])
+        self.assertEqual(fresh.resume(), 0)
+
+    async def test_closed_mailbox_persists_late_mail_without_scheduling(self):
+        self._post("before")
+        timer = self.box._timers[self.pid, CH]
+        await self.box.close()
+        self.assertTrue(timer.cancelled())
+        self._post("late")
+        await self.box._wait((self.pid, CH), 0)
+        await self.box.flush((self.pid, CH))
+        self.assertFalse(self.box._timers or self.box._running)
+        self.assertEqual([m.content for m in self.db.pending_mail(self.pid, CH)], ["before", "late"])
+        self.assertEqual(self.delivered, [])
+
+    async def test_processed_timestamp_is_written_only_once(self):
+        item = self.db.add_mail(self.pid, CH, 5, "u", "U", None, "hello")
+        self.assertEqual(self.db.mark_mail_processed([item.item_uid]), 1)
+        self.assertEqual(self.db.mark_mail_processed([item.item_uid]), 0)
+
     async def test_last_channel_is_remembered_per_user(self):
         self.db.create_discord_user(5)
         self._post("hi")

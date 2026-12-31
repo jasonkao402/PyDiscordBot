@@ -155,7 +155,8 @@ class ChatFlowRepository(SQLiteRepository):
             return 0
         with self.connection() as conn:
             cursor = conn.execute(
-                f"UPDATE mailbox SET processed_at = ? WHERE item_uid IN ({','.join('?' * len(uids))})",
+                f"UPDATE mailbox SET processed_at = ? WHERE item_uid IN ({','.join('?' * len(uids))}) "
+                "AND processed_at IS NULL",
                 [iso_timestamp(), *uids],
             )
             return cursor.rowcount

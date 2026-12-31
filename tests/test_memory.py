@@ -5,6 +5,7 @@ Runs offline: an in-memory DB, a fake OpenAI client, and an in-memory config.
 """
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import os
@@ -48,7 +49,7 @@ from tests.fake_llm import resp as _resp  # ruff: ignore[module-import-not-at-to
 from tests.fake_llm import tool_call as _tool_call  # ruff: ignore[module-import-not-at-top-of-file]
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from helper_func.moderation import PendingMessage
     from persona_db.DatabaseModels import Persona
@@ -362,6 +363,14 @@ class TestToolLoop(unittest.IsolatedAsyncioTestCase):
         self.persona = _persona(self.db)
         self.user = UserDict(uid=5, name="shilian", preferred_name="石蓮")
 
+    async def test_deferred_session_uses_the_generated_interaction(self):
+        self.api.llm_apis = [FakeClient([_resp(content="好")])]
+        response = await self.api.persona_chat_oneshot("hi", self.persona, self.user, commit_session=False)
+        self.assertIsNotNone(response.interaction)
+        self.assertNotIn(self.persona.uid, self.api.persona_session_memory)
+        self.api.commit_interaction(self.persona.uid, response.interaction)
+        self.assertIs(self.api.inspect_memory(self.persona.uid)[0], response.interaction)
+
     async def test_tool_call_then_answer(self):
         fake = FakeClient([
             _resp(tool_calls=[_tool_call("c1", "search_memory", {"query": "期中考"})], reasoning="想一下"),
@@ -446,6 +455,25 @@ class TestChatContextManager(unittest.IsolatedAsyncioTestCase):
     async def _chat(self, script: list[Any], text: str = "我下週三期中考，記住喔") -> TrimedResponse:
         self.state.llm_api.llm_apis = [FakeClient(script)]
         return await self.state.chat(self.persona, self.user, text)
+
+    async def test_delivery_return_and_repeated_commit_each_publish_once(self):
+        pid = self.persona.uid
+        self.state.llm_api.llm_apis = [FakeClient([_resp(content="好"), _resp(content="收到")])]
+
+        async def deliver(response: TrimedResponse, commit: Callable[[], None]) -> None:
+            self.assertIsNone(self.db.get_chat_interaction(response.interaction.msg_uid))
+            self.assertNotIn(response.interaction.msg_uid, self.state.llm_api.session_msg_uids(pid))
+            if response.response_text == "收到":
+                commit()
+                commit()
+                self.assertIsNotNone(self.db.get_chat_interaction(response.interaction.msg_uid))
+            await asyncio.sleep(0)
+
+        for count in (1, 2):
+            await self.state.chat(self.persona, self.user, "hi", deliver=deliver)
+            self.assertEqual(len(self.db.list_chat_interactions_for_persona(pid)), count)
+            self.assertEqual(len(self.state.llm_api.inspect_memory(pid)), count)
+            self.assertEqual(self.db.get_persona_no_check(pid).interaction_count, count)
 
     async def test_remember_note_is_saved_with_turn(self):
         response = await self._chat([
